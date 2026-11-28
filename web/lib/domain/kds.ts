@@ -34,12 +34,61 @@ export function resolveBaristaColorHex(
   return KDS_BARISTA_COLORS[index];
 }
 
+export function normalizeItemKey(itemName: string): string {
+  const normalized = (itemName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return normalized || 'item';
+}
+
+export function buildCanonicalClaimKey(
+  orderId: string,
+  itemName: string,
+  unitIndex: number
+): string {
+  return `${orderId.trim()}_${normalizeItemKey(itemName)}_${unitIndex}`;
+}
+
 export function buildClaimKey(
   orderId: string,
   itemId: number,
   unitIndex: number
 ): string {
   return `${orderId}_${itemId}_${unitIndex}`;
+}
+
+export function findClaim(
+  claimsByKey: Map<string, KdsItemClaim>,
+  allClaims: KdsItemClaim[],
+  orderId: string,
+  itemId: number,
+  itemName: string,
+  unitIndex: number
+): KdsItemClaim | undefined {
+  const canonical = buildCanonicalClaimKey(orderId, itemName, unitIndex);
+  const directCanonical = claimsByKey.get(canonical);
+  if (directCanonical) return directCanonical;
+
+  if (itemId > 0) {
+    const directLegacy = claimsByKey.get(buildClaimKey(orderId, itemId, unitIndex));
+    if (directLegacy) return directLegacy;
+  }
+
+  const targetNorm = normalizeItemKey(itemName);
+  let best: KdsItemClaim | undefined;
+  for (const claim of allClaims) {
+    if (claim.orderId !== orderId || claim.unitIndex !== unitIndex) continue;
+    const nameMatches = Boolean(claim.itemName && normalizeItemKey(claim.itemName) === targetNorm);
+    const idMatches = itemId > 0 && claim.itemId === itemId;
+    if (nameMatches || idMatches) {
+      if (!best || (claim.updatedAt || 0) > (best.updatedAt || 0)) {
+        best = claim;
+      }
+    }
+  }
+  return best;
 }
 
 export function extractShortOrderNumber(orderId: string): string {
@@ -89,8 +138,15 @@ export function buildFifoPendingQueue(params: {
     for (const item of owi.items) {
       const itemId = item.id ?? item.menu_item_id;
       for (let unitIndex = 1; unitIndex <= item.quantity; unitIndex++) {
-        const claimKey = buildClaimKey(order.order_id, itemId, unitIndex);
-        const claim = claimsByKey.get(claimKey);
+        const claimKey = buildCanonicalClaimKey(order.order_id, item.item_name, unitIndex);
+        const claim = findClaim(
+          claimsByKey,
+          claims,
+          order.order_id,
+          itemId,
+          item.item_name,
+          unitIndex
+        );
         const isDone =
           unitIndex <= (item.completed_quantity || 0) ||
           claim?.status === 'MADE';

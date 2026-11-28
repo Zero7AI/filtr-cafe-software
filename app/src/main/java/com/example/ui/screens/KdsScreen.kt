@@ -27,8 +27,10 @@ import androidx.compose.material.icons.filled.Coffee
 import androidx.compose.material.icons.filled.LocalCafe
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Receipt
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -70,6 +72,8 @@ fun KdsScreen(
     onToggleTodayOnlyFilter: (Boolean) -> Unit = {},
     onTapQueueItem: (KdsQueueUnitItem) -> Unit,
     onUnclaimQueueItem: (KdsQueueUnitItem) -> Unit,
+    isRefreshing: Boolean = false,
+    onRefreshFromCloud: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val rosterByNormalized = staffRoster.associateBy { AttendanceCalculator.normalizeStaffKey(it.name) }
@@ -162,6 +166,42 @@ fun KdsScreen(
                             contentColor = Color.White,
                             tag = "kds_making_count"
                         )
+                    }
+                    Surface(
+                        onClick = onRefreshFromCloud,
+                        enabled = !isRefreshing,
+                        color = Color.White.copy(alpha = 0.18f),
+                        shape = RoundedCornerShape(20.dp),
+                        modifier = Modifier.testTag("kds_reload_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            if (isRefreshing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(11.dp),
+                                    color = Color.White,
+                                    strokeWidth = 1.6.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Sync KDS",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            }
+                            Text(
+                                text = "Sync",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
                     }
                 }
             }

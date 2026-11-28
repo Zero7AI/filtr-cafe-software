@@ -407,60 +407,87 @@ class SupabaseService private constructor() {
         }
     }
 
-    fun listenToOrders(): Flow<List<OrderWithItems>> = flow {
+    data class RemoteOrdersSnapshot(
+        val orders: List<OrderWithItems>,
+        val windowStartMs: Long,
+        val isTruncated: Boolean
+    )
+
+    suspend fun fetchOrdersSnapshot(
+        syncWindowMs: Long = defaultTodayStartMs(),
+        maxTotal: Int = 600
+    ): Result<RemoteOrdersSnapshot> = withContext(Dispatchers.IO) {
+        if (!isInitialized) return@withContext Result.failure(Exception("Supabase not initialized"))
+        val pageSize = 200
+        val list = mutableListOf<OrderWithItems>()
+        var offset = 0
+
+        while (offset < maxTotal) {
+            val req = Request.Builder()
+                .url("$SUPABASE_URL/rest/v1/orders?select=*,order_items(*)&timestamp=gte.$syncWindowMs&order=timestamp.desc&limit=$pageSize&offset=$offset")
+                .addHeader("apikey", SERVICE_ROLE_KEY)
+                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
+                .get()
+                .build()
+            val pageResult = executeJsonArrayGet(req, "fetchOrdersSnapshot")
+            if (pageResult.isFailure) {
+                return@withContext Result.failure(
+                    pageResult.exceptionOrNull() ?: Exception("Failed to fetch orders snapshot")
+                )
+            }
+            val arr = pageResult.getOrNull() ?: break
+            for (i in 0 until arr.length()) {
+                list.add(jsonToOrderWithItems(arr.getJSONObject(i)))
+            }
+            if (arr.length() < pageSize) break
+            offset += pageSize
+        }
+
+        val isTruncated = list.size >= maxTotal
+        Result.success(
+            RemoteOrdersSnapshot(
+                orders = list,
+                windowStartMs = syncWindowMs,
+                isTruncated = isTruncated
+            )
+        )
+    }
+
+    private fun defaultTodayStartMs(): Long = Calendar.getInstance().apply {
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+
+    fun listenToOrdersSnapshots(intervalMs: Long = 2_000L): Flow<RemoteOrdersSnapshot> = flow {
         var cycle = 0
         while (true) {
             if (isInitialized) {
                 try {
                     cycle++
-                    // Optimized active sync:
                     // Frequent cycles (every 2s): poll today's orders (starting midnight today).
                     // Every 25 cycles (~50s): expand to 48 hours for cross-day reconciliation.
                     val isFullReconcile = cycle % 25 == 0
                     val syncWindowMs = if (isFullReconcile) {
                         System.currentTimeMillis() - (48L * 60 * 60 * 1000)
                     } else {
-                        Calendar.getInstance().apply {
-                            set(Calendar.HOUR_OF_DAY, 0)
-                            set(Calendar.MINUTE, 0)
-                            set(Calendar.SECOND, 0)
-                            set(Calendar.MILLISECOND, 0)
-                        }.timeInMillis
+                        defaultTodayStartMs()
                     }
-                    val pageSize = 200
                     val maxTotal = if (isFullReconcile) 1000 else 600
-                    val list = mutableListOf<OrderWithItems>()
-                    var offset = 0
-                    var pageFetchFailed = false
-
-                    while (offset < maxTotal) {
-                        val req = Request.Builder()
-                            .url("$SUPABASE_URL/rest/v1/orders?select=*,order_items(*)&timestamp=gte.$syncWindowMs&order=timestamp.desc&limit=$pageSize&offset=$offset")
-                            .addHeader("apikey", SERVICE_ROLE_KEY)
-                            .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                            .get()
-                            .build()
-                        val pageResult = executeJsonArrayGet(req, "listenToOrders")
-                        if (pageResult.isFailure) {
-                            pageFetchFailed = true
-                            break
-                        }
-                        val arr = pageResult.getOrNull() ?: break
-                        for (i in 0 until arr.length()) {
-                            list.add(jsonToOrderWithItems(arr.getJSONObject(i)))
-                        }
-                        if (arr.length() < pageSize) break
-                        offset += pageSize
-                    }
-
-                    if (!pageFetchFailed) {
-                        emit(list)
-                    }
+                    fetchOrdersSnapshot(syncWindowMs = syncWindowMs, maxTotal = maxTotal)
+                        .onSuccess { snapshot -> emit(snapshot) }
                 } catch (e: Exception) {
                     Log.e(TAG, "listenToOrders error: ${e.message}")
                 }
             }
-            delay(2_000) // 2.0 seconds for instant multi-device order delivery
+            delay(intervalMs) // 2.0 seconds for instant multi-device order delivery
+        }
+    }.flowOn(Dispatchers.IO)
+
+    fun listenToOrders(): Flow<List<OrderWithItems>> = flow {
+        listenToOrdersSnapshots().collect { snapshot ->
+            emit(snapshot.orders)
         }
     }.flowOn(Dispatchers.IO)
 

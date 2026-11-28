@@ -89,6 +89,9 @@ interface OrderDao {
     @Query("SELECT orderId FROM orders WHERE timestamp >= :startOfDayTimestamp")
     suspend fun getTodayOrderIds(startOfDayTimestamp: Long): List<String>
 
+    @Query("SELECT orderId FROM orders WHERE timestamp >= :startTimestamp AND syncStatus = 'SYNCED'")
+    suspend fun getSyncedOrderIdsSince(startTimestamp: Long): List<String>
+
     @Query("SELECT COUNT(*) FROM order_items WHERE (:menuItemId > 0 AND menuItemId = :menuItemId) OR LOWER(TRIM(itemName)) = LOWER(TRIM(:itemName))")
     suspend fun countOrderItemsForMenuItem(menuItemId: Int, itemName: String): Int
 

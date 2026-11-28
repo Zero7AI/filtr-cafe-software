@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Payment
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.QrCode
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sync
@@ -45,6 +46,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -67,6 +69,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.entity.KdsItemClaimEntity
@@ -111,6 +114,8 @@ fun OrdersScreen(
     onOpenOrdersDatePicker: () -> Unit = {},
     onDismissOrdersDatePicker: () -> Unit = {},
     onOrdersDateRangeSelected: (Long, Long) -> Unit = { _, _ -> },
+    isRefreshing: Boolean = false,
+    onRefreshFromCloud: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val filterOptions = remember { listOf("PENDING", "ALL", "MADE", "UNPAID", "DELIVERED") }
@@ -334,17 +339,42 @@ fun OrdersScreen(
                         }
 
                         Button(
-                            onClick = onSyncAllOrders,
-                            colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.2f)),
+                            onClick = onRefreshFromCloud,
+                            enabled = !isRefreshing,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.22f)),
                             shape = RoundedCornerShape(8.dp),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             modifier = Modifier
                                 .height(28.dp)
-                                .testTag("sync_all_orders_button")
+                                .testTag("reload_orders_button")
                         ) {
-                            Icon(imageVector = Icons.Default.Sync, contentDescription = null, tint = Color.White, modifier = Modifier.size(11.dp))
+                            if (isRefreshing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(11.dp),
+                                    color = Color.White,
+                                    strokeWidth = 1.6.dp
+                                )
+                            } else {
+                                Icon(imageVector = Icons.Default.Refresh, contentDescription = "Reload Orders", tint = Color.White, modifier = Modifier.size(11.dp))
+                            }
                             Spacer(modifier = Modifier.width(3.dp))
-                            Text("Sync", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, softWrap = false)
+                            Text("Reload", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, softWrap = false)
+                        }
+
+                        if (!isStaffMode) {
+                            Button(
+                                onClick = onSyncAllOrders,
+                                colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.16f)),
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier
+                                    .height(28.dp)
+                                    .testTag("sync_all_orders_button")
+                            ) {
+                                Icon(imageVector = Icons.Default.Sync, contentDescription = null, tint = Color.White, modifier = Modifier.size(11.dp))
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text("Sheets", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1, softWrap = false)
+                            }
                         }
                     }
                 }
@@ -734,63 +764,97 @@ fun OrderCard(
             .testTag("order_card_${order.orderId}")
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            // Header Row: Order ID, Timestamp & Amount
+            // Header Row: Order ID, Timestamp & Amount + Edit/Delete always visible
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 6.dp)
+                ) {
                     Text(
                         text = order.orderId,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 16.sp,
-                        color = Color(0xFF09090B)
+                        fontSize = 14.sp,
+                        color = Color(0xFF09090B),
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = dateFormatted,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFF71717A)
-                    )
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (!order.isPaid) {
-                        Surface(
-                            color = Color(0xFFFEF2F2),
-                            shape = RoundedCornerShape(6.dp),
-                            border = BorderStroke(1.dp, Color(0xFFFCA5A5)),
-                            modifier = Modifier.padding(end = 8.dp)
-                        ) {
-                            Text(
-                                text = "UNPAID",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Black,
-                                color = Color(0xFFDC2626),
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = dateFormatted,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF71717A),
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!order.isPaid) {
+                            Surface(
+                                color = Color(0xFFFEF2F2),
+                                shape = RoundedCornerShape(5.dp),
+                                border = BorderStroke(1.dp, Color(0xFFFCA5A5))
+                            ) {
+                                Text(
+                                    text = "UNPAID",
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Black,
+                                    color = Color(0xFFDC2626),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
                         }
                     }
+                }
 
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     Text(
                         text = "₹${String.format(Locale.US, "%.2f", order.totalAmount)}",
                         fontWeight = FontWeight.Black,
-                        fontSize = 18.sp,
-                        color = if (!order.isPaid) Color(0xFFDC2626) else Color(0xFF09090B)
+                        fontSize = 15.sp,
+                        color = if (!order.isPaid) Color(0xFFDC2626) else Color(0xFF09090B),
+                        maxLines = 1,
+                        softWrap = false
                     )
 
                     IconButton(
                         onClick = onEditOrder,
-                        modifier = Modifier.testTag("edit_order_button_${order.orderId}")
+                        modifier = Modifier
+                            .size(34.dp)
+                            .testTag("edit_order_button_${order.orderId}")
                     ) {
-                        Icon(imageVector = Icons.Default.Edit, contentDescription = "Edit Order", tint = Color(0xFF09090B))
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = "Edit Order",
+                            tint = Color(0xFF09090B),
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
 
                     IconButton(
                         onClick = onDeleteOrder,
-                        modifier = Modifier.testTag("delete_order_button_${order.orderId}")
+                        modifier = Modifier
+                            .size(34.dp)
+                            .testTag("delete_order_button_${order.orderId}")
                     ) {
-                        Icon(imageVector = Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFF71717A))
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "Delete",
+                            tint = Color(0xFFDC2626),
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
             }
@@ -899,8 +963,13 @@ fun OrderCard(
                         val completedQty = item.completedQuantity
 
                         for (unitIndex in 1..qty) {
-                            val claimKey = KdsQueueBuilder.buildClaimKey(order.orderId, item.id, unitIndex)
-                            val unitClaim = kdsClaimsByKey[claimKey]
+                            val unitClaim = KdsQueueBuilder.findClaim(
+                                claimsByKey = kdsClaimsByKey,
+                                orderId = order.orderId,
+                                itemId = item.id,
+                                itemName = item.itemName,
+                                unitIndex = unitIndex
+                            )
                             val (unitStage, baristaAttribution) = KdsQueueBuilder.resolveUnitDisplayState(
                                 order = order,
                                 item = item,
@@ -1114,7 +1183,7 @@ fun StatusBadge(
         modifier = modifier
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 5.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
@@ -1122,14 +1191,17 @@ fun StatusBadge(
                 imageVector = icon,
                 contentDescription = null,
                 tint = contentColor,
-                modifier = Modifier.size(12.dp)
+                modifier = Modifier.size(11.dp)
             )
             Spacer(modifier = Modifier.width(3.dp))
             Text(
                 text = text,
-                fontSize = 10.sp,
+                fontSize = 9.5.sp,
                 fontWeight = FontWeight.Bold,
-                color = textColor
+                color = textColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

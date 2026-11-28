@@ -2,7 +2,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/admin-auth';
 import { normalizeStaffKey } from '@/lib/domain/attendance';
 import { getIstDateKey, getIstDayBoundsMs } from '@/lib/domain/ist';
-import { buildFifoPendingQueue, resolveBaristaColorHex } from '@/lib/domain/kds';
+import {
+  buildCanonicalClaimKey,
+  buildFifoPendingQueue,
+  normalizeItemKey,
+  resolveBaristaColorHex,
+} from '@/lib/domain/kds';
 import { KdsItemClaim, StaffRosterMember } from '@/lib/domain/types';
 import {
   fetchOrdersInRangeServer,
@@ -67,8 +72,8 @@ export async function POST(request: NextRequest) {
     const unitIndex = Number(body?.unitIndex || 1);
     const staffName = String(body?.staffName || auth.session.operatorName || 'Admin').trim();
 
-    if (!orderId || !itemId) {
-      return NextResponse.json({ error: 'Missing orderId or itemId' }, { status: 400 });
+    if (!orderId || (!itemId && !itemName)) {
+      return NextResponse.json({ error: 'Missing orderId or item identifier' }, { status: 400 });
     }
 
     const [claims, roster] = await Promise.all([
@@ -76,12 +81,24 @@ export async function POST(request: NextRequest) {
       getSyncMetadataJson<StaffRosterMember[]>('attendance_staff_roster', []),
     ]);
 
-    const key = `${orderId}_${itemId}_${unitIndex}`;
+    const key = itemName.trim()
+      ? buildCanonicalClaimKey(orderId, itemName, unitIndex)
+      : `${orderId}_${itemId}_${unitIndex}`;
+    const targetNormName = itemName.trim() ? normalizeItemKey(itemName) : '';
     const now = Date.now();
     const cutoff = now - 24 * 60 * 60 * 1000;
-    const filteredClaims = claims.filter(
-      (c) => c.key !== key && (c.status === 'MAKING' || c.updatedAt >= cutoff)
-    );
+    const filteredClaims = claims.filter((c) => {
+      if (c.key === key) return false;
+      if (
+        c.orderId === orderId &&
+        c.unitIndex === unitIndex &&
+        ((targetNormName && c.itemName && normalizeItemKey(c.itemName) === targetNormName) ||
+          (itemId > 0 && c.itemId === itemId))
+      ) {
+        return false;
+      }
+      return c.status === 'MAKING' || c.updatedAt >= cutoff;
+    });
 
     const member = roster.find(
       (r) => normalizeStaffKey(r.name) === normalizeStaffKey(staffName)
@@ -127,14 +144,19 @@ export async function POST(request: NextRequest) {
 
       if (orderItems && orderItems.length > 0) {
         const targetItem = orderItems.find(
-          (it) => Number(it.id) === itemId || Number(it.menu_item_id) === itemId
+          (it) =>
+            (targetNormName && normalizeItemKey(String(it.item_name || '')) === targetNormName) ||
+            Number(it.id) === itemId ||
+            Number(it.menu_item_id) === itemId
         );
         if (targetItem) {
+          const itemNorm = normalizeItemKey(String(targetItem.item_name || itemName));
           const madeUnitsForItem = filteredClaims.filter(
             (c) =>
               c.orderId === orderId &&
-              c.itemId === itemId &&
-              c.status === 'MADE'
+              c.status === 'MADE' &&
+              ((c.itemName && normalizeItemKey(c.itemName) === itemNorm) ||
+                (itemId > 0 && c.itemId === itemId))
           ).length;
           const nextCompleted = Math.min(
             Number(targetItem.quantity || 1),

@@ -2009,6 +2009,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                cal1.get(Calendar.DAY_OF_YEAR) == cal2.get(Calendar.DAY_OF_YEAR)
     }
 
+    private val _isForceSyncing = MutableStateFlow(false)
+    val isForceSyncing: StateFlow<Boolean> = _isForceSyncing.asStateFlow()
+
+    fun forceSyncOrdersAndKds() {
+        if (_isForceSyncing.value) return
+        viewModelScope.launch {
+            _isForceSyncing.value = true
+            try {
+                val result = repository.forceRefreshOrdersAndKdsFromCloud()
+                result.onSuccess { res ->
+                    val message = if (res.prunedDeletedOrders > 0) {
+                        "Synced ${res.fetchedOrders} orders (${res.prunedDeletedOrders} deleted cleared) & KDS"
+                    } else {
+                        "Synced latest orders & KDS"
+                    }
+                    _uiState.update { it.copy(snackbarMessage = message) }
+                }.onFailure { err ->
+                    _uiState.update { it.copy(snackbarMessage = "Sync failed: ${err.message ?: "Check internet"}") }
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(snackbarMessage = "Sync failed: ${e.message}") }
+            } finally {
+                _isForceSyncing.value = false
+            }
+        }
+    }
+
     fun syncAllOrdersToSheets() {
         if (!requireAdmin("Syncing all orders to Google Sheets")) return
         viewModelScope.launch {

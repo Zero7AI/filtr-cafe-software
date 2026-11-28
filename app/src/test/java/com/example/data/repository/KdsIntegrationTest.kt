@@ -297,4 +297,140 @@ class KdsIntegrationTest {
         assertEquals("Leeladhar", synced.staffName)
         assertEquals("#2563EB", synced.colorHex)
     }
+
+    @Test
+    fun `concurrent claim upload merges existing cloud claims instead of overwriting other baristas`() = runTest {
+        val now = System.currentTimeMillis()
+        // Pre-populate cloud with Leeladhar's active claim on order #1049
+        val leelaKey = KdsQueueBuilder.buildCanonicalClaimKey("FLT-20261128-1049", "Hazelnut Frappe", 1)
+        val existingCloud = JSONArray().put(
+            JSONObject().apply {
+                put("key", leelaKey)
+                put("orderId", "FLT-20261128-1049")
+                put("itemId", 888)
+                put("itemName", "Hazelnut Frappe")
+                put("unitIndex", 1)
+                put("status", "MAKING")
+                put("staffName", "Leeladhar")
+                put("colorHex", "#2563EB")
+                put("updatedAt", now - 1_000L)
+            }
+        )
+        fakeMetadataStore["kds_claims_active"] = existingCloud.toString()
+
+        // Kanha claims Caramel Frappe on #1048 on a separate phone without having polled #1049 yet
+        db.orderDao().insertOrderWithItems(
+            OrderEntity(
+                orderId = "FLT-20261128-1048",
+                customerName = "Walk-in",
+                contactNumber = "",
+                totalAmount = 149.0,
+                timestamp = now,
+                isMade = false,
+                isPaid = true,
+                isDelivered = false,
+                syncStatus = "SYNCED"
+            ),
+            listOf(
+                OrderItemEntity(
+                    id = 5491,
+                    orderId = "FLT-20261128-1048",
+                    menuItemId = 1,
+                    itemName = "Caramel Frappe",
+                    itemPrice = 149.0,
+                    quantity = 1,
+                    subtotal = 149.0,
+                    completedQuantity = 0
+                )
+            )
+        )
+
+        val tapResult = repository.handleKdsItemTap(
+            orderId = "FLT-20261128-1048",
+            itemId = 5491,
+            unitIndex = 1,
+            baristaName = "Kanha"
+        )
+        assertTrue(tapResult is FiltrRepository.KdsTapOutcome.Claimed)
+        awaitManagedSyncJobs()
+
+        val savedArr = JSONArray(fakeMetadataStore["kds_claims_active"]!!)
+        val savedStaff = (0 until savedArr.length()).map { savedArr.getJSONObject(it).getString("staffName") }.toSet()
+        assertTrue(savedStaff.contains("Leeladhar"))
+        assertTrue(savedStaff.contains("Kanha"))
+    }
+
+    @Test
+    fun `reconcileRemoteOrdersSnapshot prunes remotely deleted SYNCED orders while preserving PENDING offline orders`() = runTest {
+        val now = System.currentTimeMillis()
+        val oldTs = now - 60_000L
+
+        // Deleted in cloud (SYNCED locally -> should be pruned)
+        db.orderDao().insertOrderWithItems(
+            OrderEntity(
+                orderId = "FLT-20261128-1048",
+                customerName = "Deleted Demo",
+                contactNumber = "",
+                totalAmount = 149.0,
+                timestamp = oldTs,
+                syncStatus = "SYNCED"
+            ),
+            listOf(
+                OrderItemEntity(
+                    id = 10,
+                    orderId = "FLT-20261128-1048",
+                    menuItemId = 1,
+                    itemName = "Caramel Frappe",
+                    itemPrice = 149.0,
+                    quantity = 1,
+                    subtotal = 149.0
+                )
+            )
+        )
+        // Offline PENDING order not yet in cloud -> must NEVER be pruned
+        db.orderDao().insertOrderWithItems(
+            OrderEntity(
+                orderId = "FLT-20261128-1050",
+                customerName = "Offline Pending",
+                contactNumber = "",
+                totalAmount = 99.0,
+                timestamp = oldTs,
+                syncStatus = "PENDING"
+            ),
+            listOf(
+                OrderItemEntity(
+                    id = 11,
+                    orderId = "FLT-20261128-1050",
+                    menuItemId = 2,
+                    itemName = "Espresso",
+                    itemPrice = 99.0,
+                    quantity = 1,
+                    subtotal = 99.0
+                )
+            )
+        )
+
+        // First: truncated snapshot must NOT prune anything
+        val truncatedPruned = repository.reconcileRemoteOrdersSnapshot(
+            SupabaseService.RemoteOrdersSnapshot(
+                orders = emptyList(),
+                windowStartMs = oldTs - 10_000L,
+                isTruncated = true
+            )
+        )
+        assertEquals(0, truncatedPruned)
+        assertTrue(db.orderDao().getOrderById("FLT-20261128-1048") != null)
+
+        // Second: full non-truncated snapshot -> prunes 1048 (SYNCED), keeps 1050 (PENDING)
+        val pruned = repository.reconcileRemoteOrdersSnapshot(
+            SupabaseService.RemoteOrdersSnapshot(
+                orders = emptyList(),
+                windowStartMs = oldTs - 10_000L,
+                isTruncated = false
+            )
+        )
+        assertEquals(1, pruned)
+        assertEquals(null, db.orderDao().getOrderById("FLT-20261128-1048"))
+        assertTrue(db.orderDao().getOrderById("FLT-20261128-1050") != null)
+    }
 }

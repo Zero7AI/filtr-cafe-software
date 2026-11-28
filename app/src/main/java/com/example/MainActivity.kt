@@ -997,6 +997,7 @@ class MainActivity : ComponentActivity() {
                                     val ordersList by viewModel.ordersList.collectAsStateWithLifecycle()
                                     val allMenuItems by viewModel.menuItems.collectAsStateWithLifecycle()
                                     val kdsClaimsByKey by viewModel.kdsClaimsByKey.collectAsStateWithLifecycle()
+                                    val isForceSyncing by viewModel.isForceSyncing.collectAsStateWithLifecycle()
                                     OrdersScreen(
                                         state = uiState,
                                         ordersList = ordersList,
@@ -1023,7 +1024,9 @@ class MainActivity : ComponentActivity() {
                                         onOrdersDateFilterChanged = { viewModel.setOrdersDateFilter(it) },
                                         onOpenOrdersDatePicker = { viewModel.openOrdersDatePicker() },
                                         onDismissOrdersDatePicker = { viewModel.dismissOrdersDatePicker() },
-                                        onOrdersDateRangeSelected = { start, end -> viewModel.setOrdersCustomDateRange(start, end) }
+                                        onOrdersDateRangeSelected = { start, end -> viewModel.setOrdersCustomDateRange(start, end) },
+                                        isRefreshing = isForceSyncing,
+                                        onRefreshFromCloud = { viewModel.forceSyncOrdersAndKds() }
                                     )
                                 }
                                 FiltrTab.MENU -> {
@@ -1370,6 +1373,7 @@ class MainActivity : ComponentActivity() {
                                     val paidOnlyFilter by viewModel.kdsPaidOnlyFilter.collectAsStateWithLifecycle()
                                     val todayOnlyFilter by viewModel.kdsTodayOnlyFilter.collectAsStateWithLifecycle()
                                     val onDutyStaffKeys by viewModel.onDutyStaffKeysToday.collectAsStateWithLifecycle()
+                                    val isForceSyncing by viewModel.isForceSyncing.collectAsStateWithLifecycle()
                                     KdsScreen(
                                         queueItems = queueItems,
                                         availableBaristas = availableBaristas,
@@ -1383,7 +1387,9 @@ class MainActivity : ComponentActivity() {
                                         onTogglePaidOnlyFilter = { viewModel.setKdsPaidOnlyFilter(it) },
                                         onToggleTodayOnlyFilter = { viewModel.setKdsTodayOnlyFilter(it) },
                                         onTapQueueItem = { viewModel.onKdsItemTap(it) },
-                                        onUnclaimQueueItem = { viewModel.onKdsItemUnclaim(it) }
+                                        onUnclaimQueueItem = { viewModel.onKdsItemUnclaim(it) },
+                                        isRefreshing = isForceSyncing,
+                                        onRefreshFromCloud = { viewModel.forceSyncOrdersAndKds() }
                                     )
                                 }
                             }

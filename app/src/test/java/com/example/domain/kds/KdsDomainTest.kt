@@ -185,4 +185,58 @@ class KdsDomainTest {
         assertTrue(someshFirst.startsWith("#"))
         assertEquals(0xFFDC2626L, KdsBaristaColorPalette.parseComposeColor("#DC2626"))
     }
+
+    @Test
+    fun `canonical claim key matches across phones even when local Room itemId differs`() {
+        val remoteOrderPhoneB = OrderWithItems(
+            order = OrderEntity(
+                orderId = "FLT-20261128-1048",
+                customerName = "Walk-in",
+                contactNumber = "",
+                totalAmount = 149.0,
+                timestamp = 5_000L,
+                isMade = false,
+                isPaid = false,
+                isDelivered = false,
+                syncStatus = "SYNCED",
+                notes = ""
+            ),
+            items = listOf(
+                OrderItemEntity(
+                    id = 2391, // Phone B generated a different auto-increment Room itemId than Phone A (5491)
+                    orderId = "FLT-20261128-1048",
+                    menuItemId = 9,
+                    itemName = "CARAMEL FRAPPE",
+                    itemPrice = 149.0,
+                    quantity = 1,
+                    subtotal = 149.0,
+                    completedQuantity = 0
+                )
+            )
+        )
+
+        val canonicalKeyFromPhoneA = KdsQueueBuilder.buildCanonicalClaimKey("FLT-20261128-1048", "CARAMEL FRAPPE", 1)
+        val claims = mapOf(
+            canonicalKeyFromPhoneA to KdsItemClaimEntity(
+                key = canonicalKeyFromPhoneA,
+                orderId = "FLT-20261128-1048",
+                itemId = 5491,
+                itemName = "CARAMEL FRAPPE",
+                unitIndex = 1,
+                status = "MAKING",
+                staffName = "Kanha",
+                colorHex = "#DC2626",
+                updatedAt = 5_500L
+            )
+        )
+
+        val queueOnPhoneB = KdsQueueBuilder.buildFifoPendingQueue(
+            orders = listOf(remoteOrderPhoneB),
+            claimsByKey = claims,
+            rosterByNormalizedName = emptyMap()
+        )
+        assertEquals(1, queueOnPhoneB.size)
+        assertEquals(KdsUnitStage.MAKING, queueOnPhoneB[0].stage)
+        assertEquals("Kanha", queueOnPhoneB[0].claimedByStaff)
+    }
 }

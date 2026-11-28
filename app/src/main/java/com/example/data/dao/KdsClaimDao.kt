@@ -30,4 +30,10 @@ interface KdsClaimDao {
 
     @Query("DELETE FROM kds_item_claims WHERE updatedAt < :olderThanMs AND status = 'MADE'")
     suspend fun deleteOldMadeClaims(olderThanMs: Long)
+
+    @Query("DELETE FROM kds_item_claims WHERE orderId = :orderId")
+    suspend fun deleteClaimsForOrder(orderId: String)
+
+    @Query("DELETE FROM kds_item_claims WHERE `key` = :key")
+    suspend fun deleteClaimByKey(key: String)
 }

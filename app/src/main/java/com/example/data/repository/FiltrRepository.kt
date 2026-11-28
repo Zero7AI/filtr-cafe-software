@@ -233,93 +233,166 @@ class FiltrRepository(
      * Start Supabase polling listeners that sync remote changes into Room DB.
      * This is the primary cloud sync method (replaces Firestore listeners).
      */
+    data class ForceCloudSyncResult(
+        val fetchedOrders: Int,
+        val prunedDeletedOrders: Int,
+        val claimsSynced: Boolean
+    )
+
+    suspend fun reconcileRemoteOrdersSnapshot(snapshot: SupabaseService.RemoteOrdersSnapshot): Int {
+        val remoteOrders = snapshot.orders
+        for (remoteOrder in remoteOrders) {
+            try {
+                val orderId = remoteOrder.order.orderId
+                if (orderId in pendingOrderDeletions) continue
+                val localOrder = orderDao.getOrderById(orderId)
+
+                if (localOrder == null) {
+                    if (remoteOrder.items.isNotEmpty()) {
+                        val itemsForRoom = remoteOrder.items.map { it.copy(id = 0) }
+                        orderDao.insertOrderWithItems(
+                            remoteOrder.order.copy(syncStatus = "SYNCED"),
+                            itemsForRoom
+                        )
+                        Log.d(TAG, "Supabase: Synced new order: $orderId")
+                    }
+                } else {
+                    val localIsPending = localOrder.order.syncStatus == "PENDING"
+
+                    // Detect if remote order has different items/SKUs (e.g. edited from 3 to 5 SKUs on another phone)
+                    val itemsDiffer = localOrder.items.size != remoteOrder.items.size ||
+                            localOrder.items.sumOf { it.quantity } != remoteOrder.items.sumOf { it.quantity } ||
+                            kotlin.math.abs(localOrder.order.totalAmount - remoteOrder.order.totalAmount) > 0.01 ||
+                            localOrder.items.map { it.itemName }.sorted() != remoteOrder.items.map { it.itemName }.sorted()
+
+                    if (itemsDiffer) {
+                        // Guard against transient empty items emitted mid-write during remote saveOrder
+                        if (!localIsPending && remoteOrder.items.isNotEmpty()) {
+                            val itemsForRoom = remoteOrder.items.map { it.copy(id = 0) }
+                            orderDao.updateOrderWithItems(
+                                remoteOrder.order.copy(syncStatus = "SYNCED"),
+                                itemsForRoom
+                            )
+                            Log.d(TAG, "Supabase: Synced edited order items for $orderId (${itemsForRoom.size} items)")
+                        }
+                    } else {
+                        // Items match: Reconcile item completions without deleting/reinserting rows
+                        for (remoteItem in remoteOrder.items) {
+                            val localItem = localOrder.items.find { it.itemName.equals(remoteItem.itemName, ignoreCase = true) }
+                            if (localItem != null) {
+                                // If local is pending, never revert local completed progress with older remote data
+                                val resolvedQty = if (localIsPending) {
+                                    maxOf(localItem.completedQuantity, remoteItem.completedQuantity)
+                                } else {
+                                    remoteItem.completedQuantity
+                                }
+                                val resolvedTs = if (resolvedQty > 0) {
+                                    maxOf(localItem.completedTimestamp, remoteItem.completedTimestamp)
+                                } else 0L
+
+                                if (localItem.completedQuantity != resolvedQty || localItem.completedTimestamp != resolvedTs) {
+                                    orderDao.updateOrderItemCompletedQuantity(localItem.id, resolvedQty, resolvedTs)
+                                }
+                            }
+                        }
+
+                        // Update order status: Reconcile status fields so remote updates (paid, made, delivered) reflect across devices
+                        val statusDiffers = localOrder.order.isPaid != remoteOrder.order.isPaid ||
+                                localOrder.order.isDelivered != remoteOrder.order.isDelivered ||
+                                localOrder.order.isMade != remoteOrder.order.isMade ||
+                                localOrder.order.paymentMode != remoteOrder.order.paymentMode
+
+                        if (localOrder.order.syncStatus != "PENDING" && statusDiffers) {
+                            orderDao.updateOrder(
+                                localOrder.order.copy(
+                                    isPaid = remoteOrder.order.isPaid,
+                                    paymentMode = remoteOrder.order.paymentMode,
+                                    isMade = remoteOrder.order.isMade,
+                                    isDelivered = remoteOrder.order.isDelivered,
+                                    completedTimestamp = maxOf(localOrder.order.completedTimestamp, remoteOrder.order.completedTimestamp),
+                                    syncStatus = "SYNCED"
+                                )
+                            )
+                            Log.d(TAG, "Supabase: Synced status update for $orderId (paid=${remoteOrder.order.isPaid}, made=${remoteOrder.order.isMade}, delivered=${remoteOrder.order.isDelivered})")
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Supabase: Error syncing order: ${e.message}")
+            }
+        }
+
+        var prunedCount = 0
+        if (!snapshot.isTruncated) {
+            try {
+                val remoteOrderIds = remoteOrders.map { it.order.orderId }.toHashSet()
+                val localSyncedIds = orderDao.getSyncedOrderIdsSince(snapshot.windowStartMs)
+                val now = System.currentTimeMillis()
+                for (localId in localSyncedIds) {
+                    if (localId in remoteOrderIds) continue
+                    val localOrder = orderDao.getOrderById(localId) ?: continue
+                    if (localOrder.order.syncStatus != "SYNCED") continue
+                    if ((now - localOrder.order.timestamp) < 10_000L) continue
+                    runInTransaction {
+                        orderDao.deleteOrderItemsByOrderId(localId)
+                        orderDao.deleteOrder(localId)
+                        kdsClaimDao?.deleteClaimsForOrder(localId)
+                    }
+                    prunedCount++
+                    Log.d(TAG, "Supabase: Pruned locally deleted order $localId")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Supabase: Error pruning deleted orders: ${e.message}")
+            }
+        }
+        return prunedCount
+    }
+
+    suspend fun forceRefreshOrdersAndKdsFromCloud(): Result<ForceCloudSyncResult> {
+        if (!supabaseService.isInitialized) {
+            return Result.failure(Exception("Cloud sync not connected"))
+        }
+        try {
+            syncPendingOrdersToSupabase()
+        } catch (e: Exception) {
+            Log.w(TAG, "forceRefresh pending upload warning: ${e.message}")
+        }
+        val windowStart = System.currentTimeMillis() - (48L * 60L * 60L * 1000L)
+        val snapshotResult = supabaseService.fetchOrdersSnapshot(syncWindowMs = windowStart, maxTotal = 1000)
+        val snapshot = snapshotResult.getOrElse { return Result.failure(it) }
+        val pruned = reconcileRemoteOrdersSnapshot(snapshot)
+        reconcileKdsClaimsFromCloud()
+        return Result.success(
+            ForceCloudSyncResult(
+                fetchedOrders = snapshot.orders.size,
+                prunedDeletedOrders = pruned,
+                claimsSynced = true
+            )
+        )
+    }
+
     fun startSupabaseListeners(scope: CoroutineScope) {
         managedScope = scope
         if (!supabaseService.isInitialized) return
 
-        // Listen to order changes from Supabase (polling every 2s)
+        // Listen to order changes + remote deletion pruning from Supabase (polling every 2s)
         scope.launch(Dispatchers.IO) {
-            supabaseService.listenToOrders().collect { remoteOrders ->
-                for (remoteOrder in remoteOrders) {
-                    try {
-                        val orderId = remoteOrder.order.orderId
-                        if (orderId in pendingOrderDeletions) continue
-                        val localOrder = orderDao.getOrderById(orderId)
+            supabaseService.listenToOrdersSnapshots().collect { snapshot ->
+                reconcileRemoteOrdersSnapshot(snapshot)
+            }
+        }
 
-                        if (localOrder == null) {
-                            if (remoteOrder.items.isNotEmpty()) {
-                                val itemsForRoom = remoteOrder.items.map { it.copy(id = 0) }
-                                orderDao.insertOrderWithItems(
-                                    remoteOrder.order.copy(syncStatus = "SYNCED"),
-                                    itemsForRoom
-                                )
-                                Log.d(TAG, "Supabase: Synced new order: $orderId")
-                            }
-                        } else {
-                            val localIsPending = localOrder.order.syncStatus == "PENDING"
-
-                            // Detect if remote order has different items/SKUs (e.g. edited from 3 to 5 SKUs on another phone)
-                            val itemsDiffer = localOrder.items.size != remoteOrder.items.size ||
-                                    localOrder.items.sumOf { it.quantity } != remoteOrder.items.sumOf { it.quantity } ||
-                                    kotlin.math.abs(localOrder.order.totalAmount - remoteOrder.order.totalAmount) > 0.01 ||
-                                    localOrder.items.map { it.itemName }.sorted() != remoteOrder.items.map { it.itemName }.sorted()
-
-                            if (itemsDiffer) {
-                                // Guard against transient empty items emitted mid-write during remote saveOrder
-                                if (!localIsPending && remoteOrder.items.isNotEmpty()) {
-                                    val itemsForRoom = remoteOrder.items.map { it.copy(id = 0) }
-                                    orderDao.updateOrderWithItems(
-                                        remoteOrder.order.copy(syncStatus = "SYNCED"),
-                                        itemsForRoom
-                                    )
-                                    Log.d(TAG, "Supabase: Synced edited order items for $orderId (${itemsForRoom.size} items)")
-                                }
-                            } else {
-                                // Items match: Reconcile item completions without deleting/reinserting rows
-                                for (remoteItem in remoteOrder.items) {
-                                    val localItem = localOrder.items.find { it.itemName.equals(remoteItem.itemName, ignoreCase = true) }
-                                    if (localItem != null) {
-                                        // If local is pending, never revert local completed progress with older remote data
-                                        val resolvedQty = if (localIsPending) {
-                                            maxOf(localItem.completedQuantity, remoteItem.completedQuantity)
-                                        } else {
-                                            remoteItem.completedQuantity
-                                        }
-                                        val resolvedTs = if (resolvedQty > 0) {
-                                            maxOf(localItem.completedTimestamp, remoteItem.completedTimestamp)
-                                        } else 0L
-
-                                        if (localItem.completedQuantity != resolvedQty || localItem.completedTimestamp != resolvedTs) {
-                                            orderDao.updateOrderItemCompletedQuantity(localItem.id, resolvedQty, resolvedTs)
-                                        }
-                                    }
-                                }
-
-                                // Update order status: Reconcile status fields so remote updates (paid, made, delivered) reflect across devices
-                                val statusDiffers = localOrder.order.isPaid != remoteOrder.order.isPaid ||
-                                        localOrder.order.isDelivered != remoteOrder.order.isDelivered ||
-                                        localOrder.order.isMade != remoteOrder.order.isMade ||
-                                        localOrder.order.paymentMode != remoteOrder.order.paymentMode
-
-                                if (localOrder.order.syncStatus != "PENDING" && statusDiffers) {
-                                    orderDao.updateOrder(
-                                        localOrder.order.copy(
-                                            isPaid = remoteOrder.order.isPaid,
-                                            paymentMode = remoteOrder.order.paymentMode,
-                                            isMade = remoteOrder.order.isMade,
-                                            isDelivered = remoteOrder.order.isDelivered,
-                                            completedTimestamp = maxOf(localOrder.order.completedTimestamp, remoteOrder.order.completedTimestamp),
-                                            syncStatus = "SYNCED"
-                                        )
-                                    )
-                                    Log.d(TAG, "Supabase: Synced status update for $orderId (paid=${remoteOrder.order.isPaid}, made=${remoteOrder.order.isMade}, delivered=${remoteOrder.order.isDelivered})")
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Supabase: Error syncing order: ${e.message}")
-                    }
+        // Fast KDS claim sync polling (every 2.5s) so baristas see live claims across devices
+        scope.launch(Dispatchers.IO) {
+            while (true) {
+                try {
+                    reconcileKdsClaimsFromCloud()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Fast KDS claim poll error: ${e.message}")
                 }
+                kotlinx.coroutines.delay(2_500L)
             }
         }
 
@@ -1206,10 +1279,19 @@ class FiltrRepository(
             val claimDao = kdsClaimDao
             if (claimDao != null && targetItem != null) {
                 val cleanStaff = performedByStaff.trim()
+                val orderClaims = claimDao.getClaimsForOrder(orderId)
+                val targetNormName = KdsQueueBuilder.normalizeItemKey(targetItem.itemName)
                 var claimUpdated = false
                 for (unitIndex in 1..targetItem.quantity) {
-                    val claimKey = KdsQueueBuilder.buildClaimKey(orderId, itemId, unitIndex)
-                    val existing = claimDao.getClaim(claimKey)
+                    val canonicalKey = KdsQueueBuilder.buildCanonicalClaimKey(orderId, targetItem.itemName, unitIndex)
+                    val legacyKey = KdsQueueBuilder.buildClaimKey(orderId, itemId, unitIndex)
+                    val existing = claimDao.getClaim(canonicalKey)
+                        ?: claimDao.getClaim(legacyKey)
+                        ?: orderClaims.firstOrNull {
+                            it.unitIndex == unitIndex &&
+                                ((it.itemName.isNotBlank() && KdsQueueBuilder.normalizeItemKey(it.itemName) == targetNormName) ||
+                                    it.itemId == itemId)
+                        }
                     if (unitIndex <= completedQty) {
                         if (existing?.status != "MADE") {
                             val effectiveStaff = existing?.staffName?.takeIf { it.isNotBlank() } ?: cleanStaff
@@ -1219,9 +1301,12 @@ class FiltrRepository(
                             } else {
                                 ""
                             }
+                            if (existing != null && existing.key != canonicalKey) {
+                                claimDao.deleteClaimByKey(existing.key)
+                            }
                             claimDao.upsertClaim(
                                 KdsItemClaimEntity(
-                                    key = claimKey,
+                                    key = canonicalKey,
                                     orderId = orderId,
                                     itemId = itemId,
                                     itemName = targetItem.itemName,
@@ -1402,6 +1487,7 @@ class FiltrRepository(
         runInTransaction {
             orderDao.deleteOrderItemsByOrderId(orderId)
             orderDao.deleteOrder(orderId)
+            kdsClaimDao?.deleteClaimsForOrder(orderId)
         }
 
         // Delete from Supabase / Firestore
@@ -3374,8 +3460,18 @@ class FiltrRepository(
             return KdsTapOutcome.Ignored
         }
 
-        val claimKey = KdsQueueBuilder.buildClaimKey(orderId, itemId, unitIndex)
+        val claimKey = KdsQueueBuilder.buildCanonicalClaimKey(orderId, targetItem.itemName, unitIndex)
+        val legacyKey = KdsQueueBuilder.buildClaimKey(orderId, itemId, unitIndex)
+        val targetNormName = KdsQueueBuilder.normalizeItemKey(targetItem.itemName)
         val existingClaim = dao.getClaim(claimKey)
+            ?: dao.getClaim(legacyKey)
+            ?: dao.getClaimsForOrder(orderId)
+                .filter {
+                    it.unitIndex == unitIndex &&
+                        ((it.itemName.isNotBlank() && KdsQueueBuilder.normalizeItemKey(it.itemName) == targetNormName) ||
+                            it.itemId == itemId)
+                }
+                .maxByOrNull { it.updatedAt }
         if (existingClaim?.status == "MADE") {
             return KdsTapOutcome.Ignored
         }
@@ -3386,6 +3482,9 @@ class FiltrRepository(
 
         // Tap 1: PENDING -> MAKING
         if (existingClaim == null || existingClaim.status != "MAKING") {
+            if (existingClaim != null && existingClaim.key != claimKey) {
+                dao.deleteClaimByKey(existingClaim.key)
+            }
             val claim = KdsItemClaimEntity(
                 key = claimKey,
                 orderId = orderId,
@@ -3418,7 +3517,12 @@ class FiltrRepository(
         val effectiveColor = existingClaim.colorHex.ifBlank {
             KdsBaristaColorPalette.resolveColorHex(effectiveBarista, baristaColorHex)
         }
+        if (existingClaim.key != claimKey) {
+            dao.deleteClaimByKey(existingClaim.key)
+        }
         val completedClaim = existingClaim.copy(
+            key = claimKey,
+            itemName = existingClaim.itemName.ifBlank { targetItem.itemName },
             status = "MADE",
             staffName = effectiveBarista,
             colorHex = effectiveColor,
@@ -3430,7 +3534,11 @@ class FiltrRepository(
         // never prematurely marks earlier units as done.
         val orderClaims = dao.getClaimsForOrder(orderId)
         val itemClaimsByUnit = orderClaims
-            .filter { it.itemId == itemId }
+            .filter {
+                (it.itemName.isNotBlank() && KdsQueueBuilder.normalizeItemKey(it.itemName) == targetNormName) ||
+                    it.itemId == itemId
+            }
+            .sortedBy { it.updatedAt }
             .associateBy { it.unitIndex }
 
         var contiguousDone = 0
@@ -3452,7 +3560,14 @@ class FiltrRepository(
         var allOrderUnitsDone = false
         if (refreshedOrder != null && refreshedOrder.items.isNotEmpty()) {
             allOrderUnitsDone = refreshedOrder.items.all { orderItem ->
-                val claimsForThisItem = orderClaims.filter { it.itemId == orderItem.id }.associateBy { it.unitIndex }
+                val itemNorm = KdsQueueBuilder.normalizeItemKey(orderItem.itemName)
+                val claimsForThisItem = orderClaims
+                    .filter {
+                        (it.itemName.isNotBlank() && KdsQueueBuilder.normalizeItemKey(it.itemName) == itemNorm) ||
+                            it.itemId == orderItem.id
+                    }
+                    .sortedBy { it.updatedAt }
+                    .associateBy { it.unitIndex }
                 (1..orderItem.quantity).all { u ->
                     u <= orderItem.completedQuantity || claimsForThisItem[u]?.status == "MADE"
                 }
@@ -3519,8 +3634,22 @@ class FiltrRepository(
 
     suspend fun unclaimKdsItem(orderId: String, itemId: Int, unitIndex: Int): Boolean {
         val dao = kdsClaimDao ?: return false
-        val claimKey = KdsQueueBuilder.buildClaimKey(orderId, itemId, unitIndex)
-        val existing = dao.getClaim(claimKey) ?: return false
+        val targetItem = orderDao.getOrderById(orderId)?.items?.find { it.id == itemId }
+        val canonicalKey = targetItem?.let {
+            KdsQueueBuilder.buildCanonicalClaimKey(orderId, it.itemName, unitIndex)
+        }
+        val legacyKey = KdsQueueBuilder.buildClaimKey(orderId, itemId, unitIndex)
+        val existing = canonicalKey?.let { dao.getClaim(it) }
+            ?: dao.getClaim(legacyKey)
+            ?: targetItem?.let { item ->
+                val norm = KdsQueueBuilder.normalizeItemKey(item.itemName)
+                dao.getClaimsForOrder(orderId).firstOrNull {
+                    it.unitIndex == unitIndex &&
+                        ((it.itemName.isNotBlank() && KdsQueueBuilder.normalizeItemKey(it.itemName) == norm) ||
+                            it.itemId == itemId)
+                }
+            }
+            ?: return false
         if (existing.status != "MAKING") return false
         dao.upsertClaim(
             existing.copy(
@@ -3536,6 +3665,14 @@ class FiltrRepository(
             }
         }
         return true
+    }
+
+    private fun resolveSemanticClaimKey(claim: KdsItemClaimEntity): String {
+        return if (claim.itemName.isNotBlank()) {
+            KdsQueueBuilder.buildCanonicalClaimKey(claim.orderId, claim.itemName, claim.unitIndex)
+        } else {
+            claim.key
+        }
     }
 
     private fun kdsClaimToJson(claim: KdsItemClaimEntity): JSONObject {
@@ -3569,17 +3706,51 @@ class FiltrRepository(
         )
     }
 
-    private suspend fun syncKdsClaimsToCloud() {
+    private suspend fun syncKdsClaimsToCloud(prefetchedCloudJson: String? = null) {
         val dao = kdsClaimDao ?: return
         try {
             val now = System.currentTimeMillis()
             dao.deleteOldMadeClaims(now - 48L * 60L * 60L * 1000L)
             val cutoff = now - 24L * 60L * 60L * 1000L
-            val claimsToSync = dao.getAllClaimsSync().filter {
-                it.status == "MAKING" || it.updatedAt >= cutoff
+            val localClaims = dao.getAllClaimsSync()
+            val mergedBySemantic = linkedMapOf<String, KdsItemClaimEntity>()
+            for (claim in localClaims) {
+                if (claim.status != "MAKING" && claim.updatedAt < cutoff) continue
+                val semKey = resolveSemanticClaimKey(claim)
+                val existing = mergedBySemantic[semKey]
+                if (existing == null || claim.updatedAt >= existing.updatedAt) {
+                    mergedBySemantic[semKey] = claim
+                }
             }
+
+            // Merge with current cloud claims before saving so concurrent baristas never overwrite each other
+            val cloudJson = prefetchedCloudJson ?: if (supabaseService.isInitialized) {
+                supabaseService.fetchKdsClaims()
+            } else null
+            val toUpsertLocal = mutableListOf<KdsItemClaimEntity>()
+            if (!cloudJson.isNullOrBlank() && cloudJson.trimStart().startsWith("[")) {
+                val arr = JSONArray(cloudJson)
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val cloudClaim = kdsClaimFromJson(o) ?: continue
+                    if (cloudClaim.status != "MAKING" && cloudClaim.updatedAt < cutoff) continue
+                    val semKey = resolveSemanticClaimKey(cloudClaim)
+                    val current = mergedBySemantic[semKey]
+                    if (current == null || cloudClaim.updatedAt > current.updatedAt) {
+                        if (current != null && current.key != cloudClaim.key) {
+                            dao.deleteClaimByKey(current.key)
+                        }
+                        mergedBySemantic[semKey] = cloudClaim
+                        toUpsertLocal.add(cloudClaim)
+                    }
+                }
+            }
+            if (toUpsertLocal.isNotEmpty()) {
+                dao.upsertClaims(toUpsertLocal)
+            }
+
             val arr = JSONArray()
-            for (claim in claimsToSync) {
+            for (claim in mergedBySemantic.values) {
                 arr.put(kdsClaimToJson(claim))
             }
             supabaseService.saveKdsClaims(arr.toString())
@@ -3594,19 +3765,24 @@ class FiltrRepository(
             try {
                 val rawJson = supabaseService.fetchKdsClaims()
                 val localClaims = dao.getAllClaimsSync()
-                if (!rawJson.isNullOrBlank() && rawJson.startsWith("[")) {
+                if (!rawJson.isNullOrBlank() && rawJson.trimStart().startsWith("[")) {
                     val arr = JSONArray(rawJson)
                     val localByKey = localClaims.associateBy { it.key }
-                    val cloudKeys = mutableSetOf<String>()
+                    val localBySemantic = localClaims.associateBy { resolveSemanticClaimKey(it) }
+                    val cloudSemanticKeys = mutableSetOf<String>()
                     val toUpsert = mutableListOf<KdsItemClaimEntity>()
                     var localHasNewer = false
 
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
                         val cloudClaim = kdsClaimFromJson(o) ?: continue
-                        cloudKeys.add(cloudClaim.key)
-                        val local = localByKey[cloudClaim.key]
+                        val semKey = resolveSemanticClaimKey(cloudClaim)
+                        cloudSemanticKeys.add(semKey)
+                        val local = localByKey[cloudClaim.key] ?: localBySemantic[semKey]
                         if (local == null || cloudClaim.updatedAt > local.updatedAt) {
+                            if (local != null && local.key != cloudClaim.key) {
+                                dao.deleteClaimByKey(local.key)
+                            }
                             toUpsert.add(cloudClaim)
                         } else if (local.updatedAt > cloudClaim.updatedAt) {
                             localHasNewer = true
@@ -3616,14 +3792,19 @@ class FiltrRepository(
                     if (toUpsert.isNotEmpty()) {
                         dao.upsertClaims(toUpsert)
                     }
-                    if (localClaims.any { it.key !in cloudKeys && (it.status == "MAKING" || it.updatedAt >= System.currentTimeMillis() - 24L * 60L * 60L * 1000L) }) {
+                    val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+                    if (localClaims.any {
+                            resolveSemanticClaimKey(it) !in cloudSemanticKeys &&
+                                (it.status == "MAKING" || it.updatedAt >= cutoff)
+                        }
+                    ) {
                         localHasNewer = true
                     }
                     if (localHasNewer) {
-                        syncKdsClaimsToCloud()
+                        syncKdsClaimsToCloud(prefetchedCloudJson = rawJson)
                     }
                 } else if (localClaims.isNotEmpty()) {
-                    syncKdsClaimsToCloud()
+                    syncKdsClaimsToCloud(prefetchedCloudJson = "[]")
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "reconcileKdsClaimsFromCloud failed: ${e.message}")

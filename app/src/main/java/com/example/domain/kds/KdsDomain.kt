@@ -77,8 +77,43 @@ data class KdsQueueUnitItem(
 
 object KdsQueueBuilder {
 
+    fun normalizeItemKey(itemName: String): String =
+        itemName.trim().lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9]+"), "_")
+            .trim('_')
+            .ifBlank { "item" }
+
+    fun buildCanonicalClaimKey(orderId: String, itemName: String, unitIndex: Int): String =
+        "${orderId.trim()}_${normalizeItemKey(itemName)}_${unitIndex}"
+
     fun buildClaimKey(orderId: String, itemId: Int, unitIndex: Int): String =
         "${orderId}_${itemId}_${unitIndex}"
+
+    fun findClaim(
+        claimsByKey: Map<String, KdsItemClaimEntity>,
+        orderId: String,
+        itemId: Int,
+        itemName: String,
+        unitIndex: Int
+    ): KdsItemClaimEntity? {
+        if (claimsByKey.isEmpty()) return null
+        val canonicalKey = buildCanonicalClaimKey(orderId, itemName, unitIndex)
+        claimsByKey[canonicalKey]?.let { return it }
+        if (itemId > 0) {
+            claimsByKey[buildClaimKey(orderId, itemId, unitIndex)]?.let { return it }
+        }
+        val normalizedTarget = normalizeItemKey(itemName)
+        return claimsByKey.values
+            .filter { claim ->
+                claim.orderId == orderId &&
+                    claim.unitIndex == unitIndex &&
+                    (
+                        (claim.itemName.isNotBlank() && normalizeItemKey(claim.itemName) == normalizedTarget) ||
+                            (itemId > 0 && claim.itemId == itemId)
+                        )
+            }
+            .maxByOrNull { it.updatedAt }
+    }
 
     fun extractShortOrderNumber(orderId: String): String {
         val idx = orderId.lastIndexOf('-')
@@ -124,8 +159,8 @@ object KdsQueueBuilder {
 
             for (item in orderWithItems.items) {
                 for (unitIndex in 1..item.quantity) {
-                    val claimKey = buildClaimKey(order.orderId, item.id, unitIndex)
-                    val claim = claimsByKey[claimKey]
+                    val claimKey = buildCanonicalClaimKey(order.orderId, item.itemName, unitIndex)
+                    val claim = findClaim(claimsByKey, order.orderId, item.id, item.itemName, unitIndex)
                     val isDone = unitIndex <= item.completedQuantity || claim?.status == "MADE"
                     if (isDone) continue
 
