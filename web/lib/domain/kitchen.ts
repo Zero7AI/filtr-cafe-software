@@ -155,14 +155,122 @@ export function computeReorderRecommendation(
 
 export interface KitchenVarianceRow {
   item: KitchenInventoryItem;
+  carryoverFromDate: string | null;
   openingQty: number | null;
+  openingSealedQty: number;
+  openingOpenedQty: number;
+  openingOpenedRemainingQty: number;
+  purchasedInQty: number;
+  purchasedInPacks: number;
+  availableQty: number | null;
   closingQty: number | null;
+  closingSealedQty: number | null;
+  closingOpenedQty: number | null;
+  closingOpenedRemainingQty: number | null;
   wastageQty: number;
   wastageReason: string;
   consumedQty: number | null;
   posExpectedUsed: number | null;
+  posExpectedPacks: number | null;
+  algoRemainingQty: number | null;
+  doubleCheckDiff: number | null;
+  diffSeverity: 'NONE' | 'OK' | 'WARNING' | 'HIGH';
   unaccountedDiff: number | null;
   latestStatus: KitchenStockStatus;
+}
+
+export function formatCompactQty(v: number): string {
+  const r = round2(v);
+  return Math.abs(r - Math.round(r)) < 0.005 ? String(Math.round(r)) : String(r);
+}
+
+export function formatHumanUnitQty(qty: number, unitLabel: string): string {
+  const safe = Math.max(0, round2(qty));
+  const u = (unitLabel || 'pcs').trim();
+  const lower = u.toLowerCase();
+  if (lower === 'g' && safe >= 1000) return `${formatCompactQty(safe / 1000)} kg`;
+  if (lower === 'ml' && safe >= 1000) return `${formatCompactQty(safe / 1000)} L`;
+  return `${formatCompactQty(safe)} ${u}`;
+}
+
+export interface SealedOpenedBreakdown {
+  sealed: number;
+  openedCount: number;
+  openedRemaining: number;
+  primaryLabel: string;
+  secondaryLabel: string;
+}
+
+export function formatSealedAndOpenedBreakdown(
+  item: KitchenInventoryItem,
+  totalUsableQty: number,
+  explicitSealed?: number | null,
+  explicitOpenedQty?: number | null,
+  explicitOpenedRem?: number | null
+): SealedOpenedBreakdown {
+  const safeTotal = Math.max(0, round2(totalUsableQty));
+  const safePack = item.packSize > 0 ? item.packSize : 1;
+  const packWord = (item.containerLabel || 'packs').trim() || 'packs';
+
+  if (usesSealedOpenedMode(item.countingMode) && safePack > 0) {
+    let sealed: number;
+    let openedCount: number;
+    let openedRemaining: number;
+    if (explicitSealed !== undefined && explicitSealed !== null) {
+      sealed = Math.max(0, Math.round(explicitSealed * 100) / 100);
+      openedCount = Math.max(0, explicitOpenedQty ?? 0);
+      openedRemaining = Math.max(0, round2(explicitOpenedRem ?? 0));
+    } else {
+      sealed = Math.max(0, Math.floor((safeTotal + 1e-6) / safePack));
+      openedRemaining = round2(Math.max(0, safeTotal - sealed * safePack));
+      openedCount = openedRemaining > 0.01 ? 1 : 0;
+    }
+
+    const openPart =
+      openedCount > 0 && openedRemaining > 0.01
+        ? item.countingMode === 'SEALED_AND_PERCENTAGE'
+          ? ` + ${openedCount} open (${formatCompactQty(openedRemaining)}%)`
+          : ` + ${openedCount} open (${formatHumanUnitQty(openedRemaining, item.unitLabel)})`
+        : '';
+
+    const primaryLabel = `${formatCompactQty(sealed)} ${packWord}${openPart}`;
+    const secondaryLabel =
+      item.countingMode !== 'SEALED_AND_PERCENTAGE' && safePack > 1
+        ? `Total: ${formatHumanUnitQty(safeTotal, item.unitLabel)}`
+        : '';
+
+    return {
+      sealed,
+      openedCount,
+      openedRemaining,
+      primaryLabel,
+      secondaryLabel,
+    };
+  }
+
+  return {
+    sealed: 0,
+    openedCount: 0,
+    openedRemaining: safeTotal,
+    primaryLabel: formatHumanUnitQty(safeTotal, item.unitLabel),
+    secondaryLabel: '',
+  };
+}
+
+export function computeDiffSeverity(
+  item: KitchenInventoryItem,
+  diff: number | null,
+  availableQty: number | null
+): 'NONE' | 'OK' | 'WARNING' | 'HIGH' {
+  if (diff === null) return 'NONE';
+  const abs = Math.abs(diff);
+  const u = (item.unitLabel || '').trim().toLowerCase();
+  const unitTol = u === 'g' ? 25 : u === 'ml' ? 150 : u === 'kg' ? 0.025 : u === 'l' ? 0.15 : 2;
+  const avail = Math.max(0, availableQty ?? 0);
+  const pct = avail > 0 ? (abs / avail) * 100 : 0;
+  if (abs <= unitTol || (avail > 0 && pct <= 5)) return 'OK';
+  if (pct <= 15 || abs <= unitTol * 3) return 'WARNING';
+  return 'HIGH';
 }
 
 export function convertQtyToTargetUnit(
@@ -184,7 +292,9 @@ export function computeVarianceRows(
   items: KitchenInventoryItem[],
   openingEntries: KitchenInventoryEntry[],
   closingEntries: KitchenInventoryEntry[],
-  posUsageByKitchenId?: Map<string, number>
+  posUsageByKitchenId?: Map<string, number>,
+  purchasedInByKitchenId?: Map<string, { qty: number; packs: number }>,
+  carryoverFromDate: string | null = null
 ): KitchenVarianceRow[] {
   const openingByItem = new Map(openingEntries.map((e) => [e.itemId, e]));
   const closingByItem = new Map(closingEntries.map((e) => [e.itemId, e]));
@@ -194,15 +304,50 @@ export function computeVarianceRows(
     .map((item) => {
       const openEntry = openingByItem.get(item.id);
       const closeEntry = closingByItem.get(item.id);
-      const openQty = openEntry ? openEntry.totalUsableQty : null;
+      const openQty = openEntry
+        ? usesSealedOpenedMode(item.countingMode) &&
+          openEntry.packSizeSnapshot > 0 &&
+          item.packSize > 0 &&
+          Math.abs(openEntry.packSizeSnapshot - item.packSize) > 0.01
+          ? calculateTotalUsableQty(
+              item.countingMode,
+              item.packSize,
+              openEntry.sealedQty,
+              openEntry.openedQty,
+              openEntry.openedRemainingQty
+            )
+          : openEntry.totalUsableQty
+        : null;
+      const purchased = purchasedInByKitchenId?.get(item.id);
+      const purchasedInQty = round2(purchased?.qty ?? 0);
+      const purchasedInPacks = round2(purchased?.packs ?? 0);
+      const availableQty =
+        openQty !== null
+          ? round2(openQty + purchasedInQty)
+          : purchasedInQty > 0
+            ? purchasedInQty
+            : null;
       const closeQty = closeEntry ? closeEntry.totalUsableQty : null;
       const waste = closeEntry ? closeEntry.wastageQty : 0;
       const consumed =
-        openQty !== null && closeQty !== null
-          ? round2(Math.max(0, openQty - closeQty - waste))
+        availableQty !== null && closeQty !== null
+          ? round2(Math.max(0, availableQty - closeQty - waste))
           : null;
       const posVal = posUsageByKitchenId?.get(item.id);
       const posExpectedUsed = posVal !== undefined ? round2(posVal) : null;
+      const posExpectedPacks =
+        posExpectedUsed !== null && usesSealedOpenedMode(item.countingMode) && item.packSize > 0
+          ? round2(posExpectedUsed / item.packSize)
+          : null;
+      const algoRemainingQty =
+        availableQty !== null
+          ? round2(Math.max(0, availableQty - (posExpectedUsed ?? 0)))
+          : null;
+      const doubleCheckDiff =
+        closeQty !== null && algoRemainingQty !== null
+          ? round2(closeQty - algoRemainingQty)
+          : null;
+      const diffSeverity = computeDiffSeverity(item, doubleCheckDiff, availableQty);
       const unaccountedDiff =
         consumed !== null && posExpectedUsed !== null
           ? round2(consumed - posExpectedUsed)
@@ -210,17 +355,31 @@ export function computeVarianceRows(
       const latestStatus: KitchenStockStatus = closeEntry
         ? closeEntry.stockStatus
         : openEntry
-          ? openEntry.stockStatus
+          ? evaluateStockStatus(algoRemainingQty ?? openEntry.totalUsableQty, item.minStockThreshold)
           : 'GREEN';
 
       return {
         item,
+        carryoverFromDate,
         openingQty: openQty,
+        openingSealedQty: openEntry?.sealedQty ?? 0,
+        openingOpenedQty: openEntry?.openedQty ?? 0,
+        openingOpenedRemainingQty: openEntry?.openedRemainingQty ?? 0,
+        purchasedInQty,
+        purchasedInPacks,
+        availableQty,
         closingQty: closeQty,
+        closingSealedQty: closeEntry ? closeEntry.sealedQty : null,
+        closingOpenedQty: closeEntry ? closeEntry.openedQty : null,
+        closingOpenedRemainingQty: closeEntry ? closeEntry.openedRemainingQty : null,
         wastageQty: round2(waste),
         wastageReason: closeEntry?.wastageReason || '',
         consumedQty: consumed,
         posExpectedUsed,
+        posExpectedPacks,
+        algoRemainingQty,
+        doubleCheckDiff,
+        diffSeverity,
         unaccountedDiff,
         latestStatus,
       };
@@ -289,7 +448,7 @@ export const KITCHEN_SEED_CATALOG: KitchenInventoryItem[] = [
   seedItem('nt_hot_cups', 'Hot Cups', '☕', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 50, 200, 9),
   seedItem('nt_cold_cups', 'Cold Cups', '🥤', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 50, 200, 10),
   seedItem('nt_cinnamon', 'Cinnamon', '🪵', 'NORMAL_TEMPERATURE', 'SEALED_AND_GRAMS', 'g', 'packets', 100, 100, 300, 11),
-  seedItem('nt_condensed_milk', 'Condensed Milk', '🥛', 'NORMAL_TEMPERATURE', 'SEALED_AND_GRAMS', 'g', 'packets', 400, 800, 2000, 12),
+  seedItem('nt_condensed_milk', 'Condensed Milk', '🥛', 'NORMAL_TEMPERATURE', 'SEALED_AND_GRAMS', 'g', 'packets', 210, 800, 2100, 12),
   seedItem('nt_dustbin_bags', 'Dustbin Bags', '🗑️', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 15, 50, 13),
   seedItem('nt_bread', 'Bread', '🍞', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 20, 60, 14),
   seedItem('nt_coffee_packets', 'Coffee Packets', '☕', 'NORMAL_TEMPERATURE', 'SEALED_AND_GRAMS', 'g', 'packets', 1000, 1000, 3000, 15),

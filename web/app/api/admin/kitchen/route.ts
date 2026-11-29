@@ -15,7 +15,13 @@ import {
   KITCHEN_SEED_CATALOG,
 } from '@/lib/domain/kitchen';
 import {
+  matchKitchenNameToMasterCatalog,
+  normalizeAndHealRecipeUsagesServer,
+  syncKitchenCountToInventoryMasterServer,
+} from '@/lib/domain/stock-sync';
+import {
   InventoryItem,
+  InventoryOrderItem,
   InventoryUsage,
   KitchenInventoryEntry,
   KitchenInventoryItem,
@@ -38,6 +44,46 @@ async function loadCatalog(): Promise<KitchenInventoryItem[]> {
   );
   if (Array.isArray(cloud) && cloud.length > 0) return cloud;
   return KITCHEN_SEED_CATALOG;
+}
+
+async function loadCarryoverFromPriorClosing(
+  dateKey: string,
+  shiftIndex: string[]
+): Promise<{ fromDate: string | null; entries: KitchenInventoryEntry[] }> {
+  const candidateIds = shiftIndex
+    .filter((id) => id.endsWith('_CLOSING') && id.slice(0, 10) < dateKey)
+    .sort((a, b) => b.localeCompare(a));
+
+  let fromDate: string | null = null;
+  const byItem = new Map<string, KitchenInventoryEntry>();
+
+  for (const prevShiftId of candidateIds) {
+    const prevShift = await getSyncMetadataJson<KitchenInventoryShift | null>(
+      `kitchen_inv_shift_${prevShiftId}`,
+      null
+    );
+    if (prevShift?.entries && prevShift.entries.length > 0) {
+      if (!fromDate) {
+        fromDate = prevShift.dateKey || prevShiftId.slice(0, 10);
+      }
+      for (const e of prevShift.entries) {
+        if (!byItem.has(e.itemId)) {
+          byItem.set(e.itemId, e);
+        }
+      }
+    }
+  }
+  return { fromDate, entries: Array.from(byItem.values()) };
+}
+
+function mergeEffectiveOpeningEntries(
+  carryoverEntries: KitchenInventoryEntry[],
+  explicitOpeningEntries: KitchenInventoryEntry[]
+): KitchenInventoryEntry[] {
+  const merged = new Map<string, KitchenInventoryEntry>();
+  for (const e of carryoverEntries) merged.set(e.itemId, e);
+  for (const e of explicitOpeningEntries) merged.set(e.itemId, e);
+  return Array.from(merged.values());
 }
 
 export async function GET(request: NextRequest) {
@@ -64,6 +110,7 @@ export async function GET(request: NextRequest) {
       dayOrders,
       invItemsRes,
       invUsagesRes,
+      purchaseOrdersRes,
     ] = await Promise.all([
       loadCatalog(),
       getSyncMetadataJson<string[]>('kitchen_inv_shift_index', []),
@@ -78,17 +125,27 @@ export async function GET(request: NextRequest) {
       fetchOrdersInRangeServer(startMs, endMs).catch(() => []),
       supabase.from('inventory_items').select('*'),
       supabase.from('inventory_usage').select('*'),
+      supabase
+        .from('inventory_orders')
+        .select('order_id, timestamp, inventory_order_items(*)')
+        .gte('timestamp', startMs)
+        .lte('timestamp', endMs),
     ]);
 
     const masterItems = (invItemsRes.data || []) as InventoryItem[];
-    const recipeUsages = (invUsagesRes.data || []) as InventoryUsage[];
+    const recipeUsages = await normalizeAndHealRecipeUsagesServer(
+      (invUsagesRes.data || []) as InventoryUsage[],
+      masterItems
+    );
     const usageReport = computeIngredientUsage(dayOrders, masterItems, recipeUsages);
 
     const posUsageByKitchenId = new Map<string, number>();
     if (usageReport.items.length > 0 && masterItems.length > 0) {
       const usageByInvId = new Map(usageReport.items.map((u) => [u.inventoryItemId, u]));
       for (const kItem of catalog) {
-        const matchedMaster = matchCatalogItem(kItem.name, masterItems);
+        const matchedMaster =
+          matchKitchenNameToMasterCatalog(kItem.name, masterItems) ||
+          matchCatalogItem(kItem.name, masterItems);
         if (!matchedMaster) continue;
         const used = usageByInvId.get(matchedMaster.id);
         if (!used) continue;
@@ -99,30 +156,79 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    const openingEntries = openingShift?.entries || [];
+    // Map today's Purchase Tracking deliveries to each Kitchen item
+    const purchasedInByKitchenId = new Map<string, { qty: number; packs: number }>();
+    const purchaseOrders = (purchaseOrdersRes.data || []) as Array<{
+      inventory_order_items?: InventoryOrderItem[];
+    }>;
+    let purchasedInCount = 0;
+    const packBillUnits = new Set([
+      'pack', 'packs', 'pkt', 'pkts', 'packet', 'packets', 'box', 'boxes',
+      'case', 'cases', 'tin', 'tins', 'can', 'cans', 'bottle', 'bottles', 'jar', 'jars',
+    ]);
+    for (const po of purchaseOrders) {
+      for (const line of po.inventory_order_items || []) {
+        const lineNameLower = (line.item_name || '').trim().toLowerCase();
+        const lineMasterId = matchCatalogItem(line.item_name, masterItems)?.id;
+        const matchedKitchen = catalog.find((k) => {
+          if (k.name.trim().toLowerCase() === lineNameLower) return true;
+          if (lineMasterId !== undefined) {
+            return matchKitchenNameToMasterCatalog(k.name, masterItems)?.id === lineMasterId;
+          }
+          return false;
+        });
+        if (!matchedKitchen) continue;
+        const rawQty = Number(line.quantity || 0);
+        if (rawQty <= 0) continue;
+        purchasedInCount++;
+        const uLower = (line.unit || '').trim().toLowerCase();
+        const kUnitLower = (matchedKitchen.unitLabel || '').trim().toLowerCase();
+        let addedQty = rawQty;
+        let addedPacks = matchedKitchen.packSize > 0 ? rawQty / matchedKitchen.packSize : rawQty;
+        if (packBillUnits.has(uLower) && matchedKitchen.packSize > 1) {
+          addedPacks = rawQty;
+          addedQty = rawQty * matchedKitchen.packSize;
+        } else if (uLower !== kUnitLower) {
+          addedQty = convertQtyToTargetUnit(rawQty, uLower, kUnitLower);
+          addedPacks = matchedKitchen.packSize > 0 ? addedQty / matchedKitchen.packSize : addedQty;
+        }
+        const prev = purchasedInByKitchenId.get(matchedKitchen.id) || { qty: 0, packs: 0 };
+        purchasedInByKitchenId.set(matchedKitchen.id, {
+          qty: prev.qty + addedQty,
+          packs: prev.packs + addedPacks,
+        });
+      }
+    }
+
+    const carryover = await loadCarryoverFromPriorClosing(dateKey, shiftIndex);
+    const effectiveOpeningEntries = mergeEffectiveOpeningEntries(
+      carryover.entries,
+      openingShift?.entries || []
+    );
     const closingEntries = closingShift?.entries || [];
+
     const varianceRows = computeVarianceRows(
       catalog,
-      openingEntries,
+      effectiveOpeningEntries,
       closingEntries,
-      posUsageByKitchenId
+      posUsageByKitchenId,
+      purchasedInByKitchenId,
+      carryover.fromDate
     );
 
-    const latestByItem = new Map<string, KitchenInventoryEntry>();
-    for (const e of openingEntries) latestByItem.set(e.itemId, e);
-    for (const e of closingEntries) latestByItem.set(e.itemId, e);
-
-    const reorderRecommendations = catalog
-      .filter((i) => i.isActive)
-      .map((item) => {
-        const entry = latestByItem.get(item.id);
-        if (!entry) return null;
-        return computeReorderRecommendation(item, entry.totalUsableQty);
+    const reorderRecommendations = varianceRows
+      .map((row) => {
+        const currentStock =
+          row.closingQty ?? row.algoRemainingQty ?? row.openingQty;
+        if (currentStock === null) return null;
+        return computeReorderRecommendation(row.item, currentStock);
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
 
     return NextResponse.json({
       dateKey,
+      carryoverFromDate: carryover.fromDate,
+      purchasedInCount,
       catalog,
       shiftIndex,
       openingShift,
@@ -182,6 +288,20 @@ export async function POST(request: NextRequest) {
 
       await setSyncMetadata('kitchen_inv_catalog', nextCatalog);
       return NextResponse.json({ success: true, item: updatedItem });
+    }
+
+    if (action === 'deleteCatalogItem') {
+      const id = String(body?.id || '').trim();
+      if (!id) {
+        return NextResponse.json({ error: 'Item id required' }, { status: 400 });
+      }
+      const catalog = await loadCatalog();
+      const nextCatalog = catalog.filter((i) => i.id !== id);
+      if (nextCatalog.length === catalog.length) {
+        return NextResponse.json({ error: 'Kitchen item not found' }, { status: 404 });
+      }
+      await setSyncMetadata('kitchen_inv_catalog', nextCatalog);
+      return NextResponse.json({ success: true, deletedId: id });
     }
 
     if (action === 'saveShift') {
@@ -281,8 +401,130 @@ export async function POST(request: NextRequest) {
         30
       );
       await setSyncMetadata('kitchen_inv_shift_index', nextIndex);
+      await syncKitchenCountToInventoryMasterServer(entries, catalog).catch(() => 0);
 
       return NextResponse.json({ success: true, shift: shiftPayload });
+    }
+
+    if (action === 'quickUpdateStock') {
+      const dateKey = String(body?.dateKey || getIstDateKey());
+      const itemId = String(body?.itemId || '').trim();
+      const staffName = String(body?.staffName || auth.session.operatorName || 'Admin').trim();
+      if (!itemId) {
+        return NextResponse.json({ error: 'itemId required' }, { status: 400 });
+      }
+
+      const [catalog, shiftIndex] = await Promise.all([
+        loadCatalog(),
+        getSyncMetadataJson<string[]>('kitchen_inv_shift_index', []),
+      ]);
+      const item = catalog.find((c) => c.id === itemId);
+      if (!item) {
+        return NextResponse.json({ error: 'Kitchen item not found' }, { status: 404 });
+      }
+
+      const shiftId = buildShiftId(dateKey, 'CLOSING');
+      const existingShift = await getSyncMetadataJson<KitchenInventoryShift | null>(
+        `kitchen_inv_shift_${shiftId}`,
+        null
+      );
+
+      const baseEntries: KitchenInventoryEntry[] = existingShift?.entries || [];
+
+      const sealedQty = Math.max(0, Number(body?.sealedQty || 0));
+      const openedRemainingQty = Math.max(0, Number(body?.openedRemainingQty || 0));
+      const openedQty =
+        body?.openedQty !== undefined
+          ? Math.max(0, Number(body.openedQty))
+          : openedRemainingQty > 0
+            ? 1
+            : 0;
+      const wastageQty = Math.max(0, Number(body?.wastageQty || 0));
+      const wastageReason = String(body?.wastageReason || '').trim();
+      const totalUsableQty = calculateTotalUsableQty(
+        item.countingMode,
+        item.packSize,
+        sealedQty,
+        openedQty,
+        openedRemainingQty
+      );
+      const stockStatus = evaluateStockStatus(totalUsableQty, item.minStockThreshold);
+      const now = Date.now();
+
+      const updatedEntry: KitchenInventoryEntry = {
+        shiftId,
+        dateKey,
+        shiftType: 'CLOSING',
+        itemId: item.id,
+        itemNameSnapshot: item.name,
+        sectionIdSnapshot: item.sectionId,
+        unitLabelSnapshot: item.unitLabel,
+        countingModeSnapshot: item.countingMode,
+        packSizeSnapshot: item.packSize,
+        sealedQty,
+        openedQty,
+        openedRemainingQty,
+        totalUsableQty,
+        wastageQty,
+        wastageReason,
+        stockStatus,
+        isChecked: true,
+        checkedBy: staffName,
+        checkedAt: now,
+      };
+
+      const entriesMap = new Map(baseEntries.map((e) => [e.itemId, e]));
+      entriesMap.set(item.id, updatedEntry);
+      const mergedEntries = Array.from(entriesMap.values());
+
+      const shiftPayload: KitchenInventoryShift = {
+        id: shiftId,
+        dateKey,
+        shiftType: 'CLOSING',
+        status: existingShift?.status === 'SUBMITTED' ? 'SUBMITTED' : 'IN_PROGRESS',
+        staffName: existingShift?.staffName || staffName,
+        startedAt: existingShift?.startedAt || now,
+        submittedAt: existingShift?.submittedAt || 0,
+        lastUpdatedAt: now,
+        notes: existingShift?.notes || '',
+        entries: mergedEntries,
+      };
+
+      await setSyncMetadata(`kitchen_inv_shift_${shiftId}`, shiftPayload);
+      const nextIndex = [shiftId, ...shiftIndex.filter((id) => id !== shiftId)].slice(0, 30);
+      await setSyncMetadata('kitchen_inv_shift_index', nextIndex);
+      await syncKitchenCountToInventoryMasterServer([updatedEntry], catalog).catch(() => 0);
+
+      return NextResponse.json({ success: true, entry: updatedEntry });
+    }
+
+    if (action === 'syncLatestClosingToMaster') {
+      const [catalog, shiftIndex] = await Promise.all([
+        loadCatalog(),
+        getSyncMetadataJson<string[]>('kitchen_inv_shift_index', []),
+      ]);
+      const closingIds = shiftIndex
+        .filter((id) => id.endsWith('_CLOSING'))
+        .sort((a, b) => b.localeCompare(a));
+
+      for (const sid of closingIds) {
+        const shift = await getSyncMetadataJson<KitchenInventoryShift | null>(
+          `kitchen_inv_shift_${sid}`,
+          null
+        );
+        if (shift?.entries && shift.entries.length > 0) {
+          const syncedCount = await syncKitchenCountToInventoryMasterServer(
+            shift.entries,
+            catalog
+          );
+          return NextResponse.json({
+            success: true,
+            fromShift: sid,
+            syncedCount,
+          });
+        }
+      }
+      return NextResponse.json({ success: true, fromShift: null, syncedCount: 0 });
     }
 
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 });

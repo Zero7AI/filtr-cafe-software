@@ -364,6 +364,56 @@ export default function AdminInventoryPage() {
     }
   };
 
+  const deleteMasterItem = async (it: InventoryItem) => {
+    if (!confirm(`Delete "${it.name}" from Item Master?`)) return;
+    const res = await fetch('/api/admin/inventory', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'deleteInventoryItem',
+        id: it.id,
+        forceUnlink: false,
+      }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (res.status === 409 && d.requiresConfirm) {
+      if (
+        !confirm(
+          `"${it.name}" is used in ${d.linkedRecipesCount} menu recipe(s). Unlink from those recipes and permanently delete it from Item Master?`
+        )
+      ) {
+        return;
+      }
+      const forceRes = await fetch('/api/admin/inventory', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'deleteInventoryItem',
+          id: it.id,
+          forceUnlink: true,
+        }),
+      });
+      const fd = await forceRes.json().catch(() => ({}));
+      if (forceRes.ok) {
+        pushToast(
+          `Deleted ${it.name} & unlinked ${fd.unlinkedRecipes || 0} recipe(s)`,
+          'success'
+        );
+        loadData();
+      } else {
+        pushToast(fd.error || 'Failed to delete ingredient', 'error');
+      }
+      return;
+    }
+
+    if (res.ok) {
+      pushToast(`Deleted ${it.name} from Item Master`, 'success');
+      loadData();
+    } else {
+      pushToast(d.error || 'Failed to delete ingredient', 'error');
+    }
+  };
+
   const billColsCount = Math.max(1, matrix.maxBillColumns);
   const hikeCount = matrix.rows.filter((r) => r.isPriceHike).length;
   const anomalyCount = matrix.rows.filter((r) => r.hasUnitAnomaly).length;
@@ -782,9 +832,10 @@ export default function AdminInventoryPage() {
                     <Table.Column isRowHeader>Ingredient Name</Table.Column>
                     <Table.Column>Category</Table.Column>
                     <Table.Column>Standard Pack</Table.Column>
+                    <Table.Column className="text-right">Stock</Table.Column>
                     <Table.Column className="text-right">Default Rate</Table.Column>
                     <Table.Column>Active</Table.Column>
-                    <Table.Column className="text-right">Edit</Table.Column>
+                    <Table.Column className="text-right">Actions</Table.Column>
                   </Table.Header>
                   <Table.Body>
                     {filteredMasterItems.map((it) => (
@@ -793,6 +844,28 @@ export default function AdminInventoryPage() {
                         <Table.Cell className="text-xs text-muted">{it.category}</Table.Cell>
                         <Table.Cell className="text-xs tabular-nums">
                           {it.standard_quantity} {it.unit}
+                        </Table.Cell>
+                        <Table.Cell
+                          className={`text-right text-xs font-semibold tabular-nums ${
+                            Number(it.current_stock ?? 0) <= 0 ? 'text-danger' : 'text-foreground'
+                          }`}
+                        >
+                          {(() => {
+                            const packs = Math.round(Number(it.current_stock ?? 0) * 100) / 100;
+                            const std = Number(it.standard_quantity || 1);
+                            const totalQty = Math.round(packs * std * 100) / 100;
+                            if (std === 1) {
+                              return `${packs} ${it.unit}`;
+                            }
+                            return (
+                              <div className="leading-tight">
+                                <div>{packs} pks</div>
+                                <div className="text-[10px] font-normal text-muted">
+                                  ({totalQty} {it.unit})
+                                </div>
+                              </div>
+                            );
+                          })()}
                         </Table.Cell>
                         <Table.Cell className="text-right font-bold tabular-nums text-accent">
                           {formatInr(it.default_price, 2)}
@@ -812,18 +885,30 @@ export default function AdminInventoryPage() {
                           </Switch>
                         </Table.Cell>
                         <Table.Cell className="text-right">
-                          <Button
-                            isIconOnly
-                            size="sm"
-                            variant="ghost"
-                            onPress={() => {
-                              setEditMaster(it);
-                              setMasterModal(true);
-                            }}
-                            aria-label={`Edit ${it.name}`}
-                          >
-                            <Edit2 className="h-3.5 w-3.5" />
-                          </Button>
+                          <div className="flex items-center justify-end gap-1">
+                            <Button
+                              isIconOnly
+                              size="sm"
+                              variant="ghost"
+                              onPress={() => {
+                                setEditMaster(it);
+                                setMasterModal(true);
+                              }}
+                              aria-label={`Edit ${it.name}`}
+                            >
+                              <Edit2 className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              isIconOnly
+                              size="sm"
+                              variant="ghost"
+                              className="text-danger"
+                              onPress={() => deleteMasterItem(it)}
+                              aria-label={`Delete ${it.name}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
                         </Table.Cell>
                       </Table.Row>
                     ))}

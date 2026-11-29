@@ -8,12 +8,15 @@ import {
   resolvePackUnitPrice,
   SkuPriceHistoryMatrix,
 } from './inventory';
+import { calculateTotalUsableQty, usesSealedOpenedMode } from './kitchen';
 import {
   InventoryItem,
   InventoryOrder,
   InventoryOrderItem,
   InventoryOrderWithItems,
   InventoryUsage,
+  KitchenInventoryEntry,
+  KitchenInventoryItem,
 } from './types';
 import { getSupabaseAdmin } from '../supabase-server';
 
@@ -101,6 +104,9 @@ export async function applyOrderStockDeltaServer(
     const master = invById.get(invId);
     if (!master) continue;
     const current = Number(master.current_stock || 0);
+    // Do not clamp unseeded (0-stock) items at 0 during POS deductions;
+    // Kitchen Closing / Purchase In sets authoritative physical stock.
+    if (direction === 'DEDUCT' && current <= 0) continue;
     const nextStock =
       direction === 'DEDUCT'
         ? Math.max(0, round4(current - packs))
@@ -332,4 +338,111 @@ export async function normalizeAndHealRecipeUsagesServer(
   }
 
   return normalized;
+}
+
+const KITCHEN_TO_MASTER_ALIASES: Array<[RegExp, string]> = [
+  [/\buht\s*milk(\s*tetrapak)?\b/i, 'milk (nandini gold)'],
+  [/\bcoffee\s*packets?\b/i, 'roasted coffee beans'],
+  [/\bmelted\s*cheese\s*sauce\b/i, 'cheese sauce / dip'],
+  [/\bthousand\s*island\s*sauce\b/i, 'veeba thousand island dressing 1kg'],
+  [/\bhot\s*cups?\b/i, 'hot paper cup 8oz'],
+  [/\bcold\s*cups?\b/i, 'drink packaging (350ml cup+lid+straw+tissue)'],
+  [/\bsandwich\s*box(es)?\b/i, 'sandwich paper wrap / box'],
+  [/\bfries\s*box(es)?\b/i, 'fries pouch / box'],
+  [/\bperi\s*[-]?\s*peri\s*masala\b/i, 'peri peri seasoning'],
+  [/\bhazelnut\s*monin(\s*syrup)?\b/i, 'monin hazelnut syrup'],
+  [/\bvanilla\s*monin(\s*syrup)?\b/i, 'monin vanilla syrup'],
+  [/\bcaramel\s*monin(\s*syrup)?\b/i, 'monin caramel syrup'],
+  [/^ice$/i, 'ice cubes'],
+  [/^paneer$/i, 'fresh paneer'],
+  [/^bread$/i, 'sandwich bread'],
+  [/^butter$/i, 'butter (nutralite)'],
+  [/\boil\s*packets?\b/i, 'sunflower oil'],
+  [/^ice\s*cream$/i, 'vanilla base ice cream'],
+  [/\bwhipped\s*cream\b/i, 'whipping cream'],
+  [/^cranberry\s*juice$/i, 'cranberry juice / drink'],
+  [/^lemon\s*ice\s*tea$/i, 'lemon iced tea sachet'],
+];
+
+export function matchKitchenNameToMasterCatalog(
+  kitchenItemName: string,
+  masterItems: InventoryItem[]
+): InventoryItem | undefined {
+  const clean = (kitchenItemName || '').trim();
+  if (!clean || masterItems.length === 0) return undefined;
+  const direct = matchCatalogItem(clean, masterItems);
+  if (direct) return direct;
+  for (const [pattern, targetName] of KITCHEN_TO_MASTER_ALIASES) {
+    if (pattern.test(clean)) {
+      const aliased = matchCatalogItem(targetName, masterItems);
+      if (aliased) return aliased;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Syncs physical Kitchen Inventory counts (`entries`) directly back into `inventory_items.current_stock`
+ * (measured in packs per item) so physical stock and master catalog stock share one source of truth.
+ */
+export async function syncKitchenCountToInventoryMasterServer(
+  entries: KitchenInventoryEntry[],
+  catalog: KitchenInventoryItem[]
+): Promise<number> {
+  if (!entries || entries.length === 0) return 0;
+  const supabase = getSupabaseAdmin();
+  const { data } = await supabase.from('inventory_items').select('*');
+  const masterItems = (data || []) as InventoryItem[];
+  if (masterItems.length === 0) return 0;
+
+  const catalogById = new Map(catalog.map((c) => [c.id, c]));
+  let updated = 0;
+
+  for (const entry of entries) {
+    if (!entry.isChecked) continue;
+    const kItem = catalogById.get(entry.itemId);
+    const searchName = kItem?.name || entry.itemNameSnapshot || entry.itemId;
+    const master = matchKitchenNameToMasterCatalog(searchName, masterItems);
+    if (!master) continue;
+
+    const mode = (kItem?.countingMode || entry.countingModeSnapshot || '').trim();
+    const rawUnit = (kItem?.unitLabel || entry.unitLabelSnapshot || master.unit || 'pcs').trim();
+    const packSize = kItem?.packSize && kItem.packSize > 0 ? kItem.packSize : entry.packSizeSnapshot || 1;
+
+    let nextStock = 0;
+    if (mode === 'SEALED_AND_PERCENTAGE') {
+      const openFrac = entry.openedQty > 0 ? Math.max(0, Number(entry.openedRemainingQty || 0)) / 100 : 0;
+      nextStock = round4(Math.max(0, Number(entry.sealedQty || 0) + openFrac));
+    } else if (
+      (master.unit || '').trim().toLowerCase() === 'slices' &&
+      rawUnit.toLowerCase() === 'pcs'
+    ) {
+      nextStock = round4(Math.max(0, Number(entry.totalUsableQty || 0)));
+    } else {
+      const usableQty =
+        kItem &&
+        usesSealedOpenedMode(mode) &&
+        entry.packSizeSnapshot > 0 &&
+        Math.abs(entry.packSizeSnapshot - packSize) > 0.01
+          ? calculateTotalUsableQty(
+              mode,
+              packSize,
+              entry.sealedQty,
+              entry.openedQty,
+              entry.openedRemainingQty
+            )
+          : Math.max(0, Number(entry.totalUsableQty || 0));
+
+      const { packs } = calculatePacksAndCost(usableQty, rawUnit, master);
+      nextStock = round4(Math.max(0, packs));
+    }
+
+    const { error } = await supabase
+      .from('inventory_items')
+      .update({ current_stock: nextStock })
+      .eq('id', master.id);
+    if (!error) updated++;
+  }
+
+  return updated;
 }

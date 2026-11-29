@@ -12,17 +12,32 @@ import {
   Tabs,
   TextField,
 } from '@heroui/react';
-import { AlertTriangle, CheckCircle2, Edit2, Plus, Refrigerator } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ClipboardCheck,
+  Edit2,
+  Plus,
+  RefreshCw,
+  Refrigerator,
+  Trash2,
+} from 'lucide-react';
 import AdminModal from '@/components/admin/AdminModal';
 import { useAdminContext } from '@/components/admin/AdminShell';
 import KpiCard from '@/components/admin/KpiCard';
 import { useToast } from '@/components/admin/ToastContext';
 import { formatIstTime, getIstDateKey } from '@/lib/domain/ist';
 import {
+  calculateTotalUsableQty,
+  computeDiffSeverity,
+  formatCompactQty,
+  formatHumanUnitQty,
+  formatSealedAndOpenedBreakdown,
   KITCHEN_COUNTING_MODES,
   KITCHEN_SECTIONS,
   KitchenReorderRecommendation,
   KitchenVarianceRow,
+  usesSealedOpenedMode,
 } from '@/lib/domain/kitchen';
 import {
   KitchenInventoryItem,
@@ -40,12 +55,23 @@ export default function AdminKitchenPage() {
   const [catalog, setCatalog] = useState<KitchenInventoryItem[]>([]);
   const [openingShift, setOpeningShift] = useState<KitchenInventoryShift | null>(null);
   const [closingShift, setClosingShift] = useState<KitchenInventoryShift | null>(null);
+  const [carryoverFromDate, setCarryoverFromDate] = useState<string | null>(null);
+  const [purchasedInCount, setPurchasedInCount] = useState(0);
   const [varianceRows, setVarianceRows] = useState<KitchenVarianceRow[]>([]);
   const [reorders, setReorders] = useState<KitchenReorderRecommendation[]>([]);
   const [loading, setLoading] = useState(true);
+  const [syncingMaster, setSyncingMaster] = useState(false);
 
   const [itemModal, setItemModal] = useState(false);
   const [editItem, setEditItem] = useState<Partial<KitchenInventoryItem>>({});
+
+  // Physical Count Quick-Update Modal
+  const [countRow, setCountRow] = useState<KitchenVarianceRow | null>(null);
+  const [sealedInput, setSealedInput] = useState('0');
+  const [openRemInput, setOpenRemInput] = useState('0');
+  const [wastageInput, setWastageInput] = useState('0');
+  const [wastageReasonInput, setWastageReasonInput] = useState('');
+  const [savingCount, setSavingCount] = useState(false);
 
   const loadKitchen = useCallback(async () => {
     try {
@@ -57,6 +83,8 @@ export default function AdminKitchenPage() {
         setCatalog(d.catalog || []);
         setOpeningShift(d.openingShift || null);
         setClosingShift(d.closingShift || null);
+        setCarryoverFromDate(d.carryoverFromDate || null);
+        setPurchasedInCount(Number(d.purchasedInCount || 0));
         setVarianceRows(d.varianceRows || []);
         setReorders(d.reorderRecommendations || []);
       }
@@ -64,6 +92,93 @@ export default function AdminKitchenPage() {
       setLoading(false);
     }
   }, [dateKey]);
+
+  const openPhysicalCountModal = (row: KitchenVarianceRow) => {
+    setCountRow(row);
+    if (row.closingQty !== null) {
+      if (usesSealedOpenedMode(row.item.countingMode)) {
+        setSealedInput(String(row.closingSealedQty ?? 0));
+        setOpenRemInput(String(row.closingOpenedRemainingQty ?? 0));
+      } else {
+        setSealedInput('0');
+        setOpenRemInput(String(row.closingQty));
+      }
+      setWastageInput(String(row.wastageQty || 0));
+      setWastageReasonInput(row.wastageReason || '');
+    } else {
+      // Pre-fill from Opening carryover + Purchased In (never start at 0!)
+      const prefillTotal = row.availableQty ?? row.openingQty ?? 0;
+      if (usesSealedOpenedMode(row.item.countingMode)) {
+        const b = formatSealedAndOpenedBreakdown(row.item, prefillTotal);
+        setSealedInput(String(b.sealed));
+        setOpenRemInput(String(b.openedRemaining));
+      } else {
+        setSealedInput('0');
+        setOpenRemInput(String(prefillTotal));
+      }
+      setWastageInput('0');
+      setWastageReasonInput('');
+    }
+  };
+
+  const savePhysicalCount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!countRow || savingCount) return;
+    setSavingCount(true);
+    try {
+      const usesPacks = usesSealedOpenedMode(countRow.item.countingMode);
+      const sealedQty = usesPacks ? Math.max(0, Number(sealedInput || 0)) : 0;
+      const openedRemainingQty = Math.max(0, Number(openRemInput || 0));
+      const openedQty = usesPacks && openedRemainingQty > 0 ? 1 : 0;
+      const res = await fetch('/api/admin/kitchen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'quickUpdateStock',
+          dateKey,
+          itemId: countRow.item.id,
+          sealedQty,
+          openedQty,
+          openedRemainingQty,
+          wastageQty: Math.max(0, Number(wastageInput || 0)),
+          wastageReason: wastageReasonInput.trim(),
+        }),
+      });
+      if (res.ok) {
+        pushToast(`Updated physical stock for ${countRow.item.name}`, 'success');
+        setCountRow(null);
+        loadKitchen();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        pushToast(d.error || 'Failed to update stock count', 'error');
+      }
+    } finally {
+      setSavingCount(false);
+    }
+  };
+
+  const syncLatestClosingToMaster = async () => {
+    setSyncingMaster(true);
+    try {
+      const res = await fetch('/api/admin/kitchen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'syncLatestClosingToMaster' }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) {
+        pushToast(
+          `Synced ${d.syncedCount || 0} ingredients to Master Stock${d.fromShift ? ` (from ${d.fromShift})` : ''}`,
+          'success'
+        );
+        loadKitchen();
+      } else {
+        pushToast(d.error || 'Sync failed', 'error');
+      }
+    } finally {
+      setSyncingMaster(false);
+    }
+  };
 
   useEffect(() => {
     loadKitchen();
@@ -100,37 +215,71 @@ export default function AdminKitchenPage() {
     }
   };
 
+  const deleteCatalogItem = async (item: KitchenInventoryItem) => {
+    if (!confirm(`Remove "${item.name}" from Kitchen Catalog?`)) return;
+    const res = await fetch('/api/admin/kitchen', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'deleteCatalogItem', id: item.id }),
+    });
+    const d = await res.json().catch(() => ({}));
+    if (res.ok) {
+      pushToast(`Removed ${item.name} from Kitchen Catalog`, 'success');
+      loadKitchen();
+    } else {
+      pushToast(d.error || 'Failed to delete kitchen item', 'error');
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Shift & Reorder Summary */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <KpiCard
-          label={`Opening Shift (${dateKey})`}
-          value={openingShift?.status || 'NOT STARTED'}
-          subtitle={
-            openingShift
-              ? `By ${openingShift.staffName} • ${openingShift.entries.length} checked`
-              : 'Waiting for Android Kitchen check'
+          label={`Opening (${dateKey})`}
+          value={
+            openingShift?.entries?.length
+              ? openingShift.status
+              : carryoverFromDate
+                ? 'CARRIED OVER'
+                : 'NOT STARTED'
           }
-          badgeText={openingShift ? formatIstTime(openingShift.lastUpdatedAt) : undefined}
-          badgeColor={openingShift?.status === 'SUBMITTED' ? 'success' : 'warning'}
+          subtitle={
+            openingShift?.entries?.length
+              ? `By ${openingShift.staffName} • ${openingShift.entries.length} checked`
+              : carryoverFromDate
+                ? `Auto-carried forward from ${carryoverFromDate} closing`
+                : 'Waiting for initial stock entry'
+          }
+          badgeText={
+            openingShift?.lastUpdatedAt
+              ? formatIstTime(openingShift.lastUpdatedAt)
+              : carryoverFromDate || undefined
+          }
+          badgeColor={
+            openingShift?.status === 'SUBMITTED' || carryoverFromDate ? 'success' : 'warning'
+          }
         />
         <KpiCard
-          label={`Closing Shift (${dateKey})`}
-          value={closingShift?.status || 'NOT STARTED'}
+          label={`Closing (${dateKey})`}
+          value={
+            closingShift?.entries?.length
+              ? `${closingShift.entries.length} Counted`
+              : closingShift?.status || 'NOT STARTED'
+          }
           subtitle={
-            closingShift
-              ? `By ${closingShift.staffName} • ${closingShift.entries.length} checked`
-              : 'Waiting for closing check'
+            closingShift?.entries?.length
+              ? `Source of truth • ${closingShift.staffName}`
+              : 'Click Update Count on any item anytime'
           }
           badgeText={closingShift ? formatIstTime(closingShift.lastUpdatedAt) : undefined}
-          badgeColor={closingShift?.status === 'SUBMITTED' ? 'success' : 'default'}
+          badgeColor={closingShift?.entries?.length ? 'success' : 'default'}
         />
         <KpiCard
-          label="Reorder Alerts"
-          value={String(reorders.length)}
-          subtitle="Items below zone threshold"
-          badgeColor={reorders.length > 0 ? 'danger' : 'success'}
+          label="Purchases In & Reorder"
+          value={`${purchasedInCount} In / ${reorders.length} Low`}
+          subtitle="Supplier deliveries added + low stock alerts"
+          badgeColor={reorders.length > 0 ? 'warning' : 'success'}
           icon={<AlertTriangle className="h-4 w-4" />}
         />
         <KpiCard
@@ -152,7 +301,7 @@ export default function AdminKitchenPage() {
           <Tabs.ListContainer>
             <Tabs.List aria-label="Kitchen inventory tabs">
               <Tabs.Tab id="VARIANCE" className="text-xs px-3.5">
-                Opening vs Closing Variance
+                Dual Stock: Physical vs Algo
                 <Tabs.Indicator />
               </Tabs.Tab>
               <Tabs.Tab id="REORDER" className="text-xs px-3.5">
@@ -176,6 +325,15 @@ export default function AdminKitchenPage() {
             aria-label="Kitchen shift date"
             className="text-xs h-9"
           />
+          <Button
+            size="sm"
+            variant="outline"
+            isDisabled={syncingMaster}
+            onPress={syncLatestClosingToMaster}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 text-success ${syncingMaster ? 'animate-spin' : ''}`} />
+            <span>{syncingMaster ? 'Syncing...' : 'Sync Stock to Master'}</span>
+          </Button>
           <Button
             size="sm"
             variant="primary"
@@ -235,62 +393,188 @@ export default function AdminKitchenPage() {
               <Table.ScrollContainer>
                 <Table.Content aria-label="Kitchen shift variance">
                   <Table.Header>
-                    <Table.Column isRowHeader>Item</Table.Column>
-                    <Table.Column>Zone</Table.Column>
-                    <Table.Column className="text-right">Opening</Table.Column>
-                    <Table.Column className="text-right">Closing</Table.Column>
-                    <Table.Column className="text-right">Consumed</Table.Column>
-                    <Table.Column className="text-right">POS Used</Table.Column>
-                    <Table.Column className="text-right">Cut-to-Cut Diff</Table.Column>
-                    <Table.Column className="text-right">Wastage</Table.Column>
+                    <Table.Column isRowHeader>Item & Pack</Table.Column>
+                    <Table.Column>Opening + In</Table.Column>
+                    <Table.Column>Algorithmic Left (POS)</Table.Column>
+                    <Table.Column>Physical Count (Truth)</Table.Column>
+                    <Table.Column className="text-right">Double-Check Diff</Table.Column>
                     <Table.Column>Status</Table.Column>
+                    <Table.Column className="text-right">Update</Table.Column>
                   </Table.Header>
                   <Table.Body>
-                    {filteredVariance.map((r) => (
-                      <Table.Row key={r.item.id} id={r.item.id}>
-                        <Table.Cell className="font-semibold">
-                          {r.item.iconEmoji} {r.item.name}
-                        </Table.Cell>
-                        <Table.Cell className="text-xs text-muted">{r.item.sectionId}</Table.Cell>
-                        <Table.Cell className="text-right text-xs tabular-nums">
-                          {r.openingQty !== null ? `${r.openingQty} ${r.item.unitLabel}` : '—'}
-                        </Table.Cell>
-                        <Table.Cell className="text-right text-xs tabular-nums">
-                          {r.closingQty !== null ? `${r.closingQty} ${r.item.unitLabel}` : '—'}
-                        </Table.Cell>
-                        <Table.Cell className="text-right text-xs font-bold text-accent tabular-nums">
-                          {r.consumedQty !== null ? `${r.consumedQty} ${r.item.unitLabel}` : '—'}
-                        </Table.Cell>
-                        <Table.Cell className="text-right text-xs font-semibold tabular-nums">
-                          {r.posExpectedUsed !== null ? `${r.posExpectedUsed} ${r.item.unitLabel}` : '—'}
-                        </Table.Cell>
-                        <Table.Cell className="text-right text-xs font-bold tabular-nums">
-                          {r.unaccountedDiff !== null ? (
-                            <span className={Math.abs(r.unaccountedDiff) > 50 ? 'text-danger' : 'text-success'}>
-                              {r.unaccountedDiff > 0 ? `+${r.unaccountedDiff}` : r.unaccountedDiff} {r.item.unitLabel}
-                            </span>
-                          ) : '—'}
-                        </Table.Cell>
-                        <Table.Cell className="text-right text-xs text-danger tabular-nums">
-                          {r.wastageQty > 0 ? `${r.wastageQty} ${r.item.unitLabel}` : '0'}
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Chip
-                            size="sm"
-                            variant="soft"
-                            color={
-                              r.latestStatus === 'RED'
-                                ? 'danger'
-                                : r.latestStatus === 'ORANGE'
-                                  ? 'warning'
-                                  : 'success'
-                            }
-                          >
-                            {r.latestStatus}
-                          </Chip>
-                        </Table.Cell>
-                      </Table.Row>
-                    ))}
+                    {filteredVariance.map((r) => {
+                      const usesPacks = usesSealedOpenedMode(r.item.countingMode);
+                      const packWord = (r.item.containerLabel || 'packs').trim() || 'packs';
+                      const openBd =
+                        r.openingQty !== null
+                          ? formatSealedAndOpenedBreakdown(
+                              r.item,
+                              r.openingQty,
+                              r.openingSealedQty,
+                              r.openingOpenedQty,
+                              r.openingOpenedRemainingQty
+                            )
+                          : null;
+                      const algoBd =
+                        r.algoRemainingQty !== null
+                          ? formatSealedAndOpenedBreakdown(r.item, r.algoRemainingQty)
+                          : null;
+                      const closeBd =
+                        r.closingQty !== null
+                          ? formatSealedAndOpenedBreakdown(
+                              r.item,
+                              r.closingQty,
+                              r.closingSealedQty,
+                              r.closingOpenedQty,
+                              r.closingOpenedRemainingQty
+                            )
+                          : null;
+
+                      return (
+                        <Table.Row key={r.item.id} id={r.item.id}>
+                          <Table.Cell>
+                            <p className="font-semibold whitespace-nowrap">
+                              {r.item.iconEmoji} {r.item.name}
+                            </p>
+                            <p className="text-[11px] text-muted">
+                              {usesPacks && r.item.packSize > 1
+                                ? `1 ${packWord.replace(/s$/, '')} = ${formatHumanUnitQty(r.item.packSize, r.item.unitLabel)}`
+                                : r.item.unitLabel}
+                            </p>
+                          </Table.Cell>
+
+                          <Table.Cell>
+                            {openBd ? (
+                              <div>
+                                <p className="text-xs font-medium tabular-nums">
+                                  {openBd.primaryLabel}
+                                </p>
+                                {openBd.secondaryLabel ? (
+                                  <p className="text-[10px] text-muted tabular-nums">
+                                    {openBd.secondaryLabel}
+                                  </p>
+                                ) : null}
+                              </div>
+                            ) : (
+                              <span className="text-xs text-muted">—</span>
+                            )}
+                            {r.purchasedInQty > 0 ? (
+                              <p className="text-[11px] font-bold text-success tabular-nums mt-0.5">
+                                + In:{' '}
+                                {usesPacks && r.item.packSize > 1
+                                  ? `${formatCompactQty(r.purchasedInPacks)} ${packWord} (${formatHumanUnitQty(r.purchasedInQty, r.item.unitLabel)})`
+                                  : formatHumanUnitQty(r.purchasedInQty, r.item.unitLabel)}
+                              </p>
+                            ) : null}
+                          </Table.Cell>
+
+                          <Table.Cell>
+                            {algoBd ? (
+                              <div>
+                                <p className="text-xs font-bold text-accent tabular-nums">
+                                  {algoBd.primaryLabel}
+                                </p>
+                                <p className="text-[10px] text-muted tabular-nums">
+                                  {r.posExpectedUsed !== null && r.posExpectedUsed > 0
+                                    ? `−POS: ${
+                                        r.posExpectedPacks !== null && r.posExpectedPacks > 0
+                                          ? `${formatCompactQty(r.posExpectedPacks)} ${packWord} (${formatHumanUnitQty(r.posExpectedUsed, r.item.unitLabel)})`
+                                          : formatHumanUnitQty(r.posExpectedUsed, r.item.unitLabel)
+                                      }`
+                                    : 'No POS orders yet'}
+                                </p>
+                              </div>
+                            ) : (
+                              <span className="text-xs text-muted">
+                                {r.posExpectedUsed !== null
+                                  ? `−${formatHumanUnitQty(r.posExpectedUsed, r.item.unitLabel)}`
+                                  : '—'}
+                              </span>
+                            )}
+                          </Table.Cell>
+
+                          <Table.Cell>
+                            {closeBd ? (
+                              <div>
+                                <p className="text-xs font-bold text-foreground tabular-nums">
+                                  {closeBd.primaryLabel}
+                                </p>
+                                {closeBd.secondaryLabel ? (
+                                  <p className="text-[10px] text-muted tabular-nums">
+                                    {closeBd.secondaryLabel}
+                                  </p>
+                                ) : null}
+                                {r.consumedQty !== null ? (
+                                  <p className="text-[10px] text-muted tabular-nums">
+                                    Used: {formatHumanUnitQty(r.consumedQty, r.item.unitLabel)}
+                                  </p>
+                                ) : null}
+                              </div>
+                            ) : openBd ? (
+                              <div>
+                                <p className="text-xs text-muted tabular-nums">
+                                  {openBd.primaryLabel}
+                                </p>
+                                <span className="text-[10px] text-warning">
+                                  Pending closing count
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="text-xs text-muted">Not entered</span>
+                            )}
+                          </Table.Cell>
+
+                          <Table.Cell className="text-right">
+                            {r.doubleCheckDiff !== null ? (
+                              <Chip
+                                size="sm"
+                                variant="soft"
+                                color={
+                                  r.diffSeverity === 'HIGH'
+                                    ? 'danger'
+                                    : r.diffSeverity === 'WARNING'
+                                      ? 'warning'
+                                      : 'success'
+                                }
+                              >
+                                {Math.abs(r.doubleCheckDiff) < 0.01
+                                  ? 'Exact ✓'
+                                  : `${r.doubleCheckDiff > 0 ? '+' : '−'}${formatHumanUnitQty(Math.abs(r.doubleCheckDiff), r.item.unitLabel)}`}
+                              </Chip>
+                            ) : (
+                              <span className="text-xs text-muted">—</span>
+                            )}
+                          </Table.Cell>
+
+                          <Table.Cell>
+                            <Chip
+                              size="sm"
+                              variant="soft"
+                              color={
+                                r.latestStatus === 'RED'
+                                  ? 'danger'
+                                  : r.latestStatus === 'ORANGE'
+                                    ? 'warning'
+                                    : 'success'
+                              }
+                            >
+                              {r.latestStatus}
+                            </Chip>
+                          </Table.Cell>
+
+                          <Table.Cell className="text-right whitespace-nowrap">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onPress={() => openPhysicalCountModal(r)}
+                            >
+                              <ClipboardCheck className="h-3.5 w-3.5 text-accent" />
+                              <span>Count</span>
+                            </Button>
+                          </Table.Cell>
+                        </Table.Row>
+                      );
+                    })}
                   </Table.Body>
                 </Table.Content>
               </Table.ScrollContainer>
@@ -354,7 +638,7 @@ export default function AdminKitchenPage() {
                     <Table.Column className="text-right">Pack Size</Table.Column>
                     <Table.Column className="text-right">Min</Table.Column>
                     <Table.Column className="text-right">Target</Table.Column>
-                    <Table.Column className="text-right">Edit</Table.Column>
+                    <Table.Column className="text-right">Actions</Table.Column>
                   </Table.Header>
                   <Table.Body>
                     {filteredCatalog.map((item) => (
@@ -374,18 +658,30 @@ export default function AdminKitchenPage() {
                           {item.targetStockLevel}
                         </Table.Cell>
                         <Table.Cell className="text-right">
-                          <Button
-                            isIconOnly
-                            size="sm"
-                            variant="ghost"
-                            onPress={() => {
-                              setEditItem(item);
-                              setItemModal(true);
-                            }}
-                            aria-label={`Edit ${item.name}`}
-                          >
-                            <Edit2 className="h-3.5 w-3.5" />
-                          </Button>
+                          <div className="flex items-center justify-end gap-1">
+                            <Button
+                              isIconOnly
+                              size="sm"
+                              variant="ghost"
+                              onPress={() => {
+                                setEditItem(item);
+                                setItemModal(true);
+                              }}
+                              aria-label={`Edit ${item.name}`}
+                            >
+                              <Edit2 className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              isIconOnly
+                              size="sm"
+                              variant="ghost"
+                              className="text-danger"
+                              onPress={() => deleteCatalogItem(item)}
+                              aria-label={`Delete ${item.name}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
                         </Table.Cell>
                       </Table.Row>
                     ))}
@@ -505,6 +801,196 @@ export default function AdminKitchenPage() {
             Save Kitchen Item
           </Button>
         </form>
+      </AdminModal>
+
+      {/* Update Physical Count Modal (Sealed + Opened + Live Double-Check Preview) */}
+      <AdminModal
+        isOpen={!!countRow}
+        onClose={() => setCountRow(null)}
+        title={countRow ? `${countRow.item.iconEmoji} ${countRow.item.name} — Physical Count` : 'Physical Count'}
+        subtitle={
+          countRow
+            ? usesSealedOpenedMode(countRow.item.countingMode) && countRow.item.packSize > 1
+              ? `1 ${(countRow.item.containerLabel || 'pack').replace(/s$/, '')} = ${formatHumanUnitQty(countRow.item.packSize, countRow.item.unitLabel)}`
+              : `Tracked in ${countRow.item.unitLabel}`
+            : ''
+        }
+      >
+        {countRow ? (
+          <form onSubmit={savePhysicalCount} className="space-y-4">
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="rounded-xl border border-separator bg-surface-secondary/50 p-3">
+                <p className="text-muted">Opening + Purchased In</p>
+                <p className="font-bold text-sm mt-0.5 tabular-nums">
+                  {countRow.availableQty !== null
+                    ? formatSealedAndOpenedBreakdown(countRow.item, countRow.availableQty).primaryLabel
+                    : 'Not set yet'}
+                </p>
+              </div>
+              <div className="rounded-xl border border-separator bg-surface-secondary/50 p-3">
+                <p className="text-muted">Algorithmic POS Expected</p>
+                <p className="font-bold text-sm text-accent mt-0.5 tabular-nums">
+                  {countRow.algoRemainingQty !== null
+                    ? formatSealedAndOpenedBreakdown(countRow.item, countRow.algoRemainingQty).primaryLabel
+                    : '—'}
+                </p>
+              </div>
+            </div>
+
+            {usesSealedOpenedMode(countRow.item.countingMode) ? (
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">
+                    Sealed {(countRow.item.containerLabel || 'Packs').trim()}
+                  </Label>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      isIconOnly
+                      onPress={() =>
+                        setSealedInput(String(Math.max(0, Number(sealedInput || 0) - 1)))
+                      }
+                      aria-label="Decrease sealed count"
+                    >
+                      −
+                    </Button>
+                    <Input
+                      type="number"
+                      step="1"
+                      min="0"
+                      variant="secondary"
+                      value={sealedInput}
+                      onChange={(e) => setSealedInput(e.target.value)}
+                      className="text-center font-bold tabular-nums"
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      isIconOnly
+                      onPress={() => setSealedInput(String(Number(sealedInput || 0) + 1))}
+                      aria-label="Increase sealed count"
+                    >
+                      +
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">
+                    Opened Pack Left (
+                    {countRow.item.countingMode === 'SEALED_AND_PERCENTAGE'
+                      ? '%'
+                      : countRow.item.unitLabel}
+                    )
+                  </Label>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    variant="secondary"
+                    value={openRemInput}
+                    onChange={(e) => setOpenRemInput(e.target.value)}
+                    className="font-bold tabular-nums"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-1">
+                <Label className="text-xs font-medium">
+                  Remaining Quantity ({countRow.item.unitLabel})
+                </Label>
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  variant="secondary"
+                  value={openRemInput}
+                  onChange={(e) => setOpenRemInput(e.target.value)}
+                  className="font-bold tabular-nums"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label className="text-xs font-medium">
+                  Wastage ({countRow.item.unitLabel})
+                </Label>
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  variant="secondary"
+                  value={wastageInput}
+                  onChange={(e) => setWastageInput(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs font-medium">Wastage / Sample Note</Label>
+                <Input
+                  type="text"
+                  variant="secondary"
+                  value={wastageReasonInput}
+                  onChange={(e) => setWastageReasonInput(e.target.value)}
+                  placeholder="e.g. Sample coffee / Spill"
+                />
+              </div>
+            </div>
+
+            {(() => {
+              const usesPacks = usesSealedOpenedMode(countRow.item.countingMode);
+              const s = usesPacks ? Math.max(0, Number(sealedInput || 0)) : 0;
+              const oRem = Math.max(0, Number(openRemInput || 0));
+              const oCount = usesPacks && oRem > 0 ? 1 : 0;
+              const nextTotal = calculateTotalUsableQty(
+                countRow.item.countingMode,
+                countRow.item.packSize,
+                s,
+                oCount,
+                oRem
+              );
+              const previewBd = formatSealedAndOpenedBreakdown(
+                countRow.item,
+                nextTotal,
+                s,
+                oCount,
+                oRem
+              );
+              const diff =
+                countRow.algoRemainingQty !== null
+                  ? nextTotal - countRow.algoRemainingQty
+                  : null;
+              const sev = computeDiffSeverity(countRow.item, diff, countRow.availableQty);
+              return (
+                <div className="rounded-xl border border-separator bg-surface-secondary/70 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div>
+                    <p className="text-muted">New Physical Stock</p>
+                    <p className="font-bold text-foreground tabular-nums">
+                      {previewBd.primaryLabel}
+                    </p>
+                  </div>
+                  {diff !== null && (
+                    <Chip
+                      size="sm"
+                      variant="soft"
+                      color={sev === 'HIGH' ? 'danger' : sev === 'WARNING' ? 'warning' : 'success'}
+                    >
+                      Diff vs Algo:{' '}
+                      {Math.abs(diff) < 0.01
+                        ? 'Exact ✓'
+                        : `${diff > 0 ? '+' : '−'}${formatHumanUnitQty(Math.abs(diff), countRow.item.unitLabel)}`}
+                    </Chip>
+                  )}
+                </div>
+              );
+            })()}
+
+            <Button type="submit" variant="primary" fullWidth isDisabled={savingCount}>
+              {savingCount ? 'Saving...' : 'Save Physical Count & Sync Stock'}
+            </Button>
+          </form>
+        ) : null}
       </AdminModal>
     </div>
   );

@@ -388,6 +388,56 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ success: true });
     }
 
+    if (action === 'deleteInventoryItem') {
+      const id = Number(body?.id || 0);
+      const forceUnlink = Boolean(body?.forceUnlink);
+      if (!id) return NextResponse.json({ error: 'id required' }, { status: 400 });
+
+      const { count, error: countErr } = await supabase
+        .from('inventory_usage')
+        .select('id', { count: 'exact', head: true })
+        .eq('inventory_item_id', id);
+      if (countErr) {
+        return NextResponse.json({ error: countErr.message }, { status: 500 });
+      }
+      const linkedRecipesCount = Number(count || 0);
+
+      if (linkedRecipesCount > 0 && !forceUnlink) {
+        return NextResponse.json(
+          {
+            deleted: false,
+            requiresConfirm: true,
+            linkedRecipesCount,
+            error: `Used in ${linkedRecipesCount} menu recipe(s)`,
+          },
+          { status: 409 }
+        );
+      }
+
+      if (linkedRecipesCount > 0 && forceUnlink) {
+        const { error: unlinkErr } = await supabase
+          .from('inventory_usage')
+          .delete()
+          .eq('inventory_item_id', id);
+        if (unlinkErr) {
+          return NextResponse.json({ error: unlinkErr.message }, { status: 500 });
+        }
+      }
+
+      const { error: delErr } = await supabase
+        .from('inventory_items')
+        .delete()
+        .eq('id', id);
+      if (delErr) {
+        return NextResponse.json({ error: delErr.message }, { status: 500 });
+      }
+      return NextResponse.json({
+        success: true,
+        deleted: true,
+        unlinkedRecipes: linkedRecipesCount,
+      });
+    }
+
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 });
   } catch (err) {
     return NextResponse.json(
