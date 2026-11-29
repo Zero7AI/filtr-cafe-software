@@ -30,6 +30,17 @@ jobs:
         run: |
           echo "sdk.dir=$ANDROID_HOME" > local.properties
 
+      - name: Restore Signing Keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "::error::DEBUG_KEYSTORE_BASE64 secret is missing; refusing to sign with ephemeral runner keystore"
+            exit 1
+          fi
+          echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > debug.keystore
+          keytool -list -v -keystore debug.keystore -storepass android | grep -q "FB:AD:0A:81:19:71:51:EC:04:4F:F7:38:62:4F:7D:9B:62:E6:DA:A1:19:E9:C7:A9:69:5F:57:95:BD:2A:67:1E"
+
       - name: Build Debug APK
         run: ./gradlew assembleDebug --no-daemon
 
