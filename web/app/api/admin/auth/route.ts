@@ -18,24 +18,28 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
+  const buildId = process.env.NEXT_PUBLIC_APP_BUILD_ID || '';
+  const noStoreHeaders = { 'Cache-Control': 'no-store, max-age=0' };
   try {
     const session = await getVerifiedAdminSession();
     if (!session) {
-      return NextResponse.json({ authenticated: false }, { status: 200 });
+      return NextResponse.json({ authenticated: false, buildId }, { status: 200, headers: noStoreHeaders });
     }
     return NextResponse.json({
       authenticated: true,
       operatorName: session.operatorName,
       issuedAt: session.issuedAt,
       expiresAt: session.expiresAt,
-    });
+      buildId,
+    }, { headers: noStoreHeaders });
   } catch (err) {
     return NextResponse.json(
       {
         authenticated: false,
+        buildId,
         error: err instanceof Error ? err.message : 'Session check failed',
       },
-      { status: 500 }
+      { status: 500, headers: noStoreHeaders }
     );
   }
 }

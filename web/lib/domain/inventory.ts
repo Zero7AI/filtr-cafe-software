@@ -137,6 +137,41 @@ export function calculatePacksAndCost(
   return { packs, cost: packs * (item.default_price || 0) };
 }
 
+export function getAllowedRecipeUnitsFor(inventoryUnit?: string | null): string[] {
+  const u = (inventoryUnit || '').trim().toLowerCase();
+  if (LITER_UNITS.has(u) || ML_UNITS.has(u)) return ['ml', 'L'];
+  if (KG_UNITS.has(u) || G_UNITS.has(u)) return ['g', 'kg'];
+  if (CONTAINER_UNITS.has(u) && !PCS_UNITS.has(u)) return ['g', 'kg', 'pack'];
+  if (PCS_UNITS.has(u) || !u) return ['pcs'];
+  return [(inventoryUnit || '').trim()];
+}
+
+export function resolveCompatibleRecipeUnit(
+  requestedUnit?: string | null,
+  inventoryUnit?: string | null
+): string {
+  const req = (requestedUnit || '').trim().toLowerCase();
+  const invU = (inventoryUnit || '').trim().toLowerCase();
+
+  if (LITER_UNITS.has(invU) || ML_UNITS.has(invU)) {
+    if (LITER_UNITS.has(req) || KG_UNITS.has(req)) return 'L';
+    return 'ml';
+  }
+  if (KG_UNITS.has(invU) || G_UNITS.has(invU)) {
+    if (KG_UNITS.has(req) || LITER_UNITS.has(req)) return 'kg';
+    return 'g';
+  }
+  if (CONTAINER_UNITS.has(invU) && !PCS_UNITS.has(invU)) {
+    if (CONTAINER_UNITS.has(req) && !PCS_UNITS.has(req)) return 'pack';
+    if (KG_UNITS.has(req) || LITER_UNITS.has(req)) return 'kg';
+    return 'g';
+  }
+  if (PCS_UNITS.has(invU) || !invU) {
+    return 'pcs';
+  }
+  return (inventoryUnit || '').trim() || 'pcs';
+}
+
 export function matchCatalogItem(
   rawName: string,
   items: InventoryItem[]

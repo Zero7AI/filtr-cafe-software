@@ -25,22 +25,13 @@ import {
 import AdminModal from '@/components/admin/AdminModal';
 import { useAdminContext } from '@/components/admin/AdminShell';
 import { useToast } from '@/components/admin/ToastContext';
-import { calculatePacksAndCost } from '@/lib/domain/inventory';
+import {
+  calculatePacksAndCost,
+  getAllowedRecipeUnitsFor,
+  resolveCompatibleRecipeUnit,
+} from '@/lib/domain/inventory';
 import { formatInr } from '@/lib/domain/ist';
 import { InventoryItem, InventoryUsage, MenuItem } from '@/lib/domain/types';
-
-function defaultRecipeUnitFor(inv?: InventoryItem): string {
-  const u = (inv?.unit || '').trim().toLowerCase();
-  if (u === 'l' || u === 'liter' || u === 'liters' || u === 'litre' || u === 'litres' || u === 'ml') {
-    return 'ml';
-  }
-  if (u === 'kg' || u === 'g' || u === 'packet' || u === 'pack') {
-    return 'g';
-  }
-  if (u === 'slices') return 'slices';
-  if (u === 'serving') return 'serving';
-  return 'pcs';
-}
 
 export default function AdminMenuPage() {
   const { refreshTick } = useAdminContext();
@@ -80,12 +71,7 @@ export default function AdminMenuPage() {
         setInventoryItems(invList);
         setItemOrder(d.itemOrder || []);
         setSelectedMenuId((prev) => prev || mItems[0]?.id || 0);
-        setRecipeInvId((prev) => {
-          if (prev) return prev;
-          const firstInv = invList[0];
-          if (firstInv) setRecipeUnit(defaultRecipeUnitFor(firstInv));
-          return firstInv?.id || 0;
-        });
+        setRecipeInvId((prev) => prev || invList[0]?.id || 0);
       }
     } finally {
       setLoading(false);
@@ -95,6 +81,29 @@ export default function AdminMenuPage() {
   useEffect(() => {
     loadData();
   }, [loadData, refreshTick]);
+
+  const selectedRecipeInv = useMemo(
+    () => inventoryItems.find((i) => i.id === recipeInvId),
+    [inventoryItems, recipeInvId]
+  );
+
+  const allowedRecipeUnits = useMemo(
+    () => getAllowedRecipeUnitsFor(selectedRecipeInv?.unit),
+    [selectedRecipeInv]
+  );
+
+  useEffect(() => {
+    if (selectedRecipeInv) {
+      setRecipeUnit((prev) => resolveCompatibleRecipeUnit(prev, selectedRecipeInv.unit));
+    }
+  }, [selectedRecipeInv]);
+
+  const previewRecipeCost = useMemo(() => {
+    const qty = Number(recipeQty);
+    if (!selectedRecipeInv || !Number.isFinite(qty) || qty <= 0) return null;
+    const safeUnit = resolveCompatibleRecipeUnit(recipeUnit, selectedRecipeInv.unit);
+    return calculatePacksAndCost(qty, safeUnit, selectedRecipeInv).cost;
+  }, [selectedRecipeInv, recipeQty, recipeUnit]);
 
   const sortedMenu = useMemo(() => {
     const orderIdx = new Map(itemOrder.map((n, i) => [n.toLowerCase(), i]));
@@ -627,49 +636,56 @@ export default function AdminMenuPage() {
 
                   <form
                     onSubmit={addRecipeIngredient}
-                    className="pt-4 border-t border-separator grid grid-cols-1 sm:grid-cols-12 gap-2 items-center"
+                    className="pt-4 border-t border-separator space-y-2"
                   >
-                    <select
-                      value={recipeInvId}
-                      onChange={(e) => {
-                        const nextId = Number(e.target.value);
-                        setRecipeInvId(nextId);
-                        const matched = inventoryItems.find((i) => i.id === nextId);
-                        if (matched) setRecipeUnit(defaultRecipeUnitFor(matched));
-                      }}
-                      className="sm:col-span-5 rounded-xl border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
-                    >
-                      {inventoryItems.map((inv) => (
-                        <option key={inv.id} value={inv.id}>
-                          {inv.name} ({inv.unit})
-                        </option>
-                      ))}
-                    </select>
-                    <Input
-                      type="number"
-                      step="0.01"
-                      variant="secondary"
-                      value={recipeQty}
-                      onChange={(e) => setRecipeQty(e.target.value)}
-                      placeholder="Qty"
-                      required
-                      className="sm:col-span-2 min-w-0 text-xs"
-                    />
-                    <select
-                      value={recipeUnit}
-                      onChange={(e) => setRecipeUnit(e.target.value)}
-                      aria-label="Ingredient unit"
-                      className="sm:col-span-2 rounded-xl border border-border bg-surface-secondary px-2 py-2 text-xs text-foreground"
-                    >
-                      {['g', 'ml', 'kg', 'L', 'pcs', 'pack', 'slices', 'serving'].map((u) => (
-                        <option key={u} value={u}>
-                          {u}
-                        </option>
-                      ))}
-                    </select>
-                    <Button type="submit" variant="primary" size="sm" className="sm:col-span-3 w-full">
-                      + Add Ingredient
-                    </Button>
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                      <select
+                        value={recipeInvId}
+                        onChange={(e) => {
+                          const nextId = Number(e.target.value);
+                          setRecipeInvId(nextId);
+                          const matched = inventoryItems.find((i) => i.id === nextId);
+                          if (matched) setRecipeUnit(getAllowedRecipeUnitsFor(matched.unit)[0]);
+                        }}
+                        className="sm:col-span-5 rounded-xl border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+                      >
+                        {inventoryItems.map((inv) => (
+                          <option key={inv.id} value={inv.id}>
+                            {inv.name} ({inv.unit})
+                          </option>
+                        ))}
+                      </select>
+                      <Input
+                        type="number"
+                        step="0.01"
+                        variant="secondary"
+                        value={recipeQty}
+                        onChange={(e) => setRecipeQty(e.target.value)}
+                        placeholder="Qty"
+                        required
+                        className="sm:col-span-2 min-w-0 text-xs"
+                      />
+                      <select
+                        value={recipeUnit}
+                        onChange={(e) => setRecipeUnit(e.target.value)}
+                        aria-label="Ingredient unit"
+                        className="sm:col-span-2 rounded-xl border border-border bg-surface-secondary px-2 py-2 text-xs text-foreground"
+                      >
+                        {allowedRecipeUnits.map((u) => (
+                          <option key={u} value={u}>
+                            {u}
+                          </option>
+                        ))}
+                      </select>
+                      <Button type="submit" variant="primary" size="sm" className="sm:col-span-3 w-full">
+                        + Add Ingredient
+                      </Button>
+                    </div>
+                    {previewRecipeCost !== null && (
+                      <p className="text-[11px] text-muted text-right tabular-nums">
+                        Est. ingredient cost: <span className="font-semibold text-accent">{formatInr(previewRecipeCost, 2)}</span>
+                      </p>
+                    )}
                   </form>
                 </>
               ) : null}

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/admin-auth';
+import { resolveCompatibleRecipeUnit } from '@/lib/domain/inventory';
 import { fetchEffectiveInventoryItemsServer } from '@/lib/domain/stock-sync';
 import {
   getSupabaseAdmin,
@@ -109,20 +110,30 @@ export async function POST(request: NextRequest) {
 
     if (action === 'upsertRecipeRow') {
       const id = Number(body?.id || 0);
-      const payload = {
-        menu_item_id: Number(body?.menu_item_id || 0),
-        menu_item_name: String(body?.menu_item_name || '').trim(),
-        inventory_item_id: Number(body?.inventory_item_id || 0),
-        inventory_item_name: String(body?.inventory_item_name || '').trim(),
-        quantity_used: Math.max(0.01, Number(body?.quantity_used || 1)),
-        unit: String(body?.unit || 'g').trim() || 'g',
-      };
-      if (!payload.menu_item_id || !payload.inventory_item_id) {
+      const menuItemId = Number(body?.menu_item_id || 0);
+      const inventoryItemId = Number(body?.inventory_item_id || 0);
+      if (!menuItemId || !inventoryItemId) {
         return NextResponse.json(
           { error: 'menu_item_id and inventory_item_id required' },
           { status: 400 }
         );
       }
+
+      const { data: invItem } = await supabase
+        .from('inventory_items')
+        .select('id, name, unit')
+        .eq('id', inventoryItemId)
+        .maybeSingle();
+
+      const safeUnit = resolveCompatibleRecipeUnit(body?.unit, invItem?.unit);
+      const payload = {
+        menu_item_id: menuItemId,
+        menu_item_name: String(body?.menu_item_name || '').trim(),
+        inventory_item_id: inventoryItemId,
+        inventory_item_name: String(body?.inventory_item_name || invItem?.name || '').trim(),
+        quantity_used: Math.max(0.01, Number(body?.quantity_used || 1)),
+        unit: safeUnit,
+      };
 
       if (id > 0) {
         const { error } = await supabase
@@ -138,7 +149,7 @@ export async function POST(request: NextRequest) {
           return NextResponse.json({ error: error.message }, { status: 500 });
         }
       }
-      return NextResponse.json({ success: true });
+      return NextResponse.json({ success: true, unit: safeUnit });
     }
 
     if (action === 'deleteRecipeRow') {

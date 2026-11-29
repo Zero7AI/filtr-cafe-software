@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useState, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
@@ -298,6 +298,27 @@ export default function AdminShell({ children }: { children: React.ReactNode }) 
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
+  const lastBuildCheckRef = useRef<number>(0);
+
+  const checkForNewBuild = useCallback(async (force = false) => {
+    if (typeof window === 'undefined') return false;
+    const clientBuildId = process.env.NEXT_PUBLIC_APP_BUILD_ID || '';
+    if (!clientBuildId) return false;
+    const now = Date.now();
+    if (!force && now - lastBuildCheckRef.current < 30_000) return false;
+    lastBuildCheckRef.current = now;
+    try {
+      const res = await fetch('/api/admin/auth', { cache: 'no-store' });
+      const data = await res.json();
+      if (data?.buildId && data.buildId !== clientBuildId) {
+        window.location.reload();
+        return true;
+      }
+    } catch {
+      // ignore offline checks
+    }
+    return false;
+  }, []);
 
   const applyTheme = useCallback((next: 'dark' | 'light') => {
     setTheme(next);
@@ -333,6 +354,11 @@ export default function AdminShell({ children }: { children: React.ReactNode }) 
     fetch('/api/admin/auth', { cache: 'no-store' })
       .then((r) => r.json())
       .then((data) => {
+        const clientBuildId = process.env.NEXT_PUBLIC_APP_BUILD_ID || '';
+        if (clientBuildId && data?.buildId && data.buildId !== clientBuildId) {
+          window.location.reload();
+          return;
+        }
         if (data?.authenticated) {
           setOperatorName(data.operatorName || 'Web Admin');
           setAuthState('authenticated');
@@ -341,7 +367,13 @@ export default function AdminShell({ children }: { children: React.ReactNode }) 
         }
       })
       .catch(() => setAuthState('unauthenticated'));
-  }, [applyTheme]);
+
+    const onFocus = () => {
+      void checkForNewBuild(false);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [applyTheme, checkForNewBuild]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -416,7 +448,7 @@ export default function AdminShell({ children }: { children: React.ReactNode }) 
                 FILTR Coffee Admin
               </Card.Title>
               <Card.Description className="text-xs mt-1">
-                Laptop Operations, Analytics & Finance Portal • Android v2.5.4 Synced
+                Laptop Operations, Analytics & Finance Portal • Android v2.5.5 Synced
               </Card.Description>
             </div>
           </Card.Header>
@@ -581,7 +613,10 @@ export default function AdminShell({ children }: { children: React.ReactNode }) 
                     <Button
                       size="sm"
                       variant="outline"
-                      onPress={() => setRefreshTick((t) => t + 1)}
+                      onPress={() => {
+                        void checkForNewBuild(true);
+                        setRefreshTick((t) => t + 1);
+                      }}
                       aria-label="Refresh active view"
                     >
                       <RefreshCw className="h-3.5 w-3.5" />
