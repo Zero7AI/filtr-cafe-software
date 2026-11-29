@@ -119,6 +119,7 @@ export async function GET(request: NextRequest) {
       invItemsRes,
       invUsagesRes,
       purchaseOrdersRes,
+      recentPurchaseOrdersRes,
       internalEntries,
       menuItemsRes,
       archivedMenuNames,
@@ -141,6 +142,11 @@ export async function GET(request: NextRequest) {
         .select('order_id, timestamp, supplier_name, notes, inventory_order_items(*)')
         .gte('timestamp', startMs)
         .lte('timestamp', endMs),
+      supabase
+        .from('inventory_orders')
+        .select('order_id, timestamp, supplier_name, notes, inventory_order_items(*)')
+        .order('timestamp', { ascending: false })
+        .limit(80),
       getSyncMetadataJson<KitchenInternalUsageEntry[]>(
         `kitchen_inv_internal_${dateKey}`,
         []
@@ -177,83 +183,132 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // Map today's Purchase Tracking & Stock IN deliveries to each Kitchen item
-    const purchasedInByKitchenId = new Map<string, { qty: number; packs: number }>();
-    const purchaseOrders = (purchaseOrdersRes.data || []) as Array<{
-      order_id?: string;
-      timestamp?: number;
-      supplier_name?: string;
-      notes?: string;
-      inventory_order_items?: InventoryOrderItem[];
-    }>;
-    const stockInEvents: Array<{
+    type MappedStockInEvent = {
       orderId: string;
       timestamp: number;
+      dateKey: string;
       supplierName: string;
       itemName: string;
       kitchenItemId: string;
       quantity: number;
       unit: string;
       addedQty: number;
+      addedPacks: number;
+      packLabel: string;
+      cartonSummary: string;
       unitLabel: string;
       notes: string;
-    }> = [];
-    let purchasedInCount = 0;
+    };
     const cartonUnits = new Set(['carton', 'cartons', 'crate', 'crates']);
     const packBillUnits = new Set([
       'pack', 'packs', 'pkt', 'pkts', 'packet', 'packets', 'box', 'boxes',
       'case', 'cases', 'tin', 'tins', 'can', 'cans', 'bottle', 'bottles', 'jar', 'jars',
     ]);
-    for (const po of purchaseOrders) {
-      for (const line of po.inventory_order_items || []) {
-        const lineNameLower = (line.item_name || '').trim().toLowerCase();
-        const lineMasterId = matchCatalogItem(line.item_name, masterItems)?.id;
-        const matchedKitchen = catalog.find((k) => {
-          if (k.name.trim().toLowerCase() === lineNameLower) return true;
-          if (lineMasterId !== undefined) {
-            return matchKitchenNameToMasterCatalog(k.name, masterItems)?.id === lineMasterId;
+    const mapPurchaseLines = (
+      orders: Array<{
+        order_id?: string;
+        timestamp?: number;
+        supplier_name?: string;
+        notes?: string;
+        inventory_order_items?: InventoryOrderItem[];
+      }>,
+      accumulateForDay: boolean
+    ): MappedStockInEvent[] => {
+      const out: MappedStockInEvent[] = [];
+      for (const po of orders) {
+        const ts = Number(po.timestamp || 0);
+        const evDateKey = getIstDateKey(ts || Date.now());
+        for (const line of po.inventory_order_items || []) {
+          const lineNameLower = (line.item_name || '').trim().toLowerCase();
+          const lineMasterId = matchCatalogItem(line.item_name, masterItems)?.id;
+          const matchedKitchen = catalog.find((k) => {
+            if (k.name.trim().toLowerCase() === lineNameLower) return true;
+            if (lineMasterId !== undefined) {
+              return matchKitchenNameToMasterCatalog(k.name, masterItems)?.id === lineMasterId;
+            }
+            return false;
+          });
+          if (!matchedKitchen) continue;
+          const rawQty = Number(line.quantity || 0);
+          if (rawQty <= 0) continue;
+          const uLower = (line.unit || '').trim().toLowerCase();
+          const kUnitLower = (matchedKitchen.unitLabel || '').trim().toLowerCase();
+          const { cartonSize, cartonLabel } = resolveCartonSpec(matchedKitchen);
+          const safePack = matchedKitchen.packSize > 0 ? matchedKitchen.packSize : 1;
+          let addedQty = rawQty;
+          let addedPacks = rawQty / safePack;
+          if (cartonUnits.has(uLower) && cartonSize > 1) {
+            addedPacks = rawQty * cartonSize;
+            addedQty = addedPacks * safePack;
+          } else if (packBillUnits.has(uLower) && safePack > 1) {
+            addedPacks = rawQty;
+            addedQty = rawQty * safePack;
+          } else if (uLower !== kUnitLower) {
+            addedQty = convertQtyToTargetUnit(rawQty, uLower, kUnitLower);
+            addedPacks = addedQty / safePack;
           }
-          return false;
-        });
-        if (!matchedKitchen) continue;
-        const rawQty = Number(line.quantity || 0);
-        if (rawQty <= 0) continue;
-        purchasedInCount++;
-        const uLower = (line.unit || '').trim().toLowerCase();
-        const kUnitLower = (matchedKitchen.unitLabel || '').trim().toLowerCase();
-        const { cartonSize } = resolveCartonSpec(matchedKitchen);
-        const safePack = matchedKitchen.packSize > 0 ? matchedKitchen.packSize : 1;
-        let addedQty = rawQty;
-        let addedPacks = rawQty / safePack;
-        if (cartonUnits.has(uLower) && cartonSize > 1) {
-          addedPacks = rawQty * cartonSize;
-          addedQty = addedPacks * safePack;
-        } else if (packBillUnits.has(uLower) && safePack > 1) {
-          addedPacks = rawQty;
-          addedQty = rawQty * safePack;
-        } else if (uLower !== kUnitLower) {
-          addedQty = convertQtyToTargetUnit(rawQty, uLower, kUnitLower);
-          addedPacks = addedQty / safePack;
+          const roundedPacks = Math.round(addedPacks * 100) / 100;
+          const packLabel = matchedKitchen.containerLabel?.trim() || 'packs';
+          let cartonSummary = '';
+          if (cartonSize > 1 && roundedPacks >= cartonSize) {
+            const wholeCartons = Math.floor(roundedPacks / cartonSize);
+            const remPacks = Math.round((roundedPacks - wholeCartons * cartonSize) * 100) / 100;
+            cartonSummary =
+              remPacks > 0.01
+                ? `${wholeCartons} ${cartonLabel} + ${remPacks} ${packLabel}`
+                : `${wholeCartons} ${cartonLabel}`;
+          }
+          if (accumulateForDay) {
+            purchasedInCount++;
+            const prev = purchasedInByKitchenId.get(matchedKitchen.id) || { qty: 0, packs: 0 };
+            purchasedInByKitchenId.set(matchedKitchen.id, {
+              qty: prev.qty + addedQty,
+              packs: prev.packs + addedPacks,
+            });
+          }
+          out.push({
+            orderId: String(po.order_id || line.order_id || ''),
+            timestamp: ts,
+            dateKey: evDateKey,
+            supplierName: String(po.supplier_name || 'Supplier'),
+            itemName: matchedKitchen.name,
+            kitchenItemId: matchedKitchen.id,
+            quantity: rawQty,
+            unit: line.unit || matchedKitchen.unitLabel,
+            addedQty,
+            addedPacks: roundedPacks,
+            packLabel,
+            cartonSummary,
+            unitLabel: matchedKitchen.unitLabel,
+            notes: String(po.notes || ''),
+          });
         }
-        const prev = purchasedInByKitchenId.get(matchedKitchen.id) || { qty: 0, packs: 0 };
-        purchasedInByKitchenId.set(matchedKitchen.id, {
-          qty: prev.qty + addedQty,
-          packs: prev.packs + addedPacks,
-        });
-        stockInEvents.push({
-          orderId: String(po.order_id || line.order_id || ''),
-          timestamp: Number(po.timestamp || 0),
-          supplierName: String(po.supplier_name || 'Supplier'),
-          itemName: matchedKitchen.name,
-          kitchenItemId: matchedKitchen.id,
-          quantity: rawQty,
-          unit: line.unit || matchedKitchen.unitLabel,
-          addedQty,
-          unitLabel: matchedKitchen.unitLabel,
-          notes: String(po.notes || ''),
-        });
       }
-    }
+      return out.sort((a, b) => b.timestamp - a.timestamp);
+    };
+
+    const purchasedInByKitchenId = new Map<string, { qty: number; packs: number }>();
+    let purchasedInCount = 0;
+    const stockInEvents = mapPurchaseLines(
+      (purchaseOrdersRes.data || []) as Array<{
+        order_id?: string;
+        timestamp?: number;
+        supplier_name?: string;
+        notes?: string;
+        inventory_order_items?: InventoryOrderItem[];
+      }>,
+      true
+    );
+    const recentStockInEvents = mapPurchaseLines(
+      (recentPurchaseOrdersRes.data || []) as Array<{
+        order_id?: string;
+        timestamp?: number;
+        supplier_name?: string;
+        notes?: string;
+        inventory_order_items?: InventoryOrderItem[];
+      }>,
+      false
+    ).slice(0, 100);
 
     const carryover = await loadCarryoverFromPriorClosing(dateKey, shiftIndex);
     const effectiveOpeningEntries = mergeEffectiveOpeningEntries(
@@ -323,7 +378,8 @@ export async function GET(request: NextRequest) {
       varianceRows,
       reorderRecommendations,
       internalEntries: [...internalEntries].sort((a, b) => b.timestamp - a.timestamp),
-      stockInEvents: stockInEvents.sort((a, b) => b.timestamp - a.timestamp),
+      stockInEvents,
+      recentStockInEvents,
       menuItems: (menuItemsRes.data || []).filter(
         (m) => !archivedMenuSet.has(String(m.name || '').trim().toLowerCase())
       ),

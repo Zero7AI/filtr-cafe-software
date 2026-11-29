@@ -452,6 +452,36 @@ object KitchenInventoryCalculator {
         return "$base ($cPart)"
     }
 
+    fun formatStockInDisplay(
+        item: KitchenInventoryItemEntity,
+        addedQty: Double,
+        addedPacks: Double = 0.0
+    ): String {
+        val safeAdded = addedQty.coerceAtLeast(0.0)
+        if (safeAdded <= 0.0) return "—"
+        val humanQty = formatHumanUnitQty(safeAdded, item.unitLabel)
+        val mode = KitchenCountingMode.fromId(item.countingMode)
+        if (!mode.usesSealedOpened || item.packSize <= 1.0) {
+            return "+$humanQty"
+        }
+        val packs = if (addedPacks > 0.0) roundTo2Decimals(addedPacks) else roundTo2Decimals(safeAdded / item.packSize)
+        if (packs <= 0.0) return "+$humanQty"
+        val packStr = if (packs % 1.0 == 0.0) packs.toLong().toString() else packs.toString()
+        val packWord = item.containerLabel.trim().ifBlank { "packs" }
+        val (cartonSize, cartonLabel) = resolveCartonSpec(item)
+        val cartonPart = if (cartonSize > 1 && packs >= cartonSize) {
+            val wholeCartons = (packs / cartonSize).toInt()
+            val remPacks = roundTo2Decimals(packs - (wholeCartons * cartonSize))
+            if (remPacks > 0.01) {
+                val remStr = if (remPacks % 1.0 == 0.0) remPacks.toLong().toString() else remPacks.toString()
+                " • $wholeCartons $cartonLabel + $remStr $packWord"
+            } else {
+                " • $wholeCartons $cartonLabel"
+            }
+        } else ""
+        return "+$packStr $packWord ($humanQty$cartonPart)"
+    }
+
     fun computeVarianceRows(
         items: List<KitchenInventoryItemEntity>,
         openingEntries: List<KitchenInventoryEntryEntity>,

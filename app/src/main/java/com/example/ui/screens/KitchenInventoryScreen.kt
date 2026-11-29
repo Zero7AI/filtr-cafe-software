@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -620,6 +621,57 @@ private fun KitchenEmployeeDashboard(
                             fontWeight = FontWeight.Bold,
                             color = KitchenSky
                         )
+                    }
+                }
+            }
+        }
+
+        // Recent Stock IN Logs with Date & Time
+        if (summary.recentStockInEvents.isNotEmpty()) {
+            item {
+                Surface(
+                    color = Color.White,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, KitchenGreen.copy(alpha = 0.3f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Recent Stock IN Logs (Date & Time)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = KitchenInk
+                        )
+                        summary.recentStockInEvents.take(5).forEach { ev ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${ev.iconEmoji} ${ev.itemName}",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = KitchenInk
+                                    )
+                                    Text(
+                                        text = ev.dateTimeLabel,
+                                        fontSize = 10.sp,
+                                        color = KitchenMuted
+                                    )
+                                }
+                                Text(
+                                    text = ev.displaySummary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = KitchenGreen
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -2043,7 +2095,7 @@ private fun KitchenStockInDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(450.dp)
+                    .heightIn(max = 460.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
@@ -2137,10 +2189,19 @@ private fun KitchenStockInDialog(
                         border = BorderStroke(1.dp, KitchenGreen.copy(alpha = 0.4f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(modifier = Modifier.padding(10.dp)) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
                             Text("Running Stock Preview", fontSize = 11.sp, color = KitchenMuted)
                             Text(
-                                text = "${KitchenInventoryCalculator.formatHumanUnitQty(curAvail, item.unitLabel)} + ${KitchenInventoryCalculator.formatHumanUnitQty(addedTotal, item.unitLabel)} = ${KitchenInventoryCalculator.formatCartonPackSummary(item, nextAvail)}",
+                                text = "Adding: ${KitchenInventoryCalculator.formatStockInDisplay(item, addedTotal, if (usesPacks && totalSealedIn > 0 && looseVal == 0.0) totalSealedIn.toDouble() else 0.0)}",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = KitchenGreen
+                            )
+                            Text(
+                                text = "New Stock: ${KitchenInventoryCalculator.formatCartonPackSummary(item, nextAvail)}",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Black,
                                 color = KitchenGreen

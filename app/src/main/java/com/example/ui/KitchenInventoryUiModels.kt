@@ -21,6 +21,24 @@ data class KitchenSectionProgress(
     val isCompleted: Boolean get() = totalItems > 0 && checkedItems >= totalItems
 }
 
+data class KitchenStockInEvent(
+    val id: String,
+    val orderId: String,
+    val timestamp: Long,
+    val dateKey: String,
+    val dateTimeLabel: String,
+    val kitchenItemId: String,
+    val itemName: String,
+    val iconEmoji: String,
+    val supplierName: String,
+    val rawQty: Double,
+    val rawUnit: String,
+    val addedQty: Double,
+    val addedPacks: Double,
+    val packLabel: String,
+    val displaySummary: String
+)
+
 data class KitchenInventoryDashboardSummary(
     val dateKey: String,
     val formattedDate: String,
@@ -39,7 +57,9 @@ data class KitchenInventoryDashboardSummary(
     val carryoverFromDate: String? = null,
     val stockInCountToday: Int = 0,
     val internalUsageCountToday: Int = 0,
-    val internalEntriesToday: List<KitchenInternalUsageEntry> = emptyList()
+    val internalEntriesToday: List<KitchenInternalUsageEntry> = emptyList(),
+    val stockInEventsToday: List<KitchenStockInEvent> = emptyList(),
+    val recentStockInEvents: List<KitchenStockInEvent> = emptyList()
 ) {
     val activeShiftProgressPercent: Int
         get() {

@@ -62,6 +62,7 @@ import com.example.domain.kitchen.KitchenInventoryCalculator
 import com.example.domain.kitchen.KitchenSection
 import com.example.domain.kitchen.KitchenStockStatus
 import com.example.ui.KitchenInventoryDashboardSummary
+import com.example.ui.KitchenStockInEvent
 
 private enum class ManagerKitchenTab(val title: String) {
     COMPARISON("Comparison"),
@@ -160,6 +161,8 @@ fun KitchenInventoryManagerView(
                 ManagerHistoryContent(
                     allShifts = allShifts,
                     allEntries = allEntries,
+                    stockInEventsToday = summary.stockInEventsToday,
+                    recentStockInEvents = summary.recentStockInEvents,
                     internalEntriesToday = summary.internalEntriesToday,
                     onDeleteInternalEntry = onDeleteInternalEntry,
                     onSelectShift = { inspectingShift = it }
@@ -478,7 +481,11 @@ private fun ManagerComparisonContent(
                         LedgerMiniCell(
                             label = "Stock IN (+)",
                             value = if (row.purchasedInQty > 0.0) {
-                                "+${KitchenInventoryCalculator.formatHumanUnitQty(row.purchasedInQty, row.item.unitLabel)}"
+                                KitchenInventoryCalculator.formatStockInDisplay(
+                                    row.item,
+                                    row.purchasedInQty,
+                                    row.purchasedInPacks
+                                )
                             } else "—",
                             valueColor = if (row.purchasedInQty > 0.0) KitchenGreen else KitchenMuted,
                             modifier = Modifier.weight(1f)
@@ -777,6 +784,8 @@ private fun ManagerReorderContent(summary: KitchenInventoryDashboardSummary) {
 private fun ManagerHistoryContent(
     allShifts: List<KitchenInventoryShiftEntity>,
     allEntries: List<KitchenInventoryEntryEntity>,
+    stockInEventsToday: List<KitchenStockInEvent> = emptyList(),
+    recentStockInEvents: List<KitchenStockInEvent> = emptyList(),
     internalEntriesToday: List<com.example.domain.kitchen.KitchenInternalUsageEntry> = emptyList(),
     onDeleteInternalEntry: (String) -> Unit = {},
     onSelectShift: (KitchenInventoryShiftEntity) -> Unit
@@ -786,6 +795,53 @@ private fun ManagerHistoryContent(
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (recentStockInEvents.isNotEmpty() || stockInEventsToday.isNotEmpty()) {
+            val stockLogsToShow = if (recentStockInEvents.isNotEmpty()) recentStockInEvents else stockInEventsToday
+            item {
+                Text(
+                    text = "Stock IN Deliveries (Date & Time • ${stockLogsToShow.size})",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = KitchenInk
+                )
+            }
+            items(stockLogsToShow, key = { it.id }) { ev ->
+                Surface(
+                    color = Color.White,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, KitchenGreen.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${ev.iconEmoji} ${ev.itemName}",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = KitchenInk
+                            )
+                            Text(
+                                text = ev.displaySummary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = KitchenGreen
+                            )
+                            Text(
+                                text = "${ev.dateTimeLabel} • ${ev.supplierName}",
+                                fontSize = 11.sp,
+                                color = KitchenMuted
+                            )
+                        }
+                    }
+                }
+            }
+        }
         if (internalEntriesToday.isNotEmpty()) {
             item {
                 Text(

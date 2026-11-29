@@ -750,10 +750,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "case", "cases", "tin", "tins", "can", "cans", "bottle", "bottles", "jar", "jars"
         )
         val purchasedInByKitchenId = mutableMapOf<String, Pair<Double, Double>>()
-        var stockInCountToday = 0
-        val dayPurchaseOrders = live.invOrders.filter { it.order.timestamp in startMs..endMs }
-        for (po in dayPurchaseOrders) {
-            for (line in po.items) {
+        val allStockInEvents = mutableListOf<com.example.ui.KitchenStockInEvent>()
+        val eventDateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val eventDateTimeFmt = SimpleDateFormat("d MMM yyyy • hh:mm a", Locale.US)
+        for (po in live.invOrders) {
+            val poTs = po.order.timestamp
+            val poDateKey = try { eventDateFmt.format(Date(poTs)) } catch (_: Exception) { dateKey }
+            val poDateTime = try { eventDateTimeFmt.format(Date(poTs)) } catch (_: Exception) { poDateKey }
+            val isOnSelectedDate = poTs in startMs..endMs
+            for ((idx, line) in po.items.withIndex()) {
                 val rawQty = line.quantity
                 if (rawQty <= 0.0) continue
                 val lineMasterId = KitchenInventoryCalculator.matchKitchenNameToMasterCatalog(
@@ -765,7 +770,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         (lineMasterId != null &&
                             KitchenInventoryCalculator.matchKitchenNameToMasterCatalog(k.name, live.invItems)?.id == lineMasterId)
                 } ?: continue
-                stockInCountToday++
                 val uLower = line.unit.trim().lowercase(Locale.US)
                 val kUnitLower = matchedKitchen.unitLabel.trim().lowercase(Locale.US)
                 val safePack = if (matchedKitchen.packSize > 0.0) matchedKitchen.packSize else 1.0
@@ -785,11 +789,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     addedQty = rawQty
                     addedPacks = rawQty / safePack
                 }
-                val prev = purchasedInByKitchenId[matchedKitchen.id] ?: (0.0 to 0.0)
-                purchasedInByKitchenId[matchedKitchen.id] =
-                    (prev.first + addedQty) to (prev.second + addedPacks)
+                if (isOnSelectedDate) {
+                    val prev = purchasedInByKitchenId[matchedKitchen.id] ?: (0.0 to 0.0)
+                    purchasedInByKitchenId[matchedKitchen.id] =
+                        (prev.first + addedQty) to (prev.second + addedPacks)
+                }
+                allStockInEvents.add(
+                    com.example.ui.KitchenStockInEvent(
+                        id = "${po.order.orderId}_${matchedKitchen.id}_$idx",
+                        orderId = po.order.orderId,
+                        timestamp = poTs,
+                        dateKey = poDateKey,
+                        dateTimeLabel = poDateTime,
+                        kitchenItemId = matchedKitchen.id,
+                        itemName = matchedKitchen.name,
+                        iconEmoji = matchedKitchen.iconEmoji,
+                        supplierName = po.order.supplierName.ifBlank { "Kitchen Stock IN" },
+                        rawQty = rawQty,
+                        rawUnit = line.unit,
+                        addedQty = addedQty,
+                        addedPacks = addedPacks,
+                        packLabel = matchedKitchen.containerLabel.ifBlank { "packs" },
+                        displaySummary = KitchenInventoryCalculator.formatStockInDisplay(
+                            matchedKitchen,
+                            addedQty,
+                            addedPacks
+                        )
+                    )
+                )
             }
         }
+        val sortedAllStockIn = allStockInEvents.sortedByDescending { it.timestamp }
+        val stockInEventsToday = sortedAllStockIn.filter { it.timestamp in startMs..endMs }
+        val stockInCountToday = stockInEventsToday.size
 
         val internalUsageByKitchenId = mutableMapOf<String, Double>()
         for (ie in dayInternalEntries) {
@@ -861,7 +893,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             carryoverFromDate = carryoverFromDate,
             stockInCountToday = stockInCountToday,
             internalUsageCountToday = dayInternalEntries.size,
-            internalEntriesToday = dayInternalEntries.sortedByDescending { it.timestamp }
+            internalEntriesToday = dayInternalEntries.sortedByDescending { it.timestamp },
+            stockInEventsToday = stockInEventsToday,
+            recentStockInEvents = sortedAllStockIn.take(100)
         )
     }.stateIn(
         viewModelScope,

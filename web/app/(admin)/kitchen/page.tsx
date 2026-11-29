@@ -55,12 +55,16 @@ import {
 interface StockInEventRow {
   orderId: string;
   timestamp: number;
+  dateKey?: string;
   supplierName: string;
   itemName: string;
   kitchenItemId: string;
   quantity: number;
   unit: string;
   addedQty: number;
+  addedPacks?: number;
+  packLabel?: string;
+  cartonSummary?: string;
   unitLabel: string;
   notes: string;
 }
@@ -96,6 +100,7 @@ export default function AdminKitchenPage() {
   const [reorders, setReorders] = useState<KitchenReorderRecommendation[]>([]);
   const [internalEntries, setInternalEntries] = useState<KitchenInternalUsageEntry[]>([]);
   const [stockInEvents, setStockInEvents] = useState<StockInEventRow[]>([]);
+  const [recentStockInEvents, setRecentStockInEvents] = useState<StockInEventRow[]>([]);
   const [menuItems, setMenuItems] = useState<MenuQuickItem[]>([]);
   const [relationsSummary, setRelationsSummary] = useState<RelationSummaryRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -150,6 +155,7 @@ export default function AdminKitchenPage() {
         setReorders(d.reorderRecommendations || []);
         setInternalEntries(d.internalEntries || []);
         setStockInEvents(d.stockInEvents || []);
+        setRecentStockInEvents(d.recentStockInEvents || d.stockInEvents || []);
         setMenuItems(d.menuItems || []);
         setRelationsSummary(d.relationsSummary || []);
       }
@@ -715,17 +721,23 @@ export default function AdminKitchenPage() {
                           <Table.Cell>
                             {r.purchasedInQty > 0 ? (
                               <div>
-                                <p className="text-xs font-bold text-success tabular-nums">
-                                  +{formatHumanUnitQty(r.purchasedInQty, r.item.unitLabel)}
-                                </p>
                                 {usesPacks && r.item.packSize > 1 ? (
-                                  <p className="text-[10px] text-muted tabular-nums">
-                                    +{formatCompactQty(r.purchasedInPacks)} {packWord}
-                                    {r.cartonSize > 1 && r.purchasedInPacks >= r.cartonSize
-                                      ? ` (${formatCompactQty(r.purchasedInPacks / r.cartonSize)} ${r.cartonLabel})`
-                                      : ''}
+                                  <>
+                                    <p className="text-xs font-bold text-success tabular-nums">
+                                      +{formatCompactQty(r.purchasedInPacks)} {packWord}
+                                    </p>
+                                    <p className="text-[10px] text-muted tabular-nums">
+                                      +{formatHumanUnitQty(r.purchasedInQty, r.item.unitLabel)}
+                                      {r.cartonSize > 1 && r.purchasedInPacks >= r.cartonSize
+                                        ? ` • ${Math.floor(r.purchasedInPacks / r.cartonSize)} ${r.cartonLabel}`
+                                        : ''}
+                                    </p>
+                                  </>
+                                ) : (
+                                  <p className="text-xs font-bold text-success tabular-nums">
+                                    +{formatHumanUnitQty(r.purchasedInQty, r.item.unitLabel)}
                                   </p>
-                                ) : null}
+                                )}
                               </div>
                             ) : (
                               <span className="text-xs text-muted">—</span>
@@ -889,7 +901,7 @@ export default function AdminKitchenPage() {
             </Card.Header>
             <Card.Content className="p-3 space-y-2">
               {stockInEvents.length === 0 ? (
-                <p className="text-xs text-muted py-6 text-center">No Stock IN deliveries recorded for {dateKey}.</p>
+                <p className="text-xs text-muted py-4 text-center">No Stock IN deliveries recorded for {dateKey}.</p>
               ) : (
                 stockInEvents.map((ev, i) => (
                   <div
@@ -900,11 +912,14 @@ export default function AdminKitchenPage() {
                       <p className="font-bold text-foreground">
                         {ev.itemName}{' '}
                         <span className="text-success">
-                          +{formatHumanUnitQty(ev.addedQty, ev.unitLabel)}
+                          {ev.addedPacks && ev.addedPacks >= 0.01 && ev.packLabel
+                            ? `+${formatCompactQty(ev.addedPacks)} ${ev.packLabel} (+${formatHumanUnitQty(ev.addedQty, ev.unitLabel)})`
+                            : `+${formatHumanUnitQty(ev.addedQty, ev.unitLabel)}`}
                         </span>
                       </p>
                       <p className="text-[11px] text-muted">
-                        {ev.orderId} • {ev.supplierName} • {formatIstTime(ev.timestamp)}
+                        {ev.dateKey || dateKey} • {formatIstTime(ev.timestamp)} • {ev.supplierName}
+                        {ev.cartonSummary ? ` • ${ev.cartonSummary}` : ''}
                       </p>
                     </div>
                     <Chip size="sm" variant="soft" color="success">
@@ -912,6 +927,40 @@ export default function AdminKitchenPage() {
                     </Chip>
                   </div>
                 ))
+              )}
+
+              {recentStockInEvents.length > 0 && (
+                <div className="pt-3 border-t border-separator space-y-1.5">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-muted">
+                    All Recent Dates Stock IN Log ({recentStockInEvents.length})
+                  </p>
+                  <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                    {recentStockInEvents.map((ev, i) => (
+                      <div
+                        key={`all_${ev.orderId}_${ev.kitchenItemId}_${i}`}
+                        className="rounded-lg border border-border/60 bg-background px-2.5 py-2 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div>
+                          <p className="font-semibold text-foreground">
+                            {ev.itemName}{' '}
+                            <span className="text-success font-bold">
+                              {ev.addedPacks && ev.addedPacks >= 0.01 && ev.packLabel
+                                ? `+${formatCompactQty(ev.addedPacks)} ${ev.packLabel} (${formatHumanUnitQty(ev.addedQty, ev.unitLabel)})`
+                                : `+${formatHumanUnitQty(ev.addedQty, ev.unitLabel)}`}
+                            </span>
+                          </p>
+                          <p className="text-[10px] text-muted">
+                            {ev.dateKey || getIstDateKey(ev.timestamp)} • {formatIstTime(ev.timestamp)} • {ev.supplierName}
+                            {ev.cartonSummary ? ` • ${ev.cartonSummary}` : ''}
+                          </p>
+                        </div>
+                        <span className="text-[11px] font-mono text-muted shrink-0">
+                          {ev.orderId}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               )}
             </Card.Content>
           </Card>
