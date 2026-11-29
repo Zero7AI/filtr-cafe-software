@@ -6,7 +6,10 @@ import {
   calculatePacksAndCost,
   computeIngredientUsage,
 } from '@/lib/domain/inventory';
-import { persistLatestItemPricesServer } from '@/lib/domain/stock-sync';
+import {
+  normalizeAndHealRecipeUsagesServer,
+  persistLatestItemPricesServer,
+} from '@/lib/domain/stock-sync';
 import {
   DateRangePreset,
   getIstDateKey,
@@ -246,7 +249,6 @@ export async function GET(request: NextRequest) {
 
     // v2.5.4 Purchase Tracking Matrix + Exact Ingredient Usage + P&L Snapshot
     const rawInvItems = (invItemsRes.data || []) as InventoryItem[];
-    const invUsage = (invUsageRes.data || []) as InventoryUsage[];
     const invOrders: InventoryOrderWithItems[] = (invOrdersRes.data || []).map(
       (row: Record<string, unknown>) => ({
         order: {
@@ -269,6 +271,10 @@ export async function GET(request: NextRequest) {
     if (priceUpdates.length > 0) {
       persistLatestItemPricesServer(priceUpdates).catch(() => {});
     }
+    const invUsage = await normalizeAndHealRecipeUsagesServer(
+      (invUsageRes.data || []) as InventoryUsage[],
+      invItems
+    );
     const invById = new Map(invItems.map((i) => [i.id, i]));
     const topPriceHikes = skuMatrix.rows
       .filter((r) => r.isPriceHike || r.hasUnitAnomaly)

@@ -7,6 +7,7 @@ import {
 import {
   fetchEffectiveInventoryItemsServer,
   formatLiveStockLabel,
+  normalizeAndHealRecipeUsagesServer,
 } from '@/lib/domain/stock-sync';
 import {
   DateRangePreset,
@@ -53,7 +54,10 @@ export async function GET(request: NextRequest) {
     ]);
 
     const items = effectiveInv.items;
-    const usages = (usageRes.data || []) as InventoryUsage[];
+    const usages = await normalizeAndHealRecipeUsagesServer(
+      (usageRes.data || []) as InventoryUsage[],
+      items
+    );
     const report = computeIngredientUsage(orders, items, usages);
 
     const invById = new Map(items.map((i) => [i.id, i]));

@@ -136,4 +136,15 @@ class InventoryItemEntityTest {
         assertEquals(0.25, packs, 1e-6)
         assertEquals(30.0, cost, 1e-6)
     }
+
+    @Test
+    fun `resolveCompatibleRecipeUnit coerces drifted units for liquids solids and pcs items`() {
+        assertEquals("ml", resolveCompatibleRecipeUnit("g", "L"))
+        assertEquals("ml", resolveCompatibleRecipeUnit(null, "Liter"))
+        assertEquals("L", resolveCompatibleRecipeUnit("L", "L"))
+        assertEquals("pcs", resolveCompatibleRecipeUnit("g", "pcs"))
+        assertEquals("g", resolveCompatibleRecipeUnit(null, "packet"))
+        assertEquals("g", resolveCompatibleRecipeUnit("ml", "kg"))
+        assertEquals("kg", resolveCompatibleRecipeUnit("kg", "kg"))
+    }
 }

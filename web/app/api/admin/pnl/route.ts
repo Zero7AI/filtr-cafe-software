@@ -6,7 +6,10 @@ import {
   getIstRangeBoundsMs,
 } from '@/lib/domain/ist';
 import { computePnlReport } from '@/lib/domain/pnl';
-import { fetchEffectiveInventoryItemsServer } from '@/lib/domain/stock-sync';
+import {
+  fetchEffectiveInventoryItemsServer,
+  normalizeAndHealRecipeUsagesServer,
+} from '@/lib/domain/stock-sync';
 import {
   FixedCostRecord,
   FixedCostStaffMember,
@@ -58,6 +61,11 @@ export async function GET(request: NextRequest) {
       getSyncMetadataJson<Record<string, FixedCostRecord>>('fixed_costs_config', {}),
     ]);
 
+    const healedUsages = await normalizeAndHealRecipeUsagesServer(
+      (invUsageRes.data || []) as InventoryUsage[],
+      effectiveInv.items
+    );
+
     const report = computePnlReport({
       range,
       monthKey,
@@ -65,7 +73,7 @@ export async function GET(request: NextRequest) {
       endDate,
       orders,
       inventoryItems: effectiveInv.items,
-      usages: (invUsageRes.data || []) as InventoryUsage[],
+      usages: healedUsages,
       fixedCostsMap,
     });
 

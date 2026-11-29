@@ -95,10 +95,17 @@ export function calculatePacksAndCost(
 ): { packs: number; cost: number } {
   if (quantity <= 0) return { packs: 0, cost: 0 };
 
-  const u1 = (consumedUnit || '').trim().toLowerCase();
+  const rawU1 = (consumedUnit || '').trim().toLowerCase();
   const u2 = (item.unit || '').trim().toLowerCase();
+  const packUnits = ['packet', 'packets', 'pack', 'packs', 'can', 'cans', 'tin', 'tins', 'box', 'boxes', 'bottle', 'bottles', 'btl', 'btls', 'jar', 'jars', 'pouch', 'pouches', 'bag', 'bags', 'case', 'cases', 'carton', 'cartons'];
+  const isExplicitContainer = packUnits.includes(rawU1);
+  const isMetricFamily1 = KG_UNITS.has(rawU1) || G_UNITS.has(rawU1) || LITER_UNITS.has(rawU1) || ML_UNITS.has(rawU1);
+  const isMetricOrPack2 = KG_UNITS.has(u2) || G_UNITS.has(u2) || LITER_UNITS.has(u2) || ML_UNITS.has(u2) || packUnits.includes(u2);
+  const u1 =
+    !isExplicitContainer && (rawU1 !== u2) && !(isMetricFamily1 && isMetricOrPack2)
+      ? resolveCompatibleRecipeUnit(rawU1, u2).toLowerCase()
+      : rawU1;
   const packSize = item.standard_quantity > 0 ? item.standard_quantity : 1.0;
-  const packUnits = ['packet', 'packets', 'pack', 'packs', 'can', 'cans', 'tin', 'tins', 'box', 'boxes', 'bottle', 'bottles'];
   const isPackItem = packUnits.includes(u2);
 
   let packs: number;
@@ -170,6 +177,24 @@ export function resolveCompatibleRecipeUnit(
     return 'pcs';
   }
   return (inventoryUnit || '').trim() || 'pcs';
+}
+
+export function normalizeCatalogItemUnit(
+  rawUnit?: string | null,
+  standardQuantity: number = 1,
+  itemName: string = ''
+): string {
+  const u = (rawUnit || '').trim();
+  const lower = u.toLowerCase();
+  const isGenericPack = ['packet', 'packets', 'pack', 'packs', 'pouch', 'pouches', 'tin', 'tins', 'can', 'cans', 'bottle', 'bottles', 'jar', 'jars'].includes(lower);
+  if (isGenericPack && standardQuantity >= 25) {
+    const lowerName = (itemName || '').toLowerCase();
+    const looksLiquid = ['milk', 'syrup', 'cream', 'oil', 'juice', 'water', 'puree', 'liquid'].some((k) =>
+      lowerName.includes(k)
+    ) && !lowerName.includes('condensed milk');
+    return looksLiquid ? 'ml' : 'g';
+  }
+  return u || 'kg';
 }
 
 export function matchCatalogItem(

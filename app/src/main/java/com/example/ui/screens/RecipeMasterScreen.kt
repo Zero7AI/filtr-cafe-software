@@ -582,7 +582,7 @@ private fun AddEditUsageDialog(
                                 },
                                 onClick = {
                                     selectedInventoryItem = invItem
-                                    unitText = invItem.unit
+                                    unitText = com.example.data.entity.resolveCompatibleRecipeUnit(null, invItem.unit)
                                     isDropdownExpanded = false
                                 }
                             )

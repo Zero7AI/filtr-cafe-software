@@ -4,6 +4,7 @@ import {
   applyLatestPurchasePrices,
   buildBillLedger,
   buildSkuPriceHistoryMatrix,
+  normalizeCatalogItemUnit,
 } from '@/lib/domain/inventory';
 import {
   addPurchasedStockForLinesServer,
@@ -208,8 +209,9 @@ export async function POST(request: NextRequest) {
       const id = Number(body?.id || 0);
       const name = String(body?.name || '').trim();
       const category = String(body?.category || 'General').trim() || 'General';
-      const unit = String(body?.unit || 'kg').trim() || 'kg';
+      const rawUnit = String(body?.unit || 'kg').trim() || 'kg';
       const standardQuantity = Math.max(0.01, Number(body?.standard_quantity || 1));
+      const unit = normalizeCatalogItemUnit(rawUnit, standardQuantity, name);
       const defaultPrice = Math.max(0, Number(body?.default_price || 0));
       const currentStock = Math.max(0, Number(body?.current_stock || 0));
       const isActive = body?.is_active !== false;

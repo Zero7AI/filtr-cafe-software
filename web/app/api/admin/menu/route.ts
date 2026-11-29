@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/admin-auth';
 import { resolveCompatibleRecipeUnit } from '@/lib/domain/inventory';
-import { fetchEffectiveInventoryItemsServer } from '@/lib/domain/stock-sync';
+import {
+  fetchEffectiveInventoryItemsServer,
+  normalizeAndHealRecipeUsagesServer,
+} from '@/lib/domain/stock-sync';
 import {
   getSupabaseAdmin,
   getSyncMetadataJson,
@@ -25,9 +28,14 @@ export async function GET() {
       getSyncMetadataJson<string[]>('menu_item_order', []),
     ]);
 
+    const normalizedUsages = await normalizeAndHealRecipeUsagesServer(
+      usageRes.data || [],
+      effectiveInv.items
+    );
+
     return NextResponse.json({
       menuItems: menuRes.data || [],
-      usages: usageRes.data || [],
+      usages: normalizedUsages,
       inventoryItems: effectiveInv.items,
       itemOrder,
     });
@@ -135,11 +143,26 @@ export async function POST(request: NextRequest) {
         unit: safeUnit,
       };
 
-      if (id > 0) {
+      let targetId = id;
+      if (targetId <= 0) {
+        const { data: existingRow } = await supabase
+          .from('inventory_usage')
+          .select('id')
+          .eq('menu_item_id', menuItemId)
+          .eq('inventory_item_id', inventoryItemId)
+          .order('id', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (existingRow?.id) {
+          targetId = Number(existingRow.id);
+        }
+      }
+
+      if (targetId > 0) {
         const { error } = await supabase
           .from('inventory_usage')
           .update(payload)
-          .eq('id', id);
+          .eq('id', targetId);
         if (error) {
           return NextResponse.json({ error: error.message }, { status: 500 });
         }

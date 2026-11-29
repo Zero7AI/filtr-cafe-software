@@ -20,6 +20,7 @@ import com.example.data.entity.CustomerEntity
 import com.example.data.entity.FixedCostEntity
 import com.example.data.entity.InventoryItemEntity
 import com.example.data.entity.calculatePacksAndCost
+import com.example.data.entity.resolveCompatibleRecipeUnit
 import com.example.data.entity.InventoryOrderEntity
 import com.example.data.entity.InventoryOrderItemEntity
 import com.example.data.entity.InventoryOrderWithItems
@@ -2005,13 +2006,19 @@ class FiltrRepository(
     }
 
     suspend fun saveUsage(usage: InventoryUsageEntity): Long {
-        val key = Pair(usage.menuItemId, usage.inventoryItemId)
-        pendingUsageDeleteMenuIds.remove(usage.menuItemId)
-        val id = inventoryDao?.insertUsage(usage) ?: -1
+        val invItem = inventoryDao?.getInventoryItemById(usage.inventoryItemId)
+        val safeUsage = if (invItem != null) {
+            usage.copy(unit = resolveCompatibleRecipeUnit(usage.unit, invItem.unit))
+        } else {
+            usage
+        }
+        val key = Pair(safeUsage.menuItemId, safeUsage.inventoryItemId)
+        pendingUsageDeleteMenuIds.remove(safeUsage.menuItemId)
+        val id = inventoryDao?.insertUsage(safeUsage) ?: -1
         if (id > 0 && supabaseService.isInitialized) {
             pendingUsageUpsertKeys.add(key)
             try {
-                if (supabaseService.saveInventoryUsage(usage.copy(id = id.toInt())).isSuccess) {
+                if (supabaseService.saveInventoryUsage(safeUsage.copy(id = id.toInt())).isSuccess) {
                     pendingUsageUpsertKeys.remove(key)
                 }
             } catch (e: Exception) {
@@ -2022,13 +2029,19 @@ class FiltrRepository(
     }
 
     suspend fun updateUsage(usage: InventoryUsageEntity) {
-        val key = Pair(usage.menuItemId, usage.inventoryItemId)
-        pendingUsageDeleteMenuIds.remove(usage.menuItemId)
-        inventoryDao?.updateUsage(usage)
+        val invItem = inventoryDao?.getInventoryItemById(usage.inventoryItemId)
+        val safeUsage = if (invItem != null) {
+            usage.copy(unit = resolveCompatibleRecipeUnit(usage.unit, invItem.unit))
+        } else {
+            usage
+        }
+        val key = Pair(safeUsage.menuItemId, safeUsage.inventoryItemId)
+        pendingUsageDeleteMenuIds.remove(safeUsage.menuItemId)
+        inventoryDao?.updateUsage(safeUsage)
         if (supabaseService.isInitialized) {
             pendingUsageUpsertKeys.add(key)
             try {
-                if (supabaseService.saveInventoryUsage(usage).isSuccess) {
+                if (supabaseService.saveInventoryUsage(safeUsage).isSuccess) {
                     pendingUsageUpsertKeys.remove(key)
                 }
             } catch (e: Exception) {

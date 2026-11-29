@@ -4,6 +4,7 @@ import {
   isSafeAutomaticRateUpdate,
   LatestPriceUpdate,
   matchCatalogItem,
+  resolveCompatibleRecipeUnit,
   resolvePackUnitPrice,
   SkuPriceHistoryMatrix,
 } from './inventory';
@@ -44,8 +45,11 @@ export async function applyOrderStockDeltaServer(
     supabase.from('inventory_items').select('*'),
   ]);
 
-  const usages = (usagesRes.data || []) as InventoryUsage[];
   const items = (itemsRes.data || []) as InventoryItem[];
+  const usages = await normalizeAndHealRecipeUsagesServer(
+    (usagesRes.data || []) as InventoryUsage[],
+    items
+  );
   if (usages.length === 0 || items.length === 0) return [];
 
   const invById = new Map<number, InventoryItem>(items.map((i) => [i.id, i]));
@@ -290,4 +294,42 @@ export async function fetchEffectiveInventoryItemsServer(options?: {
   }
 
   return { items, orders, matrix, priceUpdates: updates };
+}
+
+/**
+ * Ensures every recipe row in `inventory_usage` uses a unit compatible with its master
+ * `inventory_items.unit` (e.g. liquid `L` -> `ml`/`L`, count `pcs` -> `pcs`, weight/pack -> `g`/`kg`),
+ * automatically patching any drifted rows back to Supabase so legacy clients can never break COGS.
+ */
+export async function normalizeAndHealRecipeUsagesServer(
+  rawUsages: InventoryUsage[],
+  items: InventoryItem[]
+): Promise<InventoryUsage[]> {
+  if (!rawUsages || rawUsages.length === 0) return [];
+  const invById = new Map<number, InventoryItem>(items.map((i) => [i.id, i]));
+  const supabase = getSupabaseAdmin();
+  const healUpdates: Array<{ id: number; unit: string }> = [];
+
+  const normalized = rawUsages.map((u) => {
+    const inv = invById.get(u.inventory_item_id);
+    if (!inv) return u;
+    const safeUnit = resolveCompatibleRecipeUnit(u.unit, inv.unit);
+    if ((u.unit || '').trim() !== safeUnit) {
+      if (u.id > 0) {
+        healUpdates.push({ id: u.id, unit: safeUnit });
+      }
+      return { ...u, unit: safeUnit };
+    }
+    return u;
+  });
+
+  if (healUpdates.length > 0) {
+    await Promise.all(
+      healUpdates.map((h) =>
+        supabase.from('inventory_usage').update({ unit: h.unit }).eq('id', h.id)
+      )
+    ).catch(() => {});
+  }
+
+  return normalized;
 }
