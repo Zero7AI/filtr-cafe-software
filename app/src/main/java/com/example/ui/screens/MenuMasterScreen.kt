@@ -87,6 +87,8 @@ fun MenuMasterScreen(
     onOpenAddCategoryDialog: () -> Unit = {},
     onRestoreDefaultMenu: () -> Unit = {},
     onSyncItemMasterToSheets: () -> Unit = {},
+    archivedItems: List<MenuItemEntity> = emptyList(),
+    onRestoreArchivedItem: (MenuItemEntity) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val uniqueMenuItems = menuItems.distinctBy { it.name.trim().lowercase() }
@@ -99,6 +101,7 @@ fun MenuMasterScreen(
 
     var itemToSetPosition by remember { mutableStateOf<Pair<MenuItemEntity, Int>?>(null) }
     var showRestoreConfirmDialog by remember { mutableStateOf(false) }
+    var showRemovedItemsDialog by remember { mutableStateOf(false) }
 
     Box(modifier = modifier.fillMaxSize().background(Color(0xFFFAFAFA))) {
         Column(
@@ -188,6 +191,30 @@ fun MenuMasterScreen(
                             Icon(imageVector = Icons.Default.Add, contentDescription = null, tint = CoffeeBrownPrimary, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text("+ Category", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = CoffeeBrownPrimary)
+                        }
+                    }
+                }
+
+                if (archivedItems.isNotEmpty()) {
+                    item {
+                        Surface(
+                            onClick = { showRemovedItemsDialog = true },
+                            shape = RoundedCornerShape(20.dp),
+                            color = Color(0xFFFEF2F2),
+                            border = BorderStroke(1.dp, Color(0xFFDC2626).copy(alpha = 0.45f)),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = "Removed (${archivedItems.size})",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFFDC2626)
+                                )
+                            }
                         }
                     }
                 }
@@ -300,6 +327,60 @@ fun MenuMasterScreen(
                 onConfirm = { target0Indexed ->
                     onSetItemPosition(item, target0Indexed, uniqueMenuItems)
                     itemToSetPosition = null
+                }
+            )
+        }
+
+        if (showRemovedItemsDialog) {
+            AlertDialog(
+                onDismissRequest = { showRemovedItemsDialog = false },
+                title = { Text("Removed From Item Master (${archivedItems.size})", fontWeight = FontWeight.Bold) },
+                text = {
+                    if (archivedItems.isEmpty()) {
+                        Text("No removed items.")
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(260.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(archivedItems, key = { it.id }) { arch ->
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color(0xFFF8FAFC),
+                                    border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(arch.name, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                            Text("${arch.category} • ₹${arch.price}", fontSize = 11.sp, color = Color.Gray)
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                onRestoreArchivedItem(arch)
+                                                if (archivedItems.size <= 1) showRemovedItemsDialog = false
+                                            }
+                                        ) {
+                                            Text("Restore", fontWeight = FontWeight.Bold, color = CoffeeBrownPrimary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showRemovedItemsDialog = false }) {
+                        Text("Close")
+                    }
                 }
             )
         }

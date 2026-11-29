@@ -121,6 +121,7 @@ export async function GET(request: NextRequest) {
       purchaseOrdersRes,
       internalEntries,
       menuItemsRes,
+      archivedMenuNames,
     ] = await Promise.all([
       loadCatalog(),
       getSyncMetadataJson<string[]>('kitchen_inv_shift_index', []),
@@ -149,6 +150,7 @@ export async function GET(request: NextRequest) {
         .select('id, name, category, is_available')
         .eq('is_available', true)
         .order('name'),
+      getSyncMetadataJson<string[]>('menu_archived_items', []),
     ]);
 
     const masterItems = (invItemsRes.data || []) as InventoryItem[];
@@ -306,6 +308,10 @@ export async function GET(request: NextRequest) {
       };
     });
 
+    const archivedMenuSet = new Set(
+      (archivedMenuNames || []).map((n) => String(n).trim().toLowerCase())
+    );
+
     return NextResponse.json({
       dateKey,
       carryoverFromDate: carryover.fromDate,
@@ -318,7 +324,9 @@ export async function GET(request: NextRequest) {
       reorderRecommendations,
       internalEntries: [...internalEntries].sort((a, b) => b.timestamp - a.timestamp),
       stockInEvents: stockInEvents.sort((a, b) => b.timestamp - a.timestamp),
-      menuItems: menuItemsRes.data || [],
+      menuItems: (menuItemsRes.data || []).filter(
+        (m) => !archivedMenuSet.has(String(m.name || '').trim().toLowerCase())
+      ),
       relationsSummary,
     });
   } catch (err) {

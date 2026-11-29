@@ -247,9 +247,10 @@ data class BillingUiState(
     val githubToken: String = "",
     val isForceUpdate: Boolean = false,
     val forceUpdateMessage: String = "",
-    // Item Master Custom Ordering & Categories
+    // Item Master Custom Ordering, Categories & Archived (Removed) Items
     val customItemOrder: List<String> = emptyList(),
     val customCategories: List<String> = emptyList(),
+    val archivedMenuItems: List<String> = emptyList(),
     val showAddCategoryDialog: Boolean = false,
     // Daily Check List
     val showAddChecklistTaskDialog: Boolean = false,
@@ -322,6 +323,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun loadArchivedMenuItems(): List<String> {
+        val jsonStr = prefs.getString("menu_archived_items", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(jsonStr)
+            val list = mutableListOf<String>()
+            for (i in 0 until arr.length()) {
+                val s = arr.getString(i).trim().lowercase()
+                if (s.isNotBlank()) list.add(s)
+            }
+            list.distinct()
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
     private fun loadStoryPhotoMetadataMap(): Map<String, StoryPhotoMetadata> {
         val jsonStr = prefs.getString("story_photos_metadata", null) ?: return emptyMap()
         return try {
@@ -384,6 +400,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             githubToken = prefs.getString("github_token", "") ?: "",
             customItemOrder = loadCustomItemOrder(),
             customCategories = loadCustomCategories(),
+            archivedMenuItems = loadArchivedMenuItems(),
             deviceAccessStatus = prefs.getString("device_access_status", "UNVERIFIED") ?: "UNVERIFIED",
             operatorName = prefs.getString("device_operator_name", "") ?: "",
             currentRole = initialRole,
@@ -1423,6 +1440,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _uiState.update { it.copy(customCategories = distinctList) }
                     }
                 }
+                val remoteArchivedJson = SupabaseService.getInstance().fetchSyncMetadata("menu_archived_items")
+                if (!remoteArchivedJson.isNullOrBlank() && remoteArchivedJson.startsWith("[")) {
+                    val arr = JSONArray(remoteArchivedJson)
+                    val list = mutableListOf<String>()
+                    for (i in 0 until arr.length()) {
+                        val s = arr.getString(i).trim().lowercase()
+                        if (s.isNotBlank()) list.add(s)
+                    }
+                    val distinctList = list.distinct()
+                    prefs.edit().putString("menu_archived_items", remoteArchivedJson).apply()
+                    _uiState.update { it.copy(archivedMenuItems = distinctList) }
+                }
             } catch (e: Exception) {
                 Log.d("MainViewModel", "Remote item order/category sync: ${e.message}")
             }
@@ -1476,6 +1505,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!requireAdmin("Restoring default menu")) return
         viewModelScope.launch {
             try {
+                saveArchivedMenuItems(emptyList())
                 repository.resetMenuToFiltrDefault()
                 _uiState.update { it.copy(snackbarMessage = "FILTR Menu restored to defaults!") }
             } catch (e: Exception) {
@@ -1484,16 +1514,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    val activeMasterMenuItems: StateFlow<List<MenuItemEntity>> = combine(
+        menuItems,
+        _uiState.map { it.archivedMenuItems }.distinctUntilChanged()
+    ) { items, archived ->
+        val archivedSet = archived.map { it.trim().lowercase() }.toSet()
+        items.distinctBy { it.name.trim().lowercase() }
+            .filter { it.name.trim().lowercase() !in archivedSet }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val archivedMenuItemEntities: StateFlow<List<MenuItemEntity>> = combine(
+        menuItems,
+        _uiState.map { it.archivedMenuItems }.distinctUntilChanged()
+    ) { items, archived ->
+        val archivedSet = archived.map { it.trim().lowercase() }.toSet()
+        items.distinctBy { it.name.trim().lowercase() }
+            .filter { it.name.trim().lowercase() in archivedSet }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val filteredMenuItems: StateFlow<List<MenuItemEntity>> = combine(
         menuItems,
-        _uiState.map { Triple(it.selectedCategory, it.searchQuery, it.customItemOrder) }.distinctUntilChanged()
-    ) { items, (selectedCategory, searchQuery, customItemOrder) ->
+        _uiState.map {
+            listOf(it.selectedCategory, it.searchQuery, it.customItemOrder, it.archivedMenuItems)
+        }.distinctUntilChanged()
+    ) { items, filters ->
+        val selectedCategory = filters[0] as String
+        val searchQuery = filters[1] as String
+        @Suppress("UNCHECKED_CAST")
+        val customItemOrder = filters[2] as List<String>
+        @Suppress("UNCHECKED_CAST")
+        val archivedMenuItems = filters[3] as List<String>
+        val archivedSet = archivedMenuItems.map { it.trim().lowercase() }.toSet()
+
         val filtered = items.distinctBy { it.name.trim().lowercase() }.filter { item ->
+            val notArchived = item.name.trim().lowercase() !in archivedSet
             val matchesCategory = selectedCategory == "All" || item.category.equals(selectedCategory, ignoreCase = true)
             val matchesSearch = searchQuery.isBlank() ||
                     item.name.lowercase().contains(searchQuery.lowercase()) ||
                     item.category.lowercase().contains(searchQuery.lowercase())
-            matchesCategory && matchesSearch
+            notArchived && matchesCategory && matchesSearch
         }
 
         if (customItemOrder.isEmpty()) {
@@ -1507,6 +1566,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private fun saveArchivedMenuItems(archived: List<String>) {
+        val cleanList = archived.map { it.trim().lowercase() }.filter { it.isNotBlank() }.distinct()
+        val jsonStr = JSONArray(cleanList).toString()
+        prefs.edit().putString("menu_archived_items", jsonStr).apply()
+        _uiState.update { it.copy(archivedMenuItems = cleanList) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                SupabaseService.getInstance().saveSyncMetadata("menu_archived_items", jsonStr)
+            } catch (e: Exception) {
+                Log.w("MainViewModel", "Failed to sync menu_archived_items: ${e.message}")
+            }
+        }
+    }
 
     fun saveCustomItemOrder(newOrder: List<String>) {
         if (!requireAdmin("Reordering menu items")) return
@@ -2269,7 +2342,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 _uiState.update { it.copy(snackbarMessage = "Syncing Item Master to Google Sheets...") }
-                val result = repository.syncItemMasterToGoogleSheets(url, menuItems.value)
+                val archivedSet = _uiState.value.archivedMenuItems.map { it.trim().lowercase() }.toSet()
+                val activeList = menuItems.value.filter { it.name.trim().lowercase() !in archivedSet }
+                val result = repository.syncItemMasterToGoogleSheets(url, activeList)
                 if (result.isSuccess) {
                     _uiState.update { it.copy(snackbarMessage = "Item Master synced successfully to Google Sheets!") }
                 } else {
@@ -2608,6 +2683,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { it.copy(snackbarMessage = "Added $cleanName to Menu") }
                 }
 
+                // If re-adding or saving a previously removed/archived item name, un-archive it automatically
+                val archived = _uiState.value.archivedMenuItems
+                if (archived.any { it.equals(cleanName, ignoreCase = true) }) {
+                    saveArchivedMenuItems(archived.filterNot { it.equals(cleanName, ignoreCase = true) })
+                }
+
                 // If category is not in default or custom list, auto-add to customCategories
                 val defaultCats = listOf("ALL", "ICED COFFEE", "FRAPPE", "FRIES", "SANDWICH")
                 if (cleanCat.isNotBlank() && cleanCat !in defaultCats && cleanCat !in _uiState.value.customCategories) {
@@ -2846,6 +2927,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         itemDeleteWarningMessage = null,
                         snackbarMessage = "Failed to update item: ${e.message}"
                     )
+                }
+            }
+        }
+    }
+
+    fun archiveAndRemoveMenuItem(item: MenuItemEntity) {
+        if (!requireAdmin("Removing menu items")) return
+        viewModelScope.launch {
+            try {
+                repository.updateMenuItem(item.copy(isAvailable = false))
+                val normName = item.name.trim().lowercase()
+                val updatedArchived = (_uiState.value.archivedMenuItems + normName).distinct()
+                saveArchivedMenuItems(updatedArchived)
+
+                val currentOrder = _uiState.value.customItemOrder
+                val newOrder = currentOrder.filterNot { it.equals(item.name.trim(), ignoreCase = true) }
+                if (newOrder.size != currentOrder.size) {
+                    saveCustomItemOrder(newOrder)
+                }
+
+                _uiState.update {
+                    it.copy(
+                        itemToDeleteConfirmation = null,
+                        itemDeleteWarningMessage = null,
+                        snackbarMessage = "Removed '${item.name}' from Item Master (past order records preserved)"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        itemDeleteWarningMessage = null,
+                        snackbarMessage = "Failed to remove item: ${e.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun restoreArchivedMenuItem(item: MenuItemEntity) {
+        if (!requireAdmin("Restoring menu items")) return
+        viewModelScope.launch {
+            try {
+                val normName = item.name.trim().lowercase()
+                val updatedArchived = _uiState.value.archivedMenuItems.filterNot { it.trim().lowercase() == normName }
+                saveArchivedMenuItems(updatedArchived)
+                repository.updateMenuItem(item.copy(isAvailable = true))
+
+                val currentOrder = _uiState.value.customItemOrder
+                if (!currentOrder.any { it.equals(item.name.trim(), ignoreCase = true) }) {
+                    saveCustomItemOrder(currentOrder + item.name.trim())
+                }
+                _uiState.update {
+                    it.copy(snackbarMessage = "Restored '${item.name}' to Item Master")
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Failed to restore item: ${e.message}")
                 }
             }
         }

@@ -39,6 +39,8 @@ export default function AdminMenuPage() {
 
   const [tab, setTab] = useState<'MENU' | 'RECIPES'>('MENU');
   const [menuItems, setMenuItems] = useState<MenuItem[]>([]);
+  const [archivedItems, setArchivedItems] = useState<MenuItem[]>([]);
+  const [archivedModal, setArchivedModal] = useState(false);
   const [usages, setUsages] = useState<InventoryUsage[]>([]);
   const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
   const [itemOrder, setItemOrder] = useState<string[]>([]);
@@ -66,6 +68,7 @@ export default function AdminMenuPage() {
         const d = await res.json();
         const mItems: MenuItem[] = d.menuItems || [];
         setMenuItems(mItems);
+        setArchivedItems(d.archivedItems || []);
         setUsages(d.usages || []);
         const invList: InventoryItem[] = d.inventoryItems || [];
         setInventoryItems(invList);
@@ -215,12 +218,27 @@ export default function AdminMenuPage() {
   };
 
   const deleteItem = async (item: MenuItem) => {
-    if (!confirm(`Delete or disable "${item.name}"?`)) return;
+    if (!confirm(`Remove "${item.name}" from Menu Master? (Past order history will stay safe.)`)) return;
     const res = await fetch(`/api/admin/menu?id=${item.id}`, { method: 'DELETE' });
     const d = await res.json();
     if (res.ok) {
       pushToast(d.message || `Removed ${item.name}`, 'info');
       loadData();
+    }
+  };
+
+  const restoreArchived = async (item: MenuItem) => {
+    const res = await fetch('/api/admin/menu', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'restoreMenuItem', id: item.id }),
+    });
+    if (res.ok) {
+      pushToast(`Restored ${item.name} to Item Master`, 'success');
+      if (archivedItems.length <= 1) setArchivedModal(false);
+      loadData();
+    } else {
+      pushToast('Failed to restore item', 'error');
     }
   };
 
@@ -355,6 +373,11 @@ export default function AdminMenuPage() {
             <RefreshCw className="h-3.5 w-3.5 text-success" />
             <span>Sync Sheets</span>
           </Button>
+          {archivedItems.length > 0 && (
+            <Button size="sm" variant="danger-soft" onPress={() => setArchivedModal(true)}>
+              <span>Removed ({archivedItems.length})</span>
+            </Button>
+          )}
           <Button size="sm" variant="primary" onPress={() => openModal()}>
             <Plus className="h-3.5 w-3.5" />
             <span>Add Menu Item</span>
@@ -741,6 +764,31 @@ export default function AdminMenuPage() {
             Save Menu Item
           </Button>
         </form>
+      </AdminModal>
+
+      <AdminModal
+        isOpen={archivedModal}
+        onClose={() => setArchivedModal(false)}
+        title={`Removed Menu Items (${archivedItems.length})`}
+      >
+        <div className="space-y-2 max-h-80 overflow-y-auto">
+          {archivedItems.map((arch) => (
+            <div
+              key={arch.id}
+              className="flex items-center justify-between gap-2 rounded-xl border border-border/70 p-2.5 bg-default-50"
+            >
+              <div>
+                <div className="text-sm font-semibold">{arch.name}</div>
+                <div className="text-[11px] text-muted">
+                  {arch.category} • {formatInr(arch.price)}
+                </div>
+              </div>
+              <Button size="sm" variant="primary" onPress={() => restoreArchived(arch)}>
+                Restore
+              </Button>
+            </div>
+          ))}
+        </div>
       </AdminModal>
     </div>
   );

@@ -21,12 +21,22 @@ export async function GET() {
 
   try {
     const supabase = getSupabaseAdmin();
-    const [menuRes, usageRes, effectiveInv, itemOrder] = await Promise.all([
+    const [menuRes, usageRes, effectiveInv, itemOrder, archivedNames] = await Promise.all([
       supabase.from('menu_items').select('*').order('category').order('name'),
       supabase.from('inventory_usage').select('*').order('id'),
       fetchEffectiveInventoryItemsServer(),
       getSyncMetadataJson<string[]>('menu_item_order', []),
+      getSyncMetadataJson<string[]>('menu_archived_items', []),
     ]);
+
+    const archivedSet = new Set(archivedNames.map((n) => String(n).trim().toLowerCase()));
+    const allMenuRows = menuRes.data || [];
+    const activeMenuItems = allMenuRows.filter(
+      (m) => !archivedSet.has(String(m.name || '').trim().toLowerCase())
+    );
+    const archivedItems = allMenuRows.filter((m) =>
+      archivedSet.has(String(m.name || '').trim().toLowerCase())
+    );
 
     const normalizedUsages = await normalizeAndHealRecipeUsagesServer(
       usageRes.data || [],
@@ -34,7 +44,8 @@ export async function GET() {
     );
 
     return NextResponse.json({
-      menuItems: menuRes.data || [],
+      menuItems: activeMenuItems,
+      archivedItems,
       usages: normalizedUsages,
       inventoryItems: effectiveInv.items,
       itemOrder,
@@ -78,6 +89,13 @@ export async function POST(request: NextRequest) {
         if (error) {
           return NextResponse.json({ error: error.message }, { status: 500 });
         }
+        const archived = await getSyncMetadataJson<string[]>('menu_archived_items', []);
+        const nextArch = archived.filter(
+          (n) => String(n).trim().toLowerCase() !== name.toLowerCase()
+        );
+        if (nextArch.length !== archived.length) {
+          await setSyncMetadata('menu_archived_items', nextArch);
+        }
         return NextResponse.json({ success: true, item: data });
       } else {
         const { data, error } = await supabase
@@ -88,8 +106,38 @@ export async function POST(request: NextRequest) {
         if (error) {
           return NextResponse.json({ error: error.message }, { status: 500 });
         }
+        const archived = await getSyncMetadataJson<string[]>('menu_archived_items', []);
+        const nextArch = archived.filter(
+          (n) => String(n).trim().toLowerCase() !== name.toLowerCase()
+        );
+        if (nextArch.length !== archived.length) {
+          await setSyncMetadata('menu_archived_items', nextArch);
+        }
         return NextResponse.json({ success: true, item: data });
       }
+    }
+
+    if (action === 'restoreMenuItem') {
+      const id = Number(body?.id || 0);
+      if (!id) {
+        return NextResponse.json({ error: 'id required' }, { status: 400 });
+      }
+      const { data: row, error } = await supabase
+        .from('menu_items')
+        .update({ is_available: true })
+        .eq('id', id)
+        .select('*')
+        .single();
+      if (error || !row) {
+        return NextResponse.json({ error: error?.message || 'Item not found' }, { status: 500 });
+      }
+      const archived = await getSyncMetadataJson<string[]>('menu_archived_items', []);
+      const normName = String(row.name || '').trim().toLowerCase();
+      await setSyncMetadata(
+        'menu_archived_items',
+        archived.filter((n) => String(n).trim().toLowerCase() !== normName)
+      );
+      return NextResponse.json({ success: true, item: row });
     }
 
     if (action === 'toggleAvailability') {
@@ -188,19 +236,25 @@ export async function POST(request: NextRequest) {
     }
 
     if (action === 'syncSheets') {
-      const { data: menuItems } = await supabase
-        .from('menu_items')
-        .select('*')
-        .order('category')
-        .order('name');
-      const mapped = (menuItems || []).map((m) => ({
-        id: m.id,
-        name: m.name,
-        category: m.category,
-        price: m.price,
-        description: m.description || '',
-        isAvailable: m.is_available,
-      }));
+      const [{ data: menuItems }, archivedNames] = await Promise.all([
+        supabase
+          .from('menu_items')
+          .select('*')
+          .order('category')
+          .order('name'),
+        getSyncMetadataJson<string[]>('menu_archived_items', []),
+      ]);
+      const archivedSet = new Set(archivedNames.map((n) => String(n).trim().toLowerCase()));
+      const mapped = (menuItems || [])
+        .filter((m) => !archivedSet.has(String(m.name || '').trim().toLowerCase()))
+        .map((m) => ({
+          id: m.id,
+          name: m.name,
+          category: m.category,
+          price: m.price,
+          description: m.description || '',
+          isAvailable: m.is_available,
+        }));
       const res = await triggerGoogleSheetsWebhook('syncItemMaster', {
         menuItems: mapped,
       });
@@ -235,6 +289,11 @@ export async function DELETE(request: NextRequest) {
       .limit(1);
 
     if (refs && refs.length > 0) {
+      const { data: itemRow } = await supabase
+        .from('menu_items')
+        .select('id, name')
+        .eq('id', id)
+        .maybeSingle();
       const { error } = await supabase
         .from('menu_items')
         .update({ is_available: false })
@@ -242,10 +301,26 @@ export async function DELETE(request: NextRequest) {
       if (error) {
         return NextResponse.json({ error: error.message }, { status: 500 });
       }
+      const normName = String(itemRow?.name || '').trim().toLowerCase();
+      if (normName) {
+        const [archived, order] = await Promise.all([
+          getSyncMetadataJson<string[]>('menu_archived_items', []),
+          getSyncMetadataJson<string[]>('menu_item_order', []),
+        ]);
+        const nextArch = Array.from(
+          new Set([...archived.map((n) => String(n).trim().toLowerCase()), normName])
+        );
+        const nextOrder = order.filter((n) => String(n).trim().toLowerCase() !== normName);
+        await Promise.all([
+          setSyncMetadata('menu_archived_items', nextArch),
+          nextOrder.length !== order.length ? setSyncMetadata('menu_item_order', nextOrder) : Promise.resolve(),
+        ]);
+      }
       return NextResponse.json({
         success: true,
         softDisabled: true,
-        message: 'Item has existing orders — marked unavailable to preserve order history.',
+        archived: true,
+        message: 'Removed from Item Master (past order history preserved).',
       });
     }
 

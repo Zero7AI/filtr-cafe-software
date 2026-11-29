@@ -1032,7 +1032,8 @@ class MainActivity : ComponentActivity() {
                                 FiltrTab.MENU -> {
                                     if (!isStaffMode) {
                                         val menuItems by viewModel.filteredMenuItems.collectAsStateWithLifecycle()
-                                        val allMenuItems by viewModel.menuItems.collectAsStateWithLifecycle()
+                                        val allMenuItems by viewModel.activeMasterMenuItems.collectAsStateWithLifecycle()
+                                        val archivedMenuItems by viewModel.archivedMenuItemEntities.collectAsStateWithLifecycle()
                                         MenuMasterScreen(
                                             state = uiState,
                                             menuItems = menuItems,
@@ -1047,7 +1048,9 @@ class MainActivity : ComponentActivity() {
                                             onSetItemPosition = { item, pos, list -> viewModel.moveMenuItem(item, pos, list) },
                                             onOpenAddCategoryDialog = { viewModel.openAddCategoryDialog() },
                                             onRestoreDefaultMenu = { viewModel.restoreDefaultMenu() },
-                                            onSyncItemMasterToSheets = { viewModel.syncItemMasterToSheets() }
+                                            onSyncItemMasterToSheets = { viewModel.syncItemMasterToSheets() },
+                                            archivedItems = archivedMenuItems,
+                                            onRestoreArchivedItem = { viewModel.restoreArchivedMenuItem(it) }
                                         )
                                     }
                                 }
@@ -1136,7 +1139,7 @@ class MainActivity : ComponentActivity() {
                                 }
                                 FiltrTab.RECIPE_MASTER -> {
                                     if (!isStaffMode) {
-                                        val menuItemsList by viewModel.menuItems.collectAsStateWithLifecycle()
+                                        val menuItemsList by viewModel.activeMasterMenuItems.collectAsStateWithLifecycle()
                                         val inventoryItemsList by viewModel.inventoryItems.collectAsStateWithLifecycle()
                                         val usagesList by viewModel.inventoryUsages.collectAsStateWithLifecycle()
                                         RecipeMasterScreen(
@@ -1250,7 +1253,7 @@ class MainActivity : ComponentActivity() {
                                     val allEntries by viewModel.kitchenAllEntries.collectAsStateWithLifecycle()
                                     val prevClosingShift by viewModel.previousClosingShift.collectAsStateWithLifecycle()
                                     val prevClosingEntries by viewModel.previousClosingEntries.collectAsStateWithLifecycle()
-                                    val menuItemsList by viewModel.menuItems.collectAsStateWithLifecycle()
+                                    val menuItemsList by viewModel.activeMasterMenuItems.collectAsStateWithLifecycle()
 
                                     KitchenInventoryScreen(
                                         isManager = !isStaffMode,
@@ -1459,16 +1462,28 @@ class MainActivity : ComponentActivity() {
                             uiState.itemDeleteWarningMessage?.takeIf { !isStaffMode }?.let { item ->
                                 AlertDialog(
                                     onDismissRequest = { viewModel.dismissDeleteDialogs() },
-                                    title = { Text("Cannot Delete Ordered Item") },
-                                    text = { Text("'${item.name}' exists in previous order records. To safeguard financial and billing logs, it cannot be permanently deleted. Would you like to mark it as 'Unavailable' instead?") },
+                                    title = { Text("Remove '${item.name}' from Item Master?", fontWeight = FontWeight.Bold) },
+                                    text = {
+                                        Text(
+                                            "'${item.name}' appears in past order records, so those financial and billing logs will be preserved. " +
+                                                "Removing it hides it completely from Item Master, POS billing, Voice ordering & Sync Master."
+                                        )
+                                    },
                                     confirmButton = {
-                                        TextButton(onClick = { viewModel.markItemUnavailable(item) }) {
-                                            Text("Mark Unavailable", fontWeight = FontWeight.Bold)
+                                        TextButton(onClick = { viewModel.archiveAndRemoveMenuItem(item) }) {
+                                            Text("Remove from Item Master", color = Color.Red, fontWeight = FontWeight.Bold)
                                         }
                                     },
                                     dismissButton = {
-                                        TextButton(onClick = { viewModel.dismissDeleteDialogs() }) {
-                                            Text("Cancel")
+                                        Row {
+                                            if (item.isAvailable) {
+                                                TextButton(onClick = { viewModel.markItemUnavailable(item) }) {
+                                                    Text("Out of Stock Only", fontWeight = FontWeight.SemiBold)
+                                                }
+                                            }
+                                            TextButton(onClick = { viewModel.dismissDeleteDialogs() }) {
+                                                Text("Cancel")
+                                            }
                                         }
                                     }
                                 )

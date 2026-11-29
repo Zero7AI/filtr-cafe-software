@@ -6,6 +6,7 @@ import {
   fetchAccessPolicyConfig,
   fetchReceiptDesignConfigServer,
   getSupabaseAdmin,
+  getSyncMetadataJson,
   mapOrderRowToOrderWithItems,
 } from '@/lib/supabase-server';
 
@@ -18,17 +19,23 @@ export async function GET(request: NextRequest) {
     const supabase = getSupabaseAdmin();
 
     if (action === 'menu') {
-      const { data, error } = await supabase
-        .from('menu_items')
-        .select('*')
-        .eq('is_available', true)
-        .order('category', { ascending: true })
-        .order('name', { ascending: true });
+      const [{ data, error }, archivedNames] = await Promise.all([
+        supabase
+          .from('menu_items')
+          .select('*')
+          .eq('is_available', true)
+          .order('category', { ascending: true })
+          .order('name', { ascending: true }),
+        getSyncMetadataJson<string[]>('menu_archived_items', []),
+      ]);
 
       if (error) {
         return NextResponse.json({ error: error.message }, { status: 500 });
       }
-      return NextResponse.json({ items: data || [] });
+      const archivedSet = new Set(archivedNames.map((n) => String(n).trim().toLowerCase()));
+      return NextResponse.json({
+        items: (data || []).filter((m) => !archivedSet.has(String(m.name || '').trim().toLowerCase())),
+      });
     }
 
     if (action === 'orders') {
