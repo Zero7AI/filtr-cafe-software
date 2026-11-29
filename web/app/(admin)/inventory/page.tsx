@@ -332,7 +332,7 @@ export default function AdminInventoryPage() {
       body: JSON.stringify({
         action: 'upsertInventoryItem',
         ...editMaster,
-        alsoLogPurchase: !editMaster.id && alsoLogPurchase,
+        alsoLogPurchase,
         purchase_qty: Math.max(0.01, Number(masterPurchaseQty || 1)),
         supplier_name: masterSupplierName.trim() || 'Local Market',
       }),
@@ -891,6 +891,9 @@ export default function AdminInventoryPage() {
                               size="sm"
                               variant="ghost"
                               onPress={() => {
+                                setAlsoLogPurchase(false);
+                                setMasterPurchaseQty('1');
+                                setMasterSupplierName('Local Market');
                                 setEditMaster(it);
                                 setMasterModal(true);
                               }}
@@ -1128,7 +1131,7 @@ export default function AdminInventoryPage() {
         title={editMaster.id ? 'Edit Ingredient Master SKU' : 'Add New Item / Ingredient'}
         subtitle={
           editMaster.id
-            ? undefined
+            ? 'Changes sync automatically to Menu Recipes, COGS, Price History & Kitchen Stock'
             : 'Adds item to Master & Recipes, and optionally logs your manual purchase price'
         }
       >
@@ -1205,8 +1208,34 @@ export default function AdminInventoryPage() {
             </div>
           </div>
 
-          {!editMaster.id && (
-            <div className="rounded-xl border border-separator bg-surface-secondary/40 p-3 space-y-2.5">
+          {editMaster.id ? (
+            <div className="space-y-1">
+              <Label className="text-xs font-medium">Current Stock (packs)</Label>
+              <Input
+                type="number"
+                step="0.01"
+                variant="secondary"
+                fullWidth
+                value={String(editMaster.current_stock ?? 0)}
+                onChange={(e) =>
+                  setEditMaster({ ...editMaster, current_stock: Number(e.target.value) })
+                }
+              />
+              {Number(editMaster.standard_quantity || 1) !== 1 && (
+                <p className="text-[11px] text-muted tabular-nums">
+                  ={' '}
+                  {Math.round(
+                    Number(editMaster.current_stock ?? 0) *
+                      Number(editMaster.standard_quantity || 1) *
+                      100
+                  ) / 100}{' '}
+                  {editMaster.unit || 'pcs'} total usable
+                </p>
+              )}
+            </div>
+          ) : null}
+
+          <div className="rounded-xl border border-separator bg-surface-secondary/40 p-3 space-y-2.5">
               <Switch
                 isSelected={alsoLogPurchase}
                 onChange={setAlsoLogPurchase}
@@ -1251,7 +1280,6 @@ export default function AdminInventoryPage() {
                 </div>
               )}
             </div>
-          )}
 
           <Switch
             isSelected={editMaster.is_active !== false}

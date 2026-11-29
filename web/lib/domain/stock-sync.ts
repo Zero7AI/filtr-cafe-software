@@ -3,6 +3,7 @@ import {
   calculatePacksAndCost,
   isSafeAutomaticRateUpdate,
   LatestPriceUpdate,
+  ManualRateOverrideMap,
   matchCatalogItem,
   resolveCompatibleRecipeUnit,
   resolvePackUnitPrice,
@@ -18,7 +19,11 @@ import {
   KitchenInventoryEntry,
   KitchenInventoryItem,
 } from './types';
-import { getSupabaseAdmin } from '../supabase-server';
+import {
+  getSupabaseAdmin,
+  getSyncMetadataJson,
+  setSyncMetadata,
+} from '../supabase-server';
 
 export function round4(n: number): number {
   return Math.round(n * 10000) / 10000;
@@ -255,6 +260,22 @@ export async function persistLatestItemPricesServer(
   }
 }
 
+export async function recordManualRateOverrideServer(
+  itemId: number,
+  price: number
+): Promise<void> {
+  if (!itemId || !Number.isFinite(price) || price <= 0) return;
+  const existing = await getSyncMetadataJson<ManualRateOverrideMap>(
+    'inventory_manual_rate_overrides',
+    {}
+  );
+  const next: ManualRateOverrideMap = {
+    ...(existing && typeof existing === 'object' ? existing : {}),
+    [String(itemId)]: { price: round4(price), updatedAt: Date.now() },
+  };
+  await setSyncMetadata('inventory_manual_rate_overrides', next);
+}
+
 /**
  * Fetches `inventory_items` overlaid with each SKU's latest valid supplier purchase price
  * and persists safe price updates back to Supabase so Web & Android stay automatically synced.
@@ -268,13 +289,17 @@ export async function fetchEffectiveInventoryItemsServer(options?: {
   priceUpdates: LatestPriceUpdate[];
 }> {
   const supabase = getSupabaseAdmin();
-  const [itemsRes, ordersRes] = await Promise.all([
+  const [itemsRes, ordersRes, manualOverrides] = await Promise.all([
     supabase.from('inventory_items').select('*').order('name'),
     supabase
       .from('inventory_orders')
       .select('*, inventory_order_items(*)')
       .order('timestamp', { ascending: true })
       .limit(1000),
+    getSyncMetadataJson<ManualRateOverrideMap>(
+      'inventory_manual_rate_overrides',
+      {}
+    ),
   ]);
 
   const rawItems = (itemsRes.data || []) as InventoryItem[];
@@ -294,7 +319,12 @@ export async function fetchEffectiveInventoryItemsServer(options?: {
     })
   );
 
-  const { items, updates, matrix } = applyLatestPurchasePrices(rawItems, orders);
+  const { items, updates, matrix } = applyLatestPurchasePrices(
+    rawItems,
+    orders,
+    undefined,
+    manualOverrides
+  );
   if (options?.persistUpdates !== false && updates.length > 0) {
     await persistLatestItemPricesServer(updates).catch(() => {});
   }

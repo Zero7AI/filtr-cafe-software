@@ -12,12 +12,21 @@ import {
 } from '@/lib/domain/inventory';
 import {
   addPurchasedStockForLinesServer,
+  matchKitchenNameToMasterCatalog,
+  normalizeAndHealRecipeUsagesServer,
   persistLatestItemPricesServer,
+  recordManualRateOverrideServer,
 } from '@/lib/domain/stock-sync';
+import {
+  convertQtyToTargetUnit,
+  usesSealedOpenedMode,
+} from '@/lib/domain/kitchen';
 import { getIstCompactDate } from '@/lib/domain/ist';
 import {
   InventoryItem,
   InventoryOrderItem,
+  InventoryUsage,
+  KitchenInventoryItem,
 } from '@/lib/domain/types';
 import {
   fetchAllInventoryStateServer,
@@ -28,6 +37,8 @@ import {
 import {
   getSupabaseAdmin,
   getSyncMetadata,
+  getSyncMetadataJson,
+  setSyncMetadata,
 } from '@/lib/supabase-server';
 
 export const runtime = 'nodejs';
@@ -278,7 +289,6 @@ export async function POST(request: NextRequest) {
       const standardQuantity = Math.max(0.01, Number(body?.standard_quantity || 1));
       const unit = normalizeCatalogItemUnit(rawUnit, standardQuantity, name);
       const defaultPrice = Math.max(0, Number(body?.default_price || 0));
-      const currentStock = Math.max(0, Number(body?.current_stock || 0));
       const isActive = body?.is_active !== false;
 
       if (!name) {
@@ -289,16 +299,6 @@ export async function POST(request: NextRequest) {
       const purchaseQty = Math.max(0.01, Number(body?.purchase_qty || 1));
       const supplierName = String(body?.supplier_name || 'Local Market').trim() || 'Local Market';
       const purchaseNotes = String(body?.notes || 'Manual Purchase Tracking entry').trim();
-
-      const payload = {
-        name,
-        category,
-        unit,
-        standard_quantity: standardQuantity,
-        default_price: defaultPrice,
-        current_stock: currentStock,
-        is_active: isActive,
-      };
 
       let targetId = id;
       if (targetId <= 0) {
@@ -312,6 +312,34 @@ export async function POST(request: NextRequest) {
           targetId = Number(existingItem.id);
         }
       }
+
+      let prevItem: InventoryItem | null = null;
+      if (targetId > 0) {
+        const { data: prevData } = await supabase
+          .from('inventory_items')
+          .select('*')
+          .eq('id', targetId)
+          .maybeSingle();
+        if (prevData) prevItem = prevData as InventoryItem;
+      }
+
+      const hasExplicitStock =
+        body?.current_stock !== undefined &&
+        body?.current_stock !== null &&
+        String(body?.current_stock).trim() !== '';
+      const currentStock = hasExplicitStock
+        ? Math.max(0, Number(body.current_stock || 0))
+        : Math.max(0, Number(prevItem?.current_stock ?? 0));
+
+      const payload = {
+        name,
+        category,
+        unit,
+        standard_quantity: standardQuantity,
+        default_price: defaultPrice,
+        current_stock: currentStock,
+        is_active: isActive,
+      };
 
       let savedItem: InventoryItem | null = null;
       if (targetId > 0) {
@@ -331,6 +359,91 @@ export async function POST(request: NextRequest) {
           .single();
         if (error) return NextResponse.json({ error: error.message }, { status: 500 });
         savedItem = data as InventoryItem;
+      }
+
+      if (savedItem && prevItem) {
+        if (
+          defaultPrice > 0 &&
+          Math.abs(defaultPrice - Number(prevItem.default_price || 0)) >= 0.01
+        ) {
+          await recordManualRateOverrideServer(savedItem.id, defaultPrice).catch(() => {});
+        }
+
+        if (prevItem.name.trim().toLowerCase() !== savedItem.name.trim().toLowerCase()) {
+          await Promise.all([
+            supabase
+              .from('inventory_usage')
+              .update({ inventory_item_name: savedItem.name })
+              .eq('inventory_item_id', savedItem.id),
+            supabase
+              .from('inventory_order_items')
+              .update({ item_name: savedItem.name })
+              .ilike('item_name', prevItem.name.trim()),
+          ]).catch(() => {});
+        }
+
+        if (
+          (prevItem.unit || '').trim().toLowerCase() !==
+          (savedItem.unit || '').trim().toLowerCase()
+        ) {
+          const { data: linked } = await supabase
+            .from('inventory_usage')
+            .select('*')
+            .eq('inventory_item_id', savedItem.id);
+          if (linked && linked.length > 0) {
+            await normalizeAndHealRecipeUsagesServer(
+              linked as InventoryUsage[],
+              [savedItem]
+            ).catch(() => {});
+          }
+        }
+
+        if (
+          Number(prevItem.standard_quantity || 1) !== Number(savedItem.standard_quantity || 1) ||
+          (prevItem.unit || '').trim().toLowerCase() !==
+            (savedItem.unit || '').trim().toLowerCase()
+        ) {
+          const catalog = await getSyncMetadataJson<KitchenInventoryItem[]>(
+            'kitchen_inv_catalog',
+            []
+          );
+          if (Array.isArray(catalog) && catalog.length > 0) {
+            let catalogChanged = false;
+            const unitGroup = (u: string): string => {
+              const lower = (u || '').trim().toLowerCase();
+              if (lower === 'g' || lower === 'kg') return 'weight';
+              if (lower === 'ml' || lower === 'l') return 'liquid';
+              return lower;
+            };
+            const nextCatalog = catalog.map((k) => {
+              if (
+                !usesSealedOpenedMode(k.countingMode) ||
+                k.countingMode === 'SEALED_AND_PERCENTAGE'
+              ) {
+                return k;
+              }
+              const matched = matchKitchenNameToMasterCatalog(k.name, [
+                savedItem!,
+                prevItem!,
+              ]);
+              if (matched?.id !== savedItem!.id) return k;
+              if (unitGroup(savedItem!.unit) !== unitGroup(k.unitLabel)) return k;
+              const nextPack = convertQtyToTargetUnit(
+                savedItem!.standard_quantity,
+                savedItem!.unit,
+                k.unitLabel
+              );
+              if (nextPack > 0 && Math.abs(nextPack - k.packSize) > 0.01) {
+                catalogChanged = true;
+                return { ...k, packSize: nextPack, updatedAt: Date.now() };
+              }
+              return k;
+            });
+            if (catalogChanged) {
+              await setSyncMetadata('kitchen_inv_catalog', nextCatalog).catch(() => {});
+            }
+          }
+        }
       }
 
       let loggedOrderId: string | null = null;
@@ -373,7 +486,12 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      return NextResponse.json({ success: true, item: savedItem, loggedOrderId });
+      return NextResponse.json({
+        success: true,
+        item: savedItem,
+        loggedOrderId,
+        syncedCascade: Boolean(prevItem),
+      });
     }
 
     if (action === 'toggleInventoryItem') {

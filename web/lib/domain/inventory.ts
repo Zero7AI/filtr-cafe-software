@@ -942,6 +942,11 @@ export function buildIngredientPricingCsv(
   return buildSkuPriceHistoryCsv(buildSkuPriceHistoryMatrix(inventoryItems, inventoryOrders), true);
 }
 
+export type ManualRateOverrideMap = Record<
+  string,
+  { price: number; updatedAt: number }
+>;
+
 export interface LatestPriceUpdate {
   id: number;
   name: string;
@@ -971,7 +976,8 @@ export function isSafeAutomaticRateUpdate(
 export function applyLatestPurchasePrices(
   inventoryItems: InventoryItem[],
   inventoryOrders: InventoryOrderWithItems[],
-  precomputedMatrix?: SkuPriceHistoryMatrix
+  precomputedMatrix?: SkuPriceHistoryMatrix,
+  manualOverrides?: ManualRateOverrideMap
 ): {
   items: InventoryItem[];
   updates: LatestPriceUpdate[];
@@ -988,6 +994,15 @@ export function applyLatestPurchasePrices(
     const validBills = row.bills.filter((b) => !b.isUnitAnomaly && b.price > 0);
     const latest = validBills.length > 0 ? validBills[validBills.length - 1] : null;
     if (!latest) return item;
+
+    const override = manualOverrides?.[String(item.id)];
+    if (
+      override &&
+      override.updatedAt > latest.timestamp &&
+      Number(item.default_price || 0) > 0
+    ) {
+      return item;
+    }
 
     const candidate = round2(latest.price);
     const current = round2(Number(item.default_price || 0));
