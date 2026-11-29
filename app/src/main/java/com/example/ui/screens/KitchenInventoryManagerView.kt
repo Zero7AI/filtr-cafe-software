@@ -86,7 +86,8 @@ fun KitchenInventoryManagerView(
         minThreshold: Double,
         targetLevel: Double,
         isActive: Boolean
-    ) -> Unit
+    ) -> Unit,
+    onOpenStockIn: (preselectItemId: String?) -> Unit = {}
 ) {
     var selectedTab by remember { mutableStateOf(ManagerKitchenTab.COMPARISON) }
     var searchQuery by remember { mutableStateOf("") }
@@ -141,7 +142,8 @@ fun KitchenInventoryManagerView(
                     searchQuery = searchQuery,
                     onSearchChanged = { searchQuery = it },
                     sectionFilter = sectionFilter,
-                    onSectionFilterChanged = { sectionFilter = it }
+                    onSectionFilterChanged = { sectionFilter = it },
+                    onOpenStockIn = onOpenStockIn
                 )
             }
 
@@ -265,7 +267,8 @@ private fun ManagerComparisonContent(
     searchQuery: String,
     onSearchChanged: (String) -> Unit,
     sectionFilter: String,
-    onSectionFilterChanged: (String) -> Unit
+    onSectionFilterChanged: (String) -> Unit,
+    onOpenStockIn: (preselectItemId: String?) -> Unit = {}
 ) {
     val filteredRows = remember(summary.varianceRows, searchQuery, sectionFilter) {
         summary.varianceRows.filter { row ->
@@ -284,13 +287,31 @@ private fun ManagerComparisonContent(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                ManagerShiftMiniCard(
-                    title = "Today Opening",
-                    shift = summary.openingShift,
-                    checkedCount = summary.openingCheckedCount,
-                    totalItems = summary.totalActiveItems,
+                Surface(
+                    color = Color.White,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, KitchenBorder),
                     modifier = Modifier.weight(1f)
-                )
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text("Baseline + IN", fontSize = 12.sp, fontWeight = FontWeight.ExtraBold, color = KitchenInk)
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = summary.carryoverFromDate?.let { "From $it" } ?: "Today Baseline",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KitchenSky
+                        )
+                        Text(
+                            text = "${summary.stockInCountToday} Stock IN entries today",
+                            fontSize = 11.sp,
+                            color = KitchenGreen,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
                 ManagerShiftMiniCard(
                     title = "Today Closing",
                     shift = summary.closingShift,
@@ -298,6 +319,19 @@ private fun ManagerComparisonContent(
                     totalItems = summary.totalActiveItems,
                     modifier = Modifier.weight(1f)
                 )
+            }
+        }
+
+        item {
+            Button(
+                onClick = { onOpenStockIn(null) },
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = KitchenGreen),
+                modifier = Modifier.fillMaxWidth().height(44.dp)
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("+ Add Stock IN (Received Delivery)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
             }
         }
 
@@ -319,6 +353,28 @@ private fun ManagerComparisonContent(
                 KitchenStockStatus.ORANGE -> KitchenOrange
                 KitchenStockStatus.RED -> KitchenRed
             }
+            val diffColor = when (row.diffSeverity) {
+                "HIGH" -> KitchenRed
+                "WARNING" -> KitchenOrange
+                "OK" -> KitchenGreen
+                else -> KitchenMuted
+            }
+            val availLabel = row.availableQty?.let {
+                KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(row.item, it)
+            } ?: "—"
+            val algoLabel = row.algoRemainingQty?.let {
+                KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(row.item, it)
+            } ?: "—"
+            val closeLabel = row.closingQty?.let {
+                KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(
+                    row.item,
+                    it,
+                    row.closingSealedQty,
+                    row.closingOpenedQty,
+                    row.closingOpenedRemainingQty
+                )
+            } ?: "Pending"
+
             Surface(
                 color = Color.White,
                 shape = RoundedCornerShape(14.dp),
@@ -331,47 +387,111 @@ private fun ManagerComparisonContent(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "${row.item.iconEmoji} ${row.item.name}",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = KitchenInk
-                        )
-                        Surface(
-                            color = badgeColor.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(6.dp)
-                        ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = row.latestStatus.label,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Black,
-                                color = badgeColor,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                text = "${row.item.iconEmoji} ${row.item.name}",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = KitchenInk
                             )
+                            if (row.purchasedInQty > 0.0) {
+                                Text(
+                                    text = "+ Stock IN: ${KitchenInventoryCalculator.formatHumanUnitQty(row.purchasedInQty, row.item.unitLabel)}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = KitchenGreen
+                                )
+                            }
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                color = Color(0xFFF0FDF4),
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, KitchenGreen.copy(alpha = 0.4f)),
+                                modifier = Modifier.clickable { onOpenStockIn(row.item.id) }
+                            ) {
+                                Text(
+                                    text = "+ IN",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Black,
+                                    color = KitchenGreen,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                )
+                            }
+                            Surface(
+                                color = badgeColor.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = row.latestStatus.label,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Black,
+                                    color = badgeColor,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
                         }
                     }
                     Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Avail (Carry+IN): $availLabel",
+                        fontSize = 12.sp,
+                        color = KitchenMuted
+                    )
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Open: ${row.openingQty?.let { KitchenInventoryCalculator.formatQty(it, row.item.unitLabel) } ?: "—"}",
-                            fontSize = 12.sp,
-                            color = KitchenMuted
-                        )
-                        Text(
-                            text = "Close: ${row.closingQty?.let { KitchenInventoryCalculator.formatQty(it, row.item.unitLabel) } ?: "—"}",
-                            fontSize = 12.sp,
-                            color = KitchenInk,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Used: ${row.consumedQty?.let { KitchenInventoryCalculator.formatQty(it, row.item.unitLabel) } ?: "—"}",
+                            text = "Algo (POS): $algoLabel",
                             fontSize = 12.sp,
                             color = KitchenSky,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.weight(1f)
                         )
+                        Text(
+                            text = "Closing: $closeLabel",
+                            fontSize = 12.sp,
+                            color = KitchenInk,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = row.posExpectedUsed?.let {
+                                "POS Sold: −${KitchenInventoryCalculator.formatHumanUnitQty(it, row.item.unitLabel)}"
+                            } ?: "No POS orders yet",
+                            fontSize = 11.sp,
+                            color = KitchenMuted
+                        )
+                        if (row.doubleCheckDiff != null) {
+                            val diffVal = row.doubleCheckDiff
+                            val diffStr = if (kotlin.math.abs(diffVal) < 0.01) {
+                                "Exact ✓"
+                            } else {
+                                "${if (diffVal > 0) "+" else "−"}${KitchenInventoryCalculator.formatHumanUnitQty(kotlin.math.abs(diffVal), row.item.unitLabel)}"
+                            }
+                            Surface(
+                                color = diffColor.copy(alpha = 0.14f),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = "Diff: $diffStr",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = diffColor,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
                     }
                     if (row.wastageQty > 0.0) {
                         Spacer(modifier = Modifier.height(4.dp))

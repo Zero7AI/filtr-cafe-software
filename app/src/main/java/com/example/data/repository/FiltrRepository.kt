@@ -38,6 +38,7 @@ import com.example.domain.inventory.ParsedRawMaterialReceipt
 import com.example.domain.inventory.RawMaterialPriceTracker
 import com.example.domain.kds.KdsBaristaColorPalette
 import com.example.domain.kds.KdsQueueBuilder
+import com.example.domain.kitchen.KitchenCountingMode
 import com.example.domain.kitchen.KitchenInventoryCalculator
 import com.example.domain.kitchen.KitchenShiftType
 import com.example.data.entity.MenuItemEntity
@@ -2637,6 +2638,10 @@ class FiltrRepository(
                 dao.upsertEntry(entry)
             }
 
+            if (shiftType == KitchenShiftType.CLOSING) {
+                syncKitchenEntryToMasterStock(item, entry)
+            }
+
             launchManagedSync {
                 kitchenInventorySyncMutex.withLock {
                     syncKitchenShiftToCloud(shiftId)
@@ -2709,14 +2714,141 @@ class FiltrRepository(
         }
     }
 
+    suspend fun recordKitchenStockIn(
+        dateKey: String,
+        item: KitchenInventoryItemEntity,
+        sealedInQty: Int,
+        looseInQty: Double,
+        ratePerPack: Double,
+        supplierName: String,
+        staffName: String
+    ): Result<Double> {
+        return try {
+            val mode = KitchenCountingMode.fromId(item.countingMode)
+            val safePack = if (item.packSize > 0.0) item.packSize else 1.0
+            val safeSealed = sealedInQty.coerceAtLeast(0)
+            val safeLoose = looseInQty.coerceAtLeast(0.0)
+            val addedQty = if (mode.usesSealedOpened) {
+                (safeSealed * safePack) + safeLoose
+            } else if (safeLoose > 0.0) {
+                safeLoose
+            } else {
+                safeSealed * safePack
+            }
+            if (addedQty <= 0.0) {
+                return Result.failure(IllegalArgumentException("Enter incoming quantity greater than 0"))
+            }
+
+            val masterItems = inventoryDao?.getAllInventoryItemsSnapshot().orEmpty()
+            val matchedMaster = KitchenInventoryCalculator.matchKitchenNameToMasterCatalog(item.name, masterItems)
+            val usePackLine = mode.usesSealedOpened && safePack > 1.0 && safeLoose == 0.0 && safeSealed > 0
+            val lineQty = if (usePackLine) safeSealed.toDouble() else addedQty
+            val lineUnit = if (usePackLine) item.containerLabel.ifBlank { "pack" } else item.unitLabel
+            val cleanRate = ratePerPack.coerceAtLeast(0.0)
+            val totalAmount = if (cleanRate > 0.0) {
+                if (usePackLine) KitchenInventoryCalculator.roundTo2Decimals(safeSealed * cleanRate)
+                else KitchenInventoryCalculator.roundTo2Decimals((if (safePack > 1.0) addedQty / safePack else addedQty) * cleanRate)
+            } else 0.0
+            val unitPrice = if (cleanRate > 0.0 && lineQty > 0.0) {
+                KitchenInventoryCalculator.roundTo2Decimals(totalAmount / lineQty)
+            } else 0.0
+
+            val orderId = getNextInventoryOrderId()
+            val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+            val orderTs = if (dateKey == todayStr) {
+                System.currentTimeMillis()
+            } else {
+                try {
+                    val parsed = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(dateKey)
+                    (parsed?.time ?: System.currentTimeMillis()) + 12 * 60 * 60 * 1000L
+                } catch (_: Exception) {
+                    System.currentTimeMillis()
+                }
+            }
+            val cleanSupplier = supplierName.trim().ifBlank { "Kitchen Stock IN" }
+            val cleanStaff = staffName.trim().ifBlank { "Staff" }
+            val order = InventoryOrderEntity(
+                orderId = orderId,
+                timestamp = orderTs,
+                supplierName = cleanSupplier,
+                totalAmount = totalAmount,
+                notes = "Kitchen IN by $cleanStaff (${item.name})",
+                syncStatus = "PENDING"
+            )
+            val line = InventoryOrderItemEntity(
+                orderId = orderId,
+                itemName = matchedMaster?.name ?: item.name,
+                quantity = lineQty,
+                unit = lineUnit,
+                unitPrice = unitPrice,
+                subtotal = totalAmount
+            )
+            addInventoryOrder(order, listOf(line))
+            Result.success(addedQty)
+        } catch (e: Exception) {
+            Log.e(TAG, "recordKitchenStockIn error: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    private suspend fun syncKitchenEntryToMasterStock(
+        item: KitchenInventoryItemEntity,
+        entry: KitchenInventoryEntryEntity
+    ) {
+        val invDao = inventoryDao ?: return
+        try {
+            val masterItems = invDao.getAllInventoryItemsSnapshot()
+            val master = KitchenInventoryCalculator.matchKitchenNameToMasterCatalog(item.name, masterItems)
+                ?: return
+            val mode = KitchenCountingMode.fromId(item.countingMode)
+            val nextStock = when {
+                mode == KitchenCountingMode.SEALED_AND_PERCENTAGE -> {
+                    val openFrac = if (entry.openedQty > 0) (entry.openedRemainingQty.coerceAtLeast(0.0) / 100.0) else 0.0
+                    (entry.sealedQty.coerceAtLeast(0) + openFrac).coerceAtLeast(0.0)
+                }
+                master.unit.trim().equals("slices", ignoreCase = true) &&
+                    item.unitLabel.trim().equals("pcs", ignoreCase = true) -> {
+                    entry.totalUsableQty.coerceAtLeast(0.0)
+                }
+                else -> {
+                    val (packs, _) = calculatePacksAndCost(
+                        entry.totalUsableQty.coerceAtLeast(0.0),
+                        item.unitLabel,
+                        master
+                    )
+                    packs.coerceAtLeast(0.0)
+                }
+            }
+            val rounded = kotlin.math.round(nextStock * 10000.0) / 10000.0
+            invDao.updateStock(master.id, rounded)
+            if (supabaseService.isInitialized) {
+                try {
+                    supabaseService.updateInventoryStock(master.id, rounded)
+                } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "syncKitchenEntryToMasterStock failed: ${e.message}")
+        }
+    }
+
     suspend fun getPreviousClosingReference(dateKey: String): Pair<KitchenInventoryShiftEntity?, List<KitchenInventoryEntryEntity>> {
         val dao = kitchenInventoryDao ?: return Pair(null, emptyList())
         val allShifts = dao.getAllShiftsSync()
-        val prevClosing = allShifts
-            .filter { it.shiftType == KitchenShiftType.CLOSING.id && it.status == "SUBMITTED" && it.dateKey < dateKey }
-            .maxWithOrNull(compareBy<KitchenInventoryShiftEntity> { it.dateKey }.thenBy { it.submittedAt })
-            ?: return Pair(null, emptyList())
-        return Pair(prevClosing, dao.getEntriesForShiftSync(prevClosing.id))
+        val priorClosingShifts = allShifts
+            .filter { it.shiftType == KitchenShiftType.CLOSING.id && it.dateKey < dateKey }
+            .sortedWith(compareByDescending<KitchenInventoryShiftEntity> { it.dateKey }.thenByDescending { it.lastUpdatedAt })
+        var anchorShift: KitchenInventoryShiftEntity? = null
+        val latestByItem = linkedMapOf<String, KitchenInventoryEntryEntity>()
+        for (shift in priorClosingShifts) {
+            val entries = dao.getEntriesForShiftSync(shift.id).filter { it.isChecked }
+            if (entries.isNotEmpty() && anchorShift == null) {
+                anchorShift = shift
+            }
+            for (e in entries) {
+                latestByItem.putIfAbsent(e.itemId, e)
+            }
+        }
+        return Pair(anchorShift, latestByItem.values.toList())
     }
 
     private suspend fun syncKitchenCatalogToCloud() {

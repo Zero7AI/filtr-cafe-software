@@ -1298,7 +1298,16 @@ class MainActivity : ComponentActivity() {
                                                 isActive = isActive
                                             )
                                         },
-                                        onRefresh = { viewModel.refreshKitchenInventory() }
+                                        onRefresh = { viewModel.refreshKitchenInventory() },
+                                        onRecordStockIn = { item, sealedIn, looseIn, rate, supplier ->
+                                            viewModel.recordKitchenStockIn(
+                                                item = item,
+                                                sealedInQty = sealedIn,
+                                                looseInQty = looseIn,
+                                                ratePerPack = rate,
+                                                supplierName = supplier
+                                            )
+                                        }
                                     )
                                 }
                                 FiltrTab.ATTENDANCE -> {

@@ -34,7 +34,9 @@ data class KitchenInventoryDashboardSummary(
     val openingPendingSections: List<KitchenSection>,
     val closingPendingSections: List<KitchenSection>,
     val reorderList: List<KitchenReorderRecommendation>,
-    val varianceRows: List<KitchenVarianceRow>
+    val varianceRows: List<KitchenVarianceRow>,
+    val carryoverFromDate: String? = null,
+    val stockInCountToday: Int = 0
 ) {
     val activeShiftProgressPercent: Int
         get() {

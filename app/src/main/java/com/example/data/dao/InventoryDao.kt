@@ -19,6 +19,9 @@ interface InventoryDao {
     @Query("SELECT * FROM inventory_items ORDER BY name ASC")
     fun getAllInventoryItems(): Flow<List<InventoryItemEntity>>
 
+    @Query("SELECT * FROM inventory_items ORDER BY name ASC")
+    suspend fun getAllInventoryItemsSnapshot(): List<InventoryItemEntity>
+
     @Query("SELECT * FROM inventory_items WHERE id = :id")
     suspend fun getInventoryItemById(id: Int): InventoryItemEntity?
 

@@ -50,6 +50,7 @@ import com.example.domain.attendance.MonthlyAttendanceSummary
 import com.example.domain.attendance.StoreGeofenceConfig
 import com.example.domain.attendance.TeamRollCallRow
 import com.example.domain.inventory.IngredientPriceSummary
+import com.example.domain.inventory.InventoryUsageCalculator
 import com.example.domain.inventory.SkuPriceHistoryMatrix
 import com.example.domain.inventory.XlsxWorkbookBuilder
 import com.example.domain.inventory.ParsedRawMaterialReceipt
@@ -584,31 +585,186 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .flatMapLatest { dateKey -> repository.getKitchenEntriesForDate(dateKey) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private data class KitchenBaseInputs(
+        val dateKey: String,
+        val activeItems: List<KitchenInventoryItemEntity>,
+        val shiftsToday: List<KitchenInventoryShiftEntity>,
+        val entriesToday: List<KitchenInventoryEntryEntity>,
+        val allShifts: List<KitchenInventoryShiftEntity>
+    )
+
+    private data class KitchenLiveInputs(
+        val allEntries: List<KitchenInventoryEntryEntity>,
+        val orders: List<OrderWithItems>,
+        val invItems: List<InventoryItemEntity>,
+        val invOrders: List<InventoryOrderWithItems>,
+        val invUsages: List<InventoryUsageEntity>
+    )
+
+    private fun dayBoundsMs(dateKey: String): Pair<Long, Long> {
+        return try {
+            val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            val parsed = sdf.parse(dateKey) ?: Date()
+            val cal = Calendar.getInstance().apply {
+                time = parsed
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            val startMs = cal.timeInMillis
+            val endMs = startMs + 24L * 60L * 60L * 1000L - 1L
+            startMs to endMs
+        } catch (_: Exception) {
+            0L to Long.MAX_VALUE
+        }
+    }
+
     val kitchenDashboardSummary: StateFlow<KitchenInventoryDashboardSummary> = combine(
-        _activeDateKey,
-        kitchenActiveItems,
-        kitchenShiftsToday,
-        kitchenEntriesToday,
+        combine(
+            _activeDateKey,
+            kitchenActiveItems,
+            kitchenShiftsToday,
+            kitchenEntriesToday,
+            kitchenAllShifts
+        ) { dateKey, activeItems, shiftsToday, entriesToday, allShifts ->
+            KitchenBaseInputs(dateKey, activeItems, shiftsToday, entriesToday, allShifts)
+        },
+        combine(
+            kitchenAllEntries,
+            ordersList,
+            inventoryItems,
+            inventoryOrders,
+            inventoryUsages
+        ) { allEntries, orders, invItems, invOrders, invUsages ->
+            KitchenLiveInputs(allEntries, orders, invItems, invOrders, invUsages)
+        },
         _uiState.map { it.operatorName.ifBlank { it.currentRole } }.distinctUntilChanged()
-    ) { dateKey, activeItems, shiftsToday, entriesToday, staffName ->
+    ) { base, live, staffName ->
+        val dateKey = base.dateKey
+        val activeItems = base.activeItems
+        val shiftsToday = base.shiftsToday
+        val entriesToday = base.entriesToday
+
         val openingShift = shiftsToday.firstOrNull { it.shiftType == KitchenShiftType.OPENING.id }
         val closingShift = shiftsToday.firstOrNull { it.shiftType == KitchenShiftType.CLOSING.id }
         val openingEntries = entriesToday.filter { it.shiftType == KitchenShiftType.OPENING.id && it.isChecked }
         val closingEntries = entriesToday.filter { it.shiftType == KitchenShiftType.CLOSING.id && it.isChecked }
 
+        // Auto-carryover per item from most recent prior CLOSING counts (< dateKey)
+        val priorClosingShifts = base.allShifts
+            .filter { it.shiftType == KitchenShiftType.CLOSING.id && it.dateKey < dateKey }
+            .sortedWith(compareByDescending<KitchenInventoryShiftEntity> { it.dateKey }.thenByDescending { it.lastUpdatedAt })
+        val entriesByShiftId = live.allEntries.groupBy { it.shiftId }
+        var carryoverFromDate: String? = null
+        val carryoverByItem = linkedMapOf<String, KitchenInventoryEntryEntity>()
+        for (ps in priorClosingShifts) {
+            val psEntries = entriesByShiftId[ps.id].orEmpty().filter { it.isChecked }
+            if (psEntries.isNotEmpty() && carryoverFromDate == null) {
+                carryoverFromDate = ps.dateKey
+            }
+            for (pe in psEntries) {
+                carryoverByItem.putIfAbsent(pe.itemId, pe)
+            }
+        }
+        val mergedOpeningByItem = linkedMapOf<String, KitchenInventoryEntryEntity>().apply {
+            putAll(carryoverByItem)
+            for (oe in openingEntries) {
+                put(oe.itemId, oe)
+            }
+        }
+        val effectiveOpeningEntries = mergedOpeningByItem.values.toList()
+
+        val (startMs, endMs) = dayBoundsMs(dateKey)
+
+        // POS Auto-Deductions for dateKey mapped from Recipe Master -> Kitchen Items
+        val dayOrders = live.orders.filter { it.order.timestamp in startMs..endMs }
+        val usageReport = InventoryUsageCalculator.computeIngredientUsage(
+            orders = dayOrders,
+            inventoryItems = live.invItems,
+            usages = live.invUsages
+        )
+        val usageByInvId = usageReport.items.associateBy { it.inventoryItemId }
+        val posUsageByKitchenId = mutableMapOf<String, Double>()
+        if (usageByInvId.isNotEmpty() && live.invItems.isNotEmpty()) {
+            for (kItem in activeItems) {
+                val matchedMaster = KitchenInventoryCalculator.matchKitchenNameToMasterCatalog(
+                    kItem.name,
+                    live.invItems
+                ) ?: continue
+                val used = usageByInvId[matchedMaster.id] ?: continue
+                posUsageByKitchenId[kItem.id] = KitchenInventoryCalculator.convertQtyToTargetUnit(
+                    qty = used.totalQuantity,
+                    fromUnitRaw = used.unit,
+                    toUnitRaw = kItem.unitLabel
+                )
+            }
+        }
+
+        // Stock IN (Purchase Orders + Kitchen Stock IN logged in dateKey)
+        val packBillUnits = setOf(
+            "pack", "packs", "pkt", "pkts", "packet", "packets", "box", "boxes",
+            "case", "cases", "tin", "tins", "can", "cans", "bottle", "bottles", "jar", "jars"
+        )
+        val purchasedInByKitchenId = mutableMapOf<String, Pair<Double, Double>>()
+        var stockInCountToday = 0
+        val dayPurchaseOrders = live.invOrders.filter { it.order.timestamp in startMs..endMs }
+        for (po in dayPurchaseOrders) {
+            for (line in po.items) {
+                val rawQty = line.quantity
+                if (rawQty <= 0.0) continue
+                val lineMasterId = KitchenInventoryCalculator.matchKitchenNameToMasterCatalog(
+                    line.itemName,
+                    live.invItems
+                )?.id
+                val matchedKitchen = activeItems.firstOrNull { k ->
+                    k.name.trim().equals(line.itemName.trim(), ignoreCase = true) ||
+                        (lineMasterId != null &&
+                            KitchenInventoryCalculator.matchKitchenNameToMasterCatalog(k.name, live.invItems)?.id == lineMasterId)
+                } ?: continue
+                stockInCountToday++
+                val uLower = line.unit.trim().lowercase(Locale.US)
+                val kUnitLower = matchedKitchen.unitLabel.trim().lowercase(Locale.US)
+                val safePack = if (matchedKitchen.packSize > 0.0) matchedKitchen.packSize else 1.0
+                val addedQty: Double
+                val addedPacks: Double
+                if (uLower in packBillUnits && safePack > 1.0) {
+                    addedPacks = rawQty
+                    addedQty = rawQty * safePack
+                } else if (uLower != kUnitLower) {
+                    addedQty = KitchenInventoryCalculator.convertQtyToTargetUnit(rawQty, uLower, kUnitLower)
+                    addedPacks = addedQty / safePack
+                } else {
+                    addedQty = rawQty
+                    addedPacks = rawQty / safePack
+                }
+                val prev = purchasedInByKitchenId[matchedKitchen.id] ?: (0.0 to 0.0)
+                purchasedInByKitchenId[matchedKitchen.id] =
+                    (prev.first + addedQty) to (prev.second + addedPacks)
+            }
+        }
+
         val activeIds = activeItems.map { it.id }.toSet()
         val openingByItem = openingEntries.filter { it.itemId in activeIds }.associateBy { it.itemId }
         val closingByItem = closingEntries.filter { it.itemId in activeIds }.associateBy { it.itemId }
 
-        val latestByItem = activeItems.mapNotNull { item ->
-            closingByItem[item.id] ?: openingByItem[item.id]
-        }.associateBy { it.itemId }
+        val varianceRows = KitchenInventoryCalculator.computeVarianceRows(
+            items = activeItems,
+            openingEntries = effectiveOpeningEntries,
+            closingEntries = closingEntries,
+            posUsageByKitchenId = posUsageByKitchenId,
+            purchasedInByKitchenId = purchasedInByKitchenId,
+            carryoverFromDate = carryoverFromDate
+        )
+        val varianceById = varianceRows.associateBy { it.item.id }
 
         var lowCount = 0
         var outCount = 0
         val reorderList = activeItems.mapNotNull { item ->
-            val latest = latestByItem[item.id] ?: return@mapNotNull null
-            val rec = KitchenInventoryCalculator.computeReorderRecommendation(item, latest.totalUsableQty)
+            val vr = varianceById[item.id]
+            val currentStock = vr?.closingQty ?: vr?.algoRemainingQty ?: vr?.availableQty ?: vr?.openingQty
+                ?: return@mapNotNull null
+            val rec = KitchenInventoryCalculator.computeReorderRecommendation(item, currentStock)
             if (rec != null) {
                 if (rec.status == KitchenStockStatus.RED) outCount++ else if (rec.status == KitchenStockStatus.ORANGE) lowCount++
             }
@@ -625,12 +781,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val secItems = activeItems.filter { it.sectionId == sec.id }
             secItems.isNotEmpty() && secItems.any { it.id !in closingByItem }
         }
-
-        val varianceRows = KitchenInventoryCalculator.computeVarianceRows(
-            items = activeItems,
-            openingEntries = openingEntries,
-            closingEntries = closingEntries
-        )
 
         val formatted = try {
             val parsed = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).parse(dateKey)
@@ -653,7 +803,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             openingPendingSections = openingPending,
             closingPendingSections = closingPending,
             reorderList = reorderList,
-            varianceRows = varianceRows
+            varianceRows = varianceRows,
+            carryoverFromDate = carryoverFromDate,
+            stockInCountToday = stockInCountToday
         )
     }.stateIn(
         viewModelScope,
@@ -4922,6 +5074,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.reconcileKitchenInventoryFromCloud(key)
             refreshPreviousClosingReferenceInternal(key)
+        }
+    }
+
+    fun recordKitchenStockIn(
+        item: KitchenInventoryItemEntity,
+        sealedInQty: Int,
+        looseInQty: Double,
+        ratePerPack: Double,
+        supplierName: String
+    ) {
+        if (!ensureAppAllowed()) return
+        refreshDateKeyIfNeeded()
+        val dateKey = _activeDateKey.value
+        val operator = _uiState.value.operatorName.ifBlank { _uiState.value.currentRole }
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = repository.recordKitchenStockIn(
+                dateKey = dateKey,
+                item = item,
+                sealedInQty = sealedInQty,
+                looseInQty = looseInQty,
+                ratePerPack = ratePerPack,
+                supplierName = supplierName,
+                staffName = operator
+            )
+            res.onSuccess { added ->
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = "+${KitchenInventoryCalculator.formatHumanUnitQty(added, item.unitLabel)} added to ${item.name} Stock IN"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(snackbarMessage = err.message ?: "Failed to record stock IN")
+                }
+            }
         }
     }
 

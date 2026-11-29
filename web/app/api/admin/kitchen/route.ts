@@ -13,8 +13,10 @@ import {
   convertQtyToTargetUnit,
   evaluateStockStatus,
   KITCHEN_SEED_CATALOG,
+  usesSealedOpenedMode,
 } from '@/lib/domain/kitchen';
 import {
+  addPurchasedStockForLinesServer,
   matchKitchenNameToMasterCatalog,
   normalizeAndHealRecipeUsagesServer,
   syncKitchenCountToInventoryMasterServer,
@@ -525,6 +527,123 @@ export async function POST(request: NextRequest) {
         }
       }
       return NextResponse.json({ success: true, fromShift: null, syncedCount: 0 });
+    }
+
+    if (action === 'addStockIn') {
+      const dateKey = String(body?.dateKey || getIstDateKey());
+      const itemId = String(body?.itemId || '').trim();
+      const sealedInQty = Math.max(0, Number(body?.sealedInQty || 0));
+      const looseInQty = Math.max(0, Number(body?.looseInQty || 0));
+      const ratePerPack = Math.max(0, Number(body?.ratePerPack || 0));
+      const staffName = String(
+        body?.staffName || auth.session.operatorName || 'Admin'
+      ).trim();
+      const supplierName =
+        String(body?.supplierName || 'Kitchen Stock IN').trim() ||
+        'Kitchen Stock IN';
+      const notes =
+        String(body?.notes || '').trim() ||
+        `Kitchen IN by ${staffName}`;
+
+      if (!itemId || (sealedInQty <= 0 && looseInQty <= 0)) {
+        return NextResponse.json(
+          { error: 'Select an item and enter incoming quantity > 0' },
+          { status: 400 }
+        );
+      }
+
+      const supabase = getSupabaseAdmin();
+      const [catalog, invRes] = await Promise.all([
+        loadCatalog(),
+        supabase.from('inventory_items').select('*'),
+      ]);
+      const item = catalog.find((c) => c.id === itemId);
+      if (!item) {
+        return NextResponse.json({ error: 'Kitchen item not found' }, { status: 404 });
+      }
+      const masterItems = (invRes.data || []) as InventoryItem[];
+      const matchedMaster =
+        matchKitchenNameToMasterCatalog(item.name, masterItems) ||
+        matchCatalogItem(item.name, masterItems);
+
+      const usesPacks = usesSealedOpenedMode(item.countingMode);
+      const packSize = item.packSize > 0 ? item.packSize : 1;
+      const addedQty = usesPacks
+        ? sealedInQty * packSize + looseInQty
+        : looseInQty > 0
+          ? looseInQty
+          : sealedInQty * packSize;
+
+      const compactDate = dateKey.replace(/-/g, '');
+      const likePrefix = `INV-${compactDate}-`;
+      const { data: existingOrders } = await supabase
+        .from('inventory_orders')
+        .select('order_id')
+        .like('order_id', `${likePrefix}%`);
+      let maxSeq = 0;
+      for (const row of existingOrders || []) {
+        const seq = parseInt(String(row.order_id || '').split('-').pop() || '0', 10);
+        if (!Number.isNaN(seq) && seq > maxSeq) maxSeq = seq;
+      }
+      const orderId = `${likePrefix}${String(maxSeq + 1).padStart(3, '0')}`;
+      const todayKey = getIstDateKey();
+      const { endMs } = getIstRangeBoundsMs('CUSTOM', {
+        startDate: dateKey,
+        endDate: dateKey,
+      });
+      const ts = dateKey === todayKey ? Date.now() : endMs - 60_000;
+
+      const usePackLine = usesPacks && packSize > 1 && looseInQty === 0 && sealedInQty > 0;
+      const lineQty = usePackLine ? sealedInQty : addedQty;
+      const lineUnit = usePackLine ? item.containerLabel || 'pack' : item.unitLabel;
+      const totalAmount =
+        ratePerPack > 0
+          ? usePackLine
+            ? Math.round(sealedInQty * ratePerPack * 100) / 100
+            : Math.round(
+                (packSize > 1 ? addedQty / packSize : addedQty) * ratePerPack * 100
+              ) / 100
+          : 0;
+      const unitPrice =
+        ratePerPack > 0 && lineQty > 0
+          ? Math.round((totalAmount / lineQty) * 100) / 100
+          : 0;
+
+      const { error: ordErr } = await supabase.from('inventory_orders').insert({
+        order_id: orderId,
+        timestamp: ts,
+        supplier_name: supplierName,
+        total_amount: totalAmount,
+        notes,
+        sync_status: 'SYNCED',
+      });
+      if (ordErr) {
+        return NextResponse.json({ error: ordErr.message }, { status: 500 });
+      }
+
+      const lineItem: InventoryOrderItem = {
+        order_id: orderId,
+        item_name: matchedMaster?.name || item.name,
+        quantity: lineQty,
+        unit: lineUnit,
+        unit_price: unitPrice,
+        subtotal: totalAmount,
+      };
+      const { error: lineErr } = await supabase
+        .from('inventory_order_items')
+        .insert([lineItem]);
+      if (lineErr) {
+        return NextResponse.json({ error: lineErr.message }, { status: 500 });
+      }
+
+      await addPurchasedStockForLinesServer([lineItem], masterItems).catch(() => []);
+      return NextResponse.json({
+        success: true,
+        orderId,
+        itemName: item.name,
+        addedQty,
+        unit: item.unitLabel,
+      });
     }
 
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 });

@@ -73,6 +73,15 @@ export default function AdminKitchenPage() {
   const [wastageReasonInput, setWastageReasonInput] = useState('');
   const [savingCount, setSavingCount] = useState(false);
 
+  // Stock IN (Received Stock) Modal
+  const [stockInModal, setStockInModal] = useState(false);
+  const [stockInItemId, setStockInItemId] = useState('');
+  const [stockInSealed, setStockInSealed] = useState('1');
+  const [stockInLoose, setStockInLoose] = useState('0');
+  const [stockInRate, setStockInRate] = useState('');
+  const [stockInSupplier, setStockInSupplier] = useState('Kitchen Stock IN');
+  const [savingStockIn, setSavingStockIn] = useState(false);
+
   const loadKitchen = useCallback(async () => {
     try {
       const res = await fetch(`/api/admin/kitchen?date=${dateKey}`, {
@@ -106,8 +115,8 @@ export default function AdminKitchenPage() {
       setWastageInput(String(row.wastageQty || 0));
       setWastageReasonInput(row.wastageReason || '');
     } else {
-      // Pre-fill from Opening carryover + Purchased In (never start at 0!)
-      const prefillTotal = row.availableQty ?? row.openingQty ?? 0;
+      // Pre-fill from Algorithmic Expected Remaining (Carryover + Stock IN - POS), never 0!
+      const prefillTotal = row.algoRemainingQty ?? row.availableQty ?? row.openingQty ?? 0;
       if (usesSealedOpenedMode(row.item.countingMode)) {
         const b = formatSealedAndOpenedBreakdown(row.item, prefillTotal);
         setSealedInput(String(b.sealed));
@@ -118,6 +127,56 @@ export default function AdminKitchenPage() {
       }
       setWastageInput('0');
       setWastageReasonInput('');
+    }
+  };
+
+  const openStockInModal = (row?: KitchenVarianceRow) => {
+    const firstId = row?.item.id || varianceRows[0]?.item.id || catalog[0]?.id || '';
+    const item = catalog.find((c) => c.id === firstId);
+    setStockInItemId(firstId);
+    if (item && usesSealedOpenedMode(item.countingMode)) {
+      setStockInSealed('1');
+      setStockInLoose('0');
+    } else {
+      setStockInSealed('0');
+      setStockInLoose('1');
+    }
+    setStockInRate('');
+    setStockInSupplier('Kitchen Stock IN');
+    setStockInModal(true);
+  };
+
+  const saveStockIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!stockInItemId || savingStockIn) return;
+    setSavingStockIn(true);
+    try {
+      const res = await fetch('/api/admin/kitchen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'addStockIn',
+          dateKey,
+          itemId: stockInItemId,
+          sealedInQty: Math.max(0, Number(stockInSealed || 0)),
+          looseInQty: Math.max(0, Number(stockInLoose || 0)),
+          ratePerPack: Math.max(0, Number(stockInRate || 0)),
+          supplierName: stockInSupplier.trim() || 'Kitchen Stock IN',
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) {
+        pushToast(
+          `Added +${formatHumanUnitQty(Number(d.addedQty || 0), d.unit || 'pcs')} to ${d.itemName || 'Kitchen Stock'} (${d.orderId})`,
+          'success'
+        );
+        setStockInModal(false);
+        loadKitchen();
+      } else {
+        pushToast(d.error || 'Failed to log stock IN', 'error');
+      }
+    } finally {
+      setSavingStockIn(false);
     }
   };
 
@@ -236,28 +295,24 @@ export default function AdminKitchenPage() {
       {/* Shift & Reorder Summary */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <KpiCard
-          label={`Opening (${dateKey})`}
+          label={`Baseline (${carryoverFromDate || dateKey})`}
           value={
-            openingShift?.entries?.length
-              ? openingShift.status
-              : carryoverFromDate
-                ? 'CARRIED OVER'
+            carryoverFromDate
+              ? 'CARRIED OVER'
+              : openingShift?.entries?.length
+                ? openingShift.status
                 : 'NOT STARTED'
           }
           subtitle={
-            openingShift?.entries?.length
-              ? `By ${openingShift.staffName} • ${openingShift.entries.length} checked`
-              : carryoverFromDate
-                ? `Auto-carried forward from ${carryoverFromDate} closing`
-                : 'Waiting for initial stock entry'
+            carryoverFromDate
+              ? `Auto-carried from ${carryoverFromDate} closing • no re-entry needed`
+              : openingShift?.entries?.length
+                ? `By ${openingShift.staffName} • ${openingShift.entries.length} checked`
+                : 'Enter initial baseline or + Stock IN'
           }
-          badgeText={
-            openingShift?.lastUpdatedAt
-              ? formatIstTime(openingShift.lastUpdatedAt)
-              : carryoverFromDate || undefined
-          }
+          badgeText={carryoverFromDate || undefined}
           badgeColor={
-            openingShift?.status === 'SUBMITTED' || carryoverFromDate ? 'success' : 'warning'
+            carryoverFromDate || openingShift?.status === 'SUBMITTED' ? 'success' : 'warning'
           }
         />
         <KpiCard
@@ -270,15 +325,15 @@ export default function AdminKitchenPage() {
           subtitle={
             closingShift?.entries?.length
               ? `Source of truth • ${closingShift.staffName}`
-              : 'Click Update Count on any item anytime'
+              : 'Update Closing count at day end'
           }
           badgeText={closingShift ? formatIstTime(closingShift.lastUpdatedAt) : undefined}
           badgeColor={closingShift?.entries?.length ? 'success' : 'default'}
         />
         <KpiCard
-          label="Purchases In & Reorder"
+          label="Stock IN & Reorder"
           value={`${purchasedInCount} In / ${reorders.length} Low`}
-          subtitle="Supplier deliveries added + low stock alerts"
+          subtitle="Added via + Stock IN or Purchase Bills"
           badgeColor={reorders.length > 0 ? 'warning' : 'success'}
           icon={<AlertTriangle className="h-4 w-4" />}
         />
@@ -316,7 +371,7 @@ export default function AdminKitchenPage() {
           </Tabs.ListContainer>
         </Tabs>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Input
             type="date"
             variant="secondary"
@@ -325,6 +380,15 @@ export default function AdminKitchenPage() {
             aria-label="Kitchen shift date"
             className="text-xs h-9"
           />
+          <Button
+            size="sm"
+            variant="primary"
+            className="bg-success text-white hover:opacity-90"
+            onPress={() => openStockInModal()}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>+ Stock IN</span>
+          </Button>
           <Button
             size="sm"
             variant="outline"
@@ -336,7 +400,7 @@ export default function AdminKitchenPage() {
           </Button>
           <Button
             size="sm"
-            variant="primary"
+            variant="outline"
             onPress={() => {
               setEditItem({
                 name: '',
@@ -394,12 +458,12 @@ export default function AdminKitchenPage() {
                 <Table.Content aria-label="Kitchen shift variance">
                   <Table.Header>
                     <Table.Column isRowHeader>Item & Pack</Table.Column>
-                    <Table.Column>Opening + In</Table.Column>
+                    <Table.Column>Prev Closing + IN</Table.Column>
                     <Table.Column>Algorithmic Left (POS)</Table.Column>
-                    <Table.Column>Physical Count (Truth)</Table.Column>
+                    <Table.Column>Closing Check (Physical)</Table.Column>
                     <Table.Column className="text-right">Double-Check Diff</Table.Column>
                     <Table.Column>Status</Table.Column>
-                    <Table.Column className="text-right">Update</Table.Column>
+                    <Table.Column className="text-right">Stock IN / Closing</Table.Column>
                   </Table.Header>
                   <Table.Body>
                     {filteredVariance.map((r) => {
@@ -563,14 +627,25 @@ export default function AdminKitchenPage() {
                           </Table.Cell>
 
                           <Table.Cell className="text-right whitespace-nowrap">
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              onPress={() => openPhysicalCountModal(r)}
-                            >
-                              <ClipboardCheck className="h-3.5 w-3.5 text-accent" />
-                              <span>Count</span>
-                            </Button>
+                            <div className="flex items-center justify-end gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="border-success/40 text-success"
+                                onPress={() => openStockInModal(r)}
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                                <span>IN</span>
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onPress={() => openPhysicalCountModal(r)}
+                              >
+                                <ClipboardCheck className="h-3.5 w-3.5 text-accent" />
+                                <span>Closing</span>
+                              </Button>
+                            </div>
                           </Table.Cell>
                         </Table.Row>
                       );
@@ -991,6 +1066,172 @@ export default function AdminKitchenPage() {
             </Button>
           </form>
         ) : null}
+      </AdminModal>
+
+      {/* Add Stock IN (Received Delivery) Modal */}
+      <AdminModal
+        isOpen={stockInModal}
+        onClose={() => setStockInModal(false)}
+        title="Add Stock IN (Received)"
+        subtitle="Adds newly arrived stock to Running Kitchen Stock, Master Stock & Purchase Ledger"
+      >
+        {(() => {
+          const selItem = catalog.find((c) => c.id === stockInItemId);
+          const selRow = varianceRows.find((v) => v.item.id === stockInItemId);
+          const usesPacks = selItem ? usesSealedOpenedMode(selItem.countingMode) : false;
+          const packSize = selItem && selItem.packSize > 0 ? selItem.packSize : 1;
+          const sQty = usesPacks ? Math.max(0, Number(stockInSealed || 0)) : 0;
+          const lQty = Math.max(0, Number(stockInLoose || 0));
+          const addedTotal = usesPacks
+            ? sQty * packSize + lQty
+            : lQty > 0
+              ? lQty
+              : sQty * packSize;
+          const curAvail = selRow?.availableQty ?? selRow?.openingQty ?? 0;
+          const newAvail = curAvail + addedTotal;
+
+          return (
+            <form onSubmit={saveStockIn} className="space-y-4">
+              <div className="space-y-1">
+                <Label className="text-xs font-medium">Kitchen Item</Label>
+                <select
+                  value={stockInItemId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setStockInItemId(nextId);
+                    const nextItem = catalog.find((c) => c.id === nextId);
+                    if (nextItem && usesSealedOpenedMode(nextItem.countingMode)) {
+                      setStockInSealed('1');
+                      setStockInLoose('0');
+                    } else {
+                      setStockInSealed('0');
+                      setStockInLoose('1');
+                    }
+                  }}
+                  aria-label="Stock IN kitchen item"
+                  className="w-full rounded-xl border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+                >
+                  {catalog
+                    .filter((c) => c.isActive)
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.iconEmoji} {c.name} ({c.unitLabel}
+                        {usesSealedOpenedMode(c.countingMode) && c.packSize > 1
+                          ? `, 1 ${c.containerLabel || 'pack'} = ${formatHumanUnitQty(c.packSize, c.unitLabel)}`
+                          : ''}
+                        )
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              {selItem && usesPacks ? (
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label className="text-xs font-medium">
+                      Sealed {(selItem.containerLabel || 'Packs').trim()} Received
+                    </Label>
+                    <Input
+                      type="number"
+                      step="1"
+                      min="0"
+                      variant="secondary"
+                      value={stockInSealed}
+                      onChange={(e) => setStockInSealed(e.target.value)}
+                      className="font-bold tabular-nums"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs font-medium">
+                      + Extra Loose ({selItem.unitLabel})
+                    </Label>
+                    <Input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      variant="secondary"
+                      value={stockInLoose}
+                      onChange={(e) => setStockInLoose(e.target.value)}
+                      className="font-bold tabular-nums"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">
+                    Quantity Received ({selItem?.unitLabel || 'pcs'})
+                  </Label>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    variant="secondary"
+                    value={stockInLoose}
+                    onChange={(e) => setStockInLoose(e.target.value)}
+                    className="font-bold tabular-nums"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">
+                    Rate per {usesPacks && packSize > 1 ? (selItem?.containerLabel || 'Pack').replace(/s$/, '') : selItem?.unitLabel || 'Unit'} (₹ optional)
+                  </Label>
+                  <Input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    variant="secondary"
+                    value={stockInRate}
+                    onChange={(e) => setStockInRate(e.target.value)}
+                    placeholder="Leave 0 if bill logged later"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">Supplier / Source</Label>
+                  <Input
+                    type="text"
+                    variant="secondary"
+                    value={stockInSupplier}
+                    onChange={(e) => setStockInSupplier(e.target.value)}
+                    placeholder="e.g. SHRI-AMRAPUR"
+                  />
+                </div>
+              </div>
+
+              {selItem ? (
+                <div className="rounded-xl border border-success/40 bg-success/10 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div>
+                    <p className="text-muted">Running Stock Preview</p>
+                    <p className="font-bold text-foreground tabular-nums">
+                      {formatHumanUnitQty(curAvail, selItem.unitLabel)} +{' '}
+                      <span className="text-success">
+                        {formatHumanUnitQty(addedTotal, selItem.unitLabel)}
+                      </span>{' '}
+                      = {formatHumanUnitQty(newAvail, selItem.unitLabel)}
+                    </p>
+                  </div>
+                  {usesPacks && packSize > 1 && (
+                    <Chip size="sm" variant="soft" color="success">
+                      {formatSealedAndOpenedBreakdown(selItem, newAvail).primaryLabel}
+                    </Chip>
+                  )}
+                </div>
+              ) : null}
+
+              <Button
+                type="submit"
+                variant="primary"
+                className="bg-success text-white"
+                fullWidth
+                isDisabled={savingStockIn || addedTotal <= 0}
+              >
+                {savingStockIn ? 'Adding Stock IN...' : 'Add to Kitchen Stock IN'}
+              </Button>
+            </form>
+          );
+        })()}
       </AdminModal>
     </div>
   );

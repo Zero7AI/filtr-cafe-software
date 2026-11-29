@@ -1,10 +1,13 @@
 package com.example.domain.kitchen
 
+import com.example.data.entity.InventoryItemEntity
 import com.example.data.entity.KitchenInventoryEntryEntity
 import com.example.data.entity.KitchenInventoryItemEntity
 import com.example.data.entity.KitchenInventoryShiftEntity
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -109,7 +112,22 @@ data class KitchenVarianceRow(
     val wastageQty: Double,
     val wastageReason: String,
     val consumedQty: Double?,
-    val latestStatus: KitchenStockStatus
+    val latestStatus: KitchenStockStatus,
+    val carryoverFromDate: String? = null,
+    val openingSealedQty: Int = 0,
+    val openingOpenedQty: Int = 0,
+    val openingOpenedRemainingQty: Double = 0.0,
+    val purchasedInQty: Double = 0.0,
+    val purchasedInPacks: Double = 0.0,
+    val availableQty: Double? = null,
+    val closingSealedQty: Int? = null,
+    val closingOpenedQty: Int? = null,
+    val closingOpenedRemainingQty: Double? = null,
+    val posExpectedUsed: Double? = null,
+    val posExpectedPacks: Double? = null,
+    val algoRemainingQty: Double? = null,
+    val doubleCheckDiff: Double? = null,
+    val diffSeverity: String = "NONE"
 )
 
 object KitchenInventoryCalculator {
@@ -206,10 +224,154 @@ object KitchenInventoryCalculator {
         )
     }
 
+    private val KITCHEN_TO_MASTER_ALIASES: List<Pair<Regex, String>> = listOf(
+        Regex("\\buht\\s*milk(\\s*tetrapak)?\\b", RegexOption.IGNORE_CASE) to "milk (nandini gold)",
+        Regex("\\bcoffee\\s*packets?\\b", RegexOption.IGNORE_CASE) to "roasted coffee beans",
+        Regex("\\bmelted\\s*cheese\\s*sauce\\b", RegexOption.IGNORE_CASE) to "cheese sauce / dip",
+        Regex("\\bthousand\\s*island\\s*sauce\\b", RegexOption.IGNORE_CASE) to "veeba thousand island dressing 1kg",
+        Regex("\\bhot\\s*cups?\\b", RegexOption.IGNORE_CASE) to "hot paper cup 8oz",
+        Regex("\\bcold\\s*cups?\\b", RegexOption.IGNORE_CASE) to "drink packaging (350ml cup+lid+straw+tissue)",
+        Regex("\\bsandwich\\s*box(es)?\\b", RegexOption.IGNORE_CASE) to "sandwich paper wrap / box",
+        Regex("\\bfries\\s*box(es)?\\b", RegexOption.IGNORE_CASE) to "fries pouch / box",
+        Regex("\\bperi\\s*[-]?\\s*peri\\s*masala\\b", RegexOption.IGNORE_CASE) to "peri peri seasoning",
+        Regex("\\bhazelnut\\s*monin(\\s*syrup)?\\b", RegexOption.IGNORE_CASE) to "monin hazelnut syrup",
+        Regex("\\bvanilla\\s*monin(\\s*syrup)?\\b", RegexOption.IGNORE_CASE) to "monin vanilla syrup",
+        Regex("\\bcaramel\\s*monin(\\s*syrup)?\\b", RegexOption.IGNORE_CASE) to "monin caramel syrup",
+        Regex("^ice$", RegexOption.IGNORE_CASE) to "ice cubes",
+        Regex("^paneer$", RegexOption.IGNORE_CASE) to "fresh paneer",
+        Regex("^bread$", RegexOption.IGNORE_CASE) to "sandwich bread",
+        Regex("^butter$", RegexOption.IGNORE_CASE) to "butter (nutralite)",
+        Regex("\\boil\\s*packets?\\b", RegexOption.IGNORE_CASE) to "sunflower oil",
+        Regex("^ice\\s*cream$", RegexOption.IGNORE_CASE) to "vanilla base ice cream",
+        Regex("\\bwhipped\\s*cream\\b", RegexOption.IGNORE_CASE) to "whipping cream",
+        Regex("^cranberry\\s*juice$", RegexOption.IGNORE_CASE) to "cranberry juice / drink",
+        Regex("^lemon\\s*ice\\s*tea$", RegexOption.IGNORE_CASE) to "lemon iced tea sachet"
+    )
+
+    fun matchKitchenNameToMasterCatalog(
+        kitchenItemName: String,
+        masterItems: List<InventoryItemEntity>
+    ): InventoryItemEntity? {
+        val clean = kitchenItemName.trim()
+        if (clean.isBlank() || masterItems.isEmpty()) return null
+        masterItems.firstOrNull { it.name.trim().equals(clean, ignoreCase = true) }?.let { return it }
+        masterItems.firstOrNull {
+            val m = it.name.trim()
+            m.contains(clean, ignoreCase = true) || clean.contains(m, ignoreCase = true)
+        }?.let { return it }
+        for ((pattern, targetName) in KITCHEN_TO_MASTER_ALIASES) {
+            if (pattern.containsMatchIn(clean)) {
+                masterItems.firstOrNull { it.name.trim().equals(targetName, ignoreCase = true) }
+                    ?.let { return it }
+            }
+        }
+        return null
+    }
+
+    fun convertQtyToTargetUnit(qty: Double, fromUnitRaw: String, toUnitRaw: String): Double {
+        val fromU = fromUnitRaw.trim().lowercase(Locale.US)
+        val toU = toUnitRaw.trim().lowercase(Locale.US)
+        if (fromU.isBlank() || toU.isBlank() || fromU == toU) return roundTo2Decimals(qty)
+        if (fromU == "kg" && toU == "g") return roundTo2Decimals(qty * 1000.0)
+        if (fromU == "g" && toU == "kg") return roundTo2Decimals(qty / 1000.0)
+        if (fromU == "l" && toU == "ml") return roundTo2Decimals(qty * 1000.0)
+        if (fromU == "ml" && toU == "l") return roundTo2Decimals(qty / 1000.0)
+        return roundTo2Decimals(qty)
+    }
+
+    fun formatHumanUnitQty(qty: Double, unitLabel: String): String {
+        val safe = qty.coerceAtLeast(0.0)
+        val u = unitLabel.trim().ifBlank { "pcs" }
+        val lower = u.lowercase(Locale.US)
+        if (lower == "g" && safe >= 1000.0) return formatQty(roundTo2Decimals(safe / 1000.0), "kg")
+        if (lower == "ml" && safe >= 1000.0) return formatQty(roundTo2Decimals(safe / 1000.0), "L")
+        return formatQty(roundTo2Decimals(safe), u)
+    }
+
+    fun decomposeUsableToSealedOpened(
+        item: KitchenInventoryItemEntity,
+        totalUsableQty: Double
+    ): Triple<Int, Int, Double> {
+        val safeTotal = totalUsableQty.coerceAtLeast(0.0)
+        val mode = KitchenCountingMode.fromId(item.countingMode)
+        val safePack = if (item.packSize > 0.0) item.packSize else 1.0
+        if (!mode.usesSealedOpened || safePack <= 0.0) {
+            return Triple(0, 0, roundTo2Decimals(safeTotal))
+        }
+        if (mode == KitchenCountingMode.SEALED_AND_PERCENTAGE) {
+            val sealed = floor(safeTotal + 1e-6).toInt().coerceAtLeast(0)
+            val pctRem = roundTo2Decimals(((safeTotal - sealed) * 100.0).coerceIn(0.0, 100.0))
+            val openCount = if (pctRem > 0.5) 1 else 0
+            return Triple(sealed, openCount, pctRem)
+        }
+        val sealed = floor((safeTotal + 1e-6) / safePack).toInt().coerceAtLeast(0)
+        val openRem = roundTo2Decimals((safeTotal - sealed * safePack).coerceAtLeast(0.0))
+        val openCount = if (openRem > 0.01) 1 else 0
+        return Triple(sealed, openCount, openRem)
+    }
+
+    fun formatSealedAndOpenedBreakdown(
+        item: KitchenInventoryItemEntity,
+        totalUsableQty: Double,
+        explicitSealed: Int? = null,
+        explicitOpenedQty: Int? = null,
+        explicitOpenedRem: Double? = null
+    ): String {
+        val safeTotal = roundTo2Decimals(totalUsableQty.coerceAtLeast(0.0))
+        val mode = KitchenCountingMode.fromId(item.countingMode)
+        val safePack = if (item.packSize > 0.0) item.packSize else 1.0
+        val packWord = item.containerLabel.trim().ifBlank { "packs" }
+        if (mode.usesSealedOpened && safePack > 0.0) {
+            val (sealed, openedCount, openedRemaining) = if (explicitSealed != null) {
+                Triple(
+                    explicitSealed.coerceAtLeast(0),
+                    (explicitOpenedQty ?: 0).coerceAtLeast(0),
+                    roundTo2Decimals((explicitOpenedRem ?: 0.0).coerceAtLeast(0.0))
+                )
+            } else {
+                decomposeUsableToSealedOpened(item, safeTotal)
+            }
+            val openPart = if (openedCount > 0 && openedRemaining > 0.01) {
+                if (mode == KitchenCountingMode.SEALED_AND_PERCENTAGE) {
+                    " + $openedCount open (${formatQty(openedRemaining, "%")})"
+                } else {
+                    " + $openedCount open (${formatHumanUnitQty(openedRemaining, item.unitLabel)})"
+                }
+            } else ""
+            return "$sealed $packWord$openPart"
+        }
+        return formatHumanUnitQty(safeTotal, item.unitLabel)
+    }
+
+    fun computeDiffSeverity(
+        item: KitchenInventoryItemEntity,
+        diff: Double?,
+        availableQty: Double?
+    ): String {
+        if (diff == null) return "NONE"
+        val absDiff = abs(diff)
+        val u = item.unitLabel.trim().lowercase(Locale.US)
+        val unitTol = when (u) {
+            "g" -> 25.0
+            "ml" -> 150.0
+            "kg" -> 0.025
+            "l" -> 0.15
+            else -> 2.0
+        }
+        val avail = (availableQty ?: 0.0).coerceAtLeast(0.0)
+        val pct = if (avail > 0.0) (absDiff / avail) * 100.0 else 0.0
+        if (absDiff <= unitTol || (avail > 0.0 && pct <= 5.0)) return "OK"
+        if (pct <= 15.0 || absDiff <= unitTol * 3.0) return "WARNING"
+        return "HIGH"
+    }
+
     fun computeVarianceRows(
         items: List<KitchenInventoryItemEntity>,
         openingEntries: List<KitchenInventoryEntryEntity>,
-        closingEntries: List<KitchenInventoryEntryEntity>
+        closingEntries: List<KitchenInventoryEntryEntity>,
+        posUsageByKitchenId: Map<String, Double> = emptyMap(),
+        purchasedInByKitchenId: Map<String, Pair<Double, Double>> = emptyMap(),
+        carryoverFromDate: String? = null
     ): List<KitchenVarianceRow> {
         val openingByItem = openingEntries.associateBy { it.itemId }
         val closingByItem = closingEntries.associateBy { it.itemId }
@@ -217,21 +379,57 @@ object KitchenInventoryCalculator {
         return items.filter { it.isActive }.map { item ->
             val openEntry = openingByItem[item.id]
             val closeEntry = closingByItem[item.id]
-            val openQty = openEntry?.totalUsableQty
+            val mode = KitchenCountingMode.fromId(item.countingMode)
+            val openQty = openEntry?.let { entry ->
+                if (mode.usesSealedOpened &&
+                    entry.packSizeSnapshot > 0.0 &&
+                    item.packSize > 0.0 &&
+                    abs(entry.packSizeSnapshot - item.packSize) > 0.01
+                ) {
+                    calculateTotalUsableQty(
+                        countingMode = item.countingMode,
+                        packSize = item.packSize,
+                        sealedQty = entry.sealedQty,
+                        openedQty = entry.openedQty,
+                        openedRemainingQty = entry.openedRemainingQty
+                    )
+                } else {
+                    entry.totalUsableQty
+                }
+            }
+            val inPair = purchasedInByKitchenId[item.id]
+            val purchasedInQty = roundTo2Decimals((inPair?.first ?: 0.0).coerceAtLeast(0.0))
+            val purchasedInPacks = roundTo2Decimals((inPair?.second ?: 0.0).coerceAtLeast(0.0))
+            val availableQty = when {
+                openQty != null -> roundTo2Decimals(openQty + purchasedInQty)
+                purchasedInQty > 0.0 -> purchasedInQty
+                else -> null
+            }
             val closeQty = closeEntry?.totalUsableQty
             val waste = closeEntry?.wastageQty ?: 0.0
-            val consumed = if (openQty != null && closeQty != null) {
-                roundTo2Decimals((openQty - closeQty - waste).coerceAtLeast(0.0))
-            } else {
-                null
+            val consumed = if (availableQty != null && closeQty != null) {
+                roundTo2Decimals((availableQty - closeQty - waste).coerceAtLeast(0.0))
+            } else null
+
+            val posVal = posUsageByKitchenId[item.id]
+            val posExpectedUsed = posVal?.let { roundTo2Decimals(it) }
+            val posExpectedPacks = if (posExpectedUsed != null && mode.usesSealedOpened && item.packSize > 0.0) {
+                roundTo2Decimals(posExpectedUsed / item.packSize)
+            } else null
+
+            val algoRemainingQty = availableQty?.let {
+                roundTo2Decimals((it - (posExpectedUsed ?: 0.0)).coerceAtLeast(0.0))
             }
-            val latestQty = closeQty ?: openQty ?: item.minStockThreshold
-            val status = if (closeEntry != null) {
-                KitchenStockStatus.fromId(closeEntry.stockStatus)
-            } else if (openEntry != null) {
-                KitchenStockStatus.fromId(openEntry.stockStatus)
-            } else {
-                KitchenStockStatus.GREEN
+            val doubleCheckDiff = if (closeQty != null && algoRemainingQty != null) {
+                roundTo2Decimals(closeQty - algoRemainingQty)
+            } else null
+            val diffSeverity = computeDiffSeverity(item, doubleCheckDiff, availableQty)
+
+            val status = when {
+                closeEntry != null -> KitchenStockStatus.fromId(closeEntry.stockStatus)
+                algoRemainingQty != null -> evaluateStockStatus(algoRemainingQty, item.minStockThreshold)
+                openEntry != null -> KitchenStockStatus.fromId(openEntry.stockStatus)
+                else -> KitchenStockStatus.GREEN
             }
             KitchenVarianceRow(
                 item = item,
@@ -240,7 +438,22 @@ object KitchenInventoryCalculator {
                 wastageQty = roundTo2Decimals(waste),
                 wastageReason = closeEntry?.wastageReason.orEmpty(),
                 consumedQty = consumed,
-                latestStatus = status
+                latestStatus = status,
+                carryoverFromDate = carryoverFromDate,
+                openingSealedQty = openEntry?.sealedQty ?: 0,
+                openingOpenedQty = openEntry?.openedQty ?: 0,
+                openingOpenedRemainingQty = openEntry?.openedRemainingQty ?: 0.0,
+                purchasedInQty = purchasedInQty,
+                purchasedInPacks = purchasedInPacks,
+                availableQty = availableQty,
+                closingSealedQty = closeEntry?.sealedQty,
+                closingOpenedQty = closeEntry?.openedQty,
+                closingOpenedRemainingQty = closeEntry?.openedRemainingQty,
+                posExpectedUsed = posExpectedUsed,
+                posExpectedPacks = posExpectedPacks,
+                algoRemainingQty = algoRemainingQty,
+                doubleCheckDiff = doubleCheckDiff,
+                diffSeverity = diffSeverity
             )
         }
     }
@@ -330,7 +543,7 @@ object KitchenInventorySeedCatalog {
         item("nt_hot_cups", "Hot Cups", "☕", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 50.0, 200.0, 9),
         item("nt_cold_cups", "Cold Cups", "🥤", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 50.0, 200.0, 10),
         item("nt_cinnamon", "Cinnamon", "🪵", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_GRAMS, "g", "packets", 100.0, 100.0, 300.0, 11),
-        item("nt_condensed_milk", "Condensed Milk", "🥛", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_GRAMS, "g", "packets", 400.0, 800.0, 2000.0, 12),
+        item("nt_condensed_milk", "Condensed Milk", "🥛", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_GRAMS, "g", "packets", 210.0, 420.0, 1260.0, 12),
         item("nt_dustbin_bags", "Dustbin Bags", "🗑️", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 15.0, 50.0, 13),
         item("nt_bread", "Bread", "🍞", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 20.0, 60.0, 14),
         item("nt_coffee_packets", "Coffee Packets", "☕", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_GRAMS, "g", "packets", 1000.0, 1000.0, 3000.0, 15),
