@@ -961,8 +961,8 @@ class MainActivity : ComponentActivity() {
                         ) {
                             when (uiState.currentTab) {
                                 FiltrTab.BILLING -> {
-                                    val menuItems by viewModel.filteredMenuItems.collectAsStateWithLifecycle()
-                                    val allMenuItems by viewModel.menuItems.collectAsStateWithLifecycle()
+                                    val menuItems by viewModel.availableBillingFilteredItems.collectAsStateWithLifecycle()
+                                    val allMenuItems by viewModel.availableBillingAllItems.collectAsStateWithLifecycle()
                                     BillingScreen(
                                         state = uiState,
                                         menuItems = menuItems,
@@ -982,7 +982,7 @@ class MainActivity : ComponentActivity() {
                                 }
                                 FiltrTab.VOICE_ORDER -> {
                                     if (!isStaffMode) {
-                                        val allMenuItems by viewModel.menuItems.collectAsStateWithLifecycle()
+                                        val allMenuItems by viewModel.availableBillingAllItems.collectAsStateWithLifecycle()
                                         val voiceViewModel: VoiceOrderViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
                                         VoiceOrderScreen(
                                             viewModel = voiceViewModel,

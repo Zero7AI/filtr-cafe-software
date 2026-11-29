@@ -1300,11 +1300,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val isConnected = capabilities?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
         _uiState.update { it.copy(isNetworkAvailable = isConnected) }
 
-        // Global continuous sync between Room Menu Items and Voice Engine MenuCatalog
+        // Global continuous sync between Room Menu Items and Voice Engine MenuCatalog (available & active only)
         viewModelScope.launch {
-            menuItems.collect { items ->
-                if (items.isNotEmpty()) {
-                    com.example.voice.engine.MenuCatalog.syncWithRoomMenuItems(items)
+            activeMasterMenuItems.collect { items ->
+                val availableOnly = items.filter { it.isAvailable }
+                if (availableOnly.isNotEmpty()) {
+                    com.example.voice.engine.MenuCatalog.syncWithRoomMenuItems(availableOnly)
                 }
             }
         }
@@ -1523,6 +1524,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .filter { it.name.trim().lowercase() !in archivedSet }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val availableBillingAllItems: StateFlow<List<MenuItemEntity>> = activeMasterMenuItems
+        .map { items -> items.filter { it.isAvailable } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val archivedMenuItemEntities: StateFlow<List<MenuItemEntity>> = combine(
         menuItems,
         _uiState.map { it.archivedMenuItems }.distinctUntilChanged()
@@ -1566,6 +1571,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val availableBillingFilteredItems: StateFlow<List<MenuItemEntity>> = filteredMenuItems
+        .map { items -> items.filter { it.isAvailable } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private fun saveArchivedMenuItems(archived: List<String>) {
         val cleanList = archived.map { it.trim().lowercase() }.filter { it.isNotBlank() }.distinct()
@@ -1823,6 +1832,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Cart Operations
     fun addToCart(item: MenuItemEntity) {
         if (!ensureAppAllowed()) return
+        val archivedSet = _uiState.value.archivedMenuItems.map { it.trim().lowercase() }.toSet()
+        if (!item.isAvailable || item.name.trim().lowercase() in archivedSet) {
+            _uiState.update { it.copy(snackbarMessage = "'${item.name}' is currently disabled / unavailable") }
+            return
+        }
         _uiState.update { state ->
             val updatedMap = state.cartItems.toMutableMap()
             mergeIntoCart(updatedMap, item, 1)
