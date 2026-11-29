@@ -39,6 +39,7 @@ import com.example.domain.inventory.RawMaterialPriceTracker
 import com.example.domain.kds.KdsBaristaColorPalette
 import com.example.domain.kds.KdsQueueBuilder
 import com.example.domain.kitchen.KitchenCountingMode
+import com.example.domain.kitchen.KitchenInternalUsageEntry
 import com.example.domain.kitchen.KitchenInventoryCalculator
 import com.example.domain.kitchen.KitchenShiftType
 import com.example.data.entity.MenuItemEntity
@@ -2721,12 +2722,16 @@ class FiltrRepository(
         looseInQty: Double,
         ratePerPack: Double,
         supplierName: String,
-        staffName: String
+        staffName: String,
+        cartonsInQty: Int = 0
     ): Result<Double> {
         return try {
             val mode = KitchenCountingMode.fromId(item.countingMode)
             val safePack = if (item.packSize > 0.0) item.packSize else 1.0
-            val safeSealed = sealedInQty.coerceAtLeast(0)
+            val (cartonSize, _) = KitchenInventoryCalculator.resolveCartonSpec(item)
+            val safeCartons = cartonsInQty.coerceAtLeast(0)
+            val safeSealed = (if (safeCartons > 0 && cartonSize > 1) safeCartons * cartonSize else 0) +
+                sealedInQty.coerceAtLeast(0)
             val safeLoose = looseInQty.coerceAtLeast(0.0)
             val addedQty = if (mode.usesSealedOpened) {
                 (safeSealed * safePack) + safeLoose
@@ -2849,6 +2854,180 @@ class FiltrRepository(
             }
         }
         return Pair(anchorShift, latestByItem.values.toList())
+    }
+
+    suspend fun fetchCloudKitchenInternalUsage(dateKey: String): List<KitchenInternalUsageEntry>? {
+        if (!supabaseService.isInitialized) return null
+        val raw = supabaseService.fetchCloudKitchenInternalUsage(dateKey) ?: return null
+        if (!raw.startsWith("[")) return null
+        return parseInternalUsageJson(raw)
+    }
+
+    suspend fun saveCloudKitchenInternalUsage(
+        dateKey: String,
+        entries: List<KitchenInternalUsageEntry>
+    ) {
+        if (!supabaseService.isInitialized) return
+        try {
+            supabaseService.saveCloudKitchenInternalUsage(dateKey, serializeInternalUsageJson(entries))
+        } catch (e: Exception) {
+            Log.w(TAG, "saveCloudKitchenInternalUsage failed: ${e.message}")
+        }
+    }
+
+    fun parseInternalUsageJson(raw: String): List<KitchenInternalUsageEntry> {
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<KitchenInternalUsageEntry>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val id = o.optString("id", "")
+                val kId = o.optString("kitchenItemId", "")
+                if (id.isBlank() || kId.isBlank()) continue
+                list.add(
+                    KitchenInternalUsageEntry(
+                        id = id,
+                        dateKey = o.optString("dateKey", ""),
+                        timestamp = o.optLong("timestamp", 0L),
+                        category = o.optString("category", "STAFF"),
+                        sourceType = o.optString("sourceType", "INGREDIENT"),
+                        menuItemName = o.optString("menuItemName", ""),
+                        menuQty = o.optDouble("menuQty", 1.0),
+                        kitchenItemId = kId,
+                        kitchenItemName = o.optString("kitchenItemName", ""),
+                        quantity = o.optDouble("quantity", 0.0),
+                        unitLabel = o.optString("unitLabel", "pcs"),
+                        staffName = o.optString("staffName", ""),
+                        note = o.optString("note", "")
+                    )
+                )
+            }
+            list
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun serializeInternalUsageJson(entries: List<KitchenInternalUsageEntry>): String {
+        val arr = JSONArray()
+        for (e in entries) {
+            arr.put(JSONObject().apply {
+                put("id", e.id)
+                put("dateKey", e.dateKey)
+                put("timestamp", e.timestamp)
+                put("category", e.category)
+                put("sourceType", e.sourceType)
+                if (e.menuItemName.isNotBlank()) put("menuItemName", e.menuItemName)
+                put("menuQty", e.menuQty)
+                put("kitchenItemId", e.kitchenItemId)
+                put("kitchenItemName", e.kitchenItemName)
+                put("quantity", e.quantity)
+                put("unitLabel", e.unitLabel)
+                put("staffName", e.staffName)
+                put("note", e.note)
+            })
+        }
+        return arr.toString()
+    }
+
+    suspend fun createInternalUsageEntries(
+        dateKey: String,
+        category: String,
+        sourceType: String,
+        menuItem: MenuItemEntity?,
+        menuQty: Double,
+        kitchenItem: KitchenInventoryItemEntity?,
+        rawQuantity: Double,
+        staffName: String,
+        note: String,
+        activeKitchenItems: List<KitchenInventoryItemEntity>
+    ): Result<List<KitchenInternalUsageEntry>> {
+        val invDao = inventoryDao ?: return Result.failure(IllegalStateException("InventoryDao unavailable"))
+        val now = System.currentTimeMillis()
+        val masterItems = invDao.getAllInventoryItemsSnapshot()
+        val resultEntries = mutableListOf<KitchenInternalUsageEntry>()
+        val deductPairs = mutableListOf<Triple<InventoryItemEntity, Double, String>>()
+
+        if (sourceType == "MENU_ITEM" && menuItem != null) {
+            val qtyMult = menuQty.coerceAtLeast(1.0)
+            val usages = invDao.getUsageForMenuItem(menuItem.id)
+            if (usages.isEmpty()) {
+                return Result.failure(IllegalStateException("No recipe configured for ${menuItem.name}"))
+            }
+            for (ru in usages) {
+                val qtyUsed = (ru.quantityUsed * qtyMult).coerceAtLeast(0.0)
+                if (qtyUsed <= 0.0) continue
+                val master = masterItems.firstOrNull { it.id == ru.inventoryItemId }
+                val kItem = activeKitchenItems.firstOrNull { k ->
+                    if (master != null) {
+                        KitchenInventoryCalculator.matchKitchenNameToMasterCatalog(k.name, masterItems)?.id == master.id
+                    } else {
+                        k.name.trim().equals(ru.inventoryItemName.trim(), ignoreCase = true)
+                    }
+                }
+                if (kItem != null) {
+                    val kQty = KitchenInventoryCalculator.convertQtyToTargetUnit(qtyUsed, ru.unit, kItem.unitLabel)
+                    resultEntries.add(
+                        KitchenInternalUsageEntry(
+                            id = "int_${now}_${resultEntries.size}",
+                            dateKey = dateKey,
+                            timestamp = now,
+                            category = category,
+                            sourceType = "MENU_ITEM",
+                            menuItemName = menuItem.name,
+                            menuQty = qtyMult,
+                            kitchenItemId = kItem.id,
+                            kitchenItemName = kItem.name,
+                            quantity = KitchenInventoryCalculator.roundTo2Decimals(kQty),
+                            unitLabel = kItem.unitLabel,
+                            staffName = staffName,
+                            note = note
+                        )
+                    )
+                }
+                if (master != null) {
+                    deductPairs.add(Triple(master, qtyUsed, ru.unit))
+                }
+            }
+        } else if (kitchenItem != null && rawQuantity > 0.0) {
+            resultEntries.add(
+                KitchenInternalUsageEntry(
+                    id = "int_${now}_0",
+                    dateKey = dateKey,
+                    timestamp = now,
+                    category = category,
+                    sourceType = "INGREDIENT",
+                    kitchenItemId = kitchenItem.id,
+                    kitchenItemName = kitchenItem.name,
+                    quantity = KitchenInventoryCalculator.roundTo2Decimals(rawQuantity),
+                    unitLabel = kitchenItem.unitLabel,
+                    staffName = staffName,
+                    note = note
+                )
+            )
+            val master = KitchenInventoryCalculator.matchKitchenNameToMasterCatalog(kitchenItem.name, masterItems)
+            if (master != null) {
+                deductPairs.add(Triple(master, rawQuantity, kitchenItem.unitLabel))
+            }
+        }
+
+        if (resultEntries.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Could not match any kitchen ingredient"))
+        }
+
+        for ((master, qty, unit) in deductPairs) {
+            if (master.currentStock <= 0.0) continue
+            val (packs, _) = calculatePacksAndCost(qty, unit, master)
+            if (packs > 0.0) {
+                val nextStock = kotlin.math.round((master.currentStock - packs).coerceAtLeast(0.0) * 10000.0) / 10000.0
+                invDao.updateStock(master.id, nextStock)
+                if (supabaseService.isInitialized) {
+                    try { supabaseService.updateInventoryStock(master.id, nextStock) } catch (_: Exception) {}
+                }
+            }
+        }
+
+        return Result.success(resultEntries)
     }
 
     private suspend fun syncKitchenCatalogToCloud() {

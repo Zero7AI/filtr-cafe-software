@@ -105,6 +105,22 @@ data class KitchenReorderRecommendation(
     val orderStatusLabel: String
 )
 
+data class KitchenInternalUsageEntry(
+    val id: String,
+    val dateKey: String,
+    val timestamp: Long,
+    val category: String, // STAFF, TESTING, SAMPLE, WASTAGE
+    val sourceType: String, // MENU_ITEM or INGREDIENT
+    val menuItemName: String = "",
+    val menuQty: Double = 1.0,
+    val kitchenItemId: String,
+    val kitchenItemName: String,
+    val quantity: Double,
+    val unitLabel: String,
+    val staffName: String = "",
+    val note: String = ""
+)
+
 data class KitchenVarianceRow(
     val item: KitchenInventoryItemEntity,
     val openingQty: Double?,
@@ -114,6 +130,8 @@ data class KitchenVarianceRow(
     val consumedQty: Double?,
     val latestStatus: KitchenStockStatus,
     val carryoverFromDate: String? = null,
+    val cartonSize: Int = 0,
+    val cartonLabel: String = "cartons",
     val openingSealedQty: Int = 0,
     val openingOpenedQty: Int = 0,
     val openingOpenedRemainingQty: Double = 0.0,
@@ -125,7 +143,10 @@ data class KitchenVarianceRow(
     val closingOpenedRemainingQty: Double? = null,
     val posExpectedUsed: Double? = null,
     val posExpectedPacks: Double? = null,
+    val internalUsedQty: Double = 0.0,
     val algoRemainingQty: Double? = null,
+    val presentStockQty: Double? = null,
+    val presentStockSource: String = "UNSET",
     val doubleCheckDiff: Double? = null,
     val diffSeverity: String = "NONE"
 )
@@ -365,13 +386,80 @@ object KitchenInventoryCalculator {
         return "HIGH"
     }
 
+    fun resolveCartonSpec(item: KitchenInventoryItemEntity): Pair<Int, String> {
+        val byId = when (item.id) {
+            "custom_out_milk" -> 12 to "cartons"
+            "df_french_fries" -> 4 to "cartons"
+            "nt_condensed_milk" -> 24 to "cartons"
+            "df_whipped_cream" -> 12 to "cartons"
+            "nt_cranberry_juice" -> 12 to "cartons"
+            else -> null
+        }
+        if (byId != null) return byId
+        val n = item.name.lowercase(Locale.US)
+        return when {
+            Regex("\\buht\\s*milk|\\bnandini\\b.*\\bmilk\\b|\\bmilk\\s*tetrapak", RegexOption.IGNORE_CASE).containsMatchIn(n) ->
+                12 to "cartons"
+            n.contains("french fries") -> 4 to "cartons"
+            n.contains("condensed milk") -> 24 to "cartons"
+            n.contains("whipped cream") || n.contains("whipping cream") -> 12 to "cartons"
+            n.contains("cranberry juice") -> 12 to "cartons"
+            n.contains("water bottle") -> 24 to "cases"
+            else -> 0 to "cartons"
+        }
+    }
+
+    fun formatThreeTierRelation(item: KitchenInventoryItemEntity): String {
+        val mode = KitchenCountingMode.fromId(item.countingMode)
+        val (cartonSize, cartonLabel) = resolveCartonSpec(item)
+        val packWord = item.containerLabel.trim().removeSuffix("s").ifBlank { "pack" }
+        val cWord = cartonLabel.removeSuffix("s").ifBlank { "carton" }
+        val parts = mutableListOf<String>()
+        if (cartonSize > 1 && mode.usesSealedOpened) {
+            parts.add("1 $cWord = $cartonSize ${item.containerLabel.ifBlank { "packs" }}")
+        }
+        if (mode.usesSealedOpened && item.packSize > 1.0) {
+            parts.add("1 $packWord = ${formatHumanUnitQty(item.packSize, item.unitLabel)}")
+        } else {
+            parts.add("Unit: ${item.unitLabel}")
+        }
+        return parts.joinToString(" • ")
+    }
+
+    fun formatCartonPackSummary(
+        item: KitchenInventoryItemEntity,
+        totalUsableQty: Double,
+        explicitSealed: Int? = null,
+        explicitOpenedQty: Int? = null,
+        explicitOpenedRem: Double? = null
+    ): String {
+        val base = formatSealedAndOpenedBreakdown(
+            item = item,
+            totalUsableQty = totalUsableQty,
+            explicitSealed = explicitSealed,
+            explicitOpenedQty = explicitOpenedQty,
+            explicitOpenedRem = explicitOpenedRem
+        )
+        val (cartonSize, cartonLabel) = resolveCartonSpec(item)
+        val mode = KitchenCountingMode.fromId(item.countingMode)
+        if (!mode.usesSealedOpened || cartonSize <= 1) return base
+        val sealed = explicitSealed ?: decomposeUsableToSealedOpened(item, totalUsableQty).first
+        if (sealed < cartonSize) return base
+        val cartons = sealed / cartonSize
+        val loose = sealed % cartonSize
+        val packWord = item.containerLabel.trim().ifBlank { "packs" }
+        val cPart = if (loose > 0) "$cartons $cartonLabel + $loose $packWord" else "$cartons $cartonLabel"
+        return "$base ($cPart)"
+    }
+
     fun computeVarianceRows(
         items: List<KitchenInventoryItemEntity>,
         openingEntries: List<KitchenInventoryEntryEntity>,
         closingEntries: List<KitchenInventoryEntryEntity>,
         posUsageByKitchenId: Map<String, Double> = emptyMap(),
         purchasedInByKitchenId: Map<String, Pair<Double, Double>> = emptyMap(),
-        carryoverFromDate: String? = null
+        carryoverFromDate: String? = null,
+        internalUsageByKitchenId: Map<String, Double> = emptyMap()
     ): List<KitchenVarianceRow> {
         val openingByItem = openingEntries.associateBy { it.itemId }
         val closingByItem = closingEntries.associateBy { it.itemId }
@@ -380,6 +468,7 @@ object KitchenInventoryCalculator {
             val openEntry = openingByItem[item.id]
             val closeEntry = closingByItem[item.id]
             val mode = KitchenCountingMode.fromId(item.countingMode)
+            val (cartonSize, cartonLabel) = resolveCartonSpec(item)
             val openQty = openEntry?.let { entry ->
                 if (mode.usesSealedOpened &&
                     entry.packSizeSnapshot > 0.0 &&
@@ -407,6 +496,8 @@ object KitchenInventoryCalculator {
             }
             val closeQty = closeEntry?.totalUsableQty
             val waste = closeEntry?.wastageQty ?: 0.0
+            val internalOnly = (internalUsageByKitchenId[item.id] ?: 0.0).coerceAtLeast(0.0)
+            val internalUsedQty = roundTo2Decimals(internalOnly + waste)
             val consumed = if (availableQty != null && closeQty != null) {
                 roundTo2Decimals((availableQty - closeQty - waste).coerceAtLeast(0.0))
             } else null
@@ -418,7 +509,13 @@ object KitchenInventoryCalculator {
             } else null
 
             val algoRemainingQty = availableQty?.let {
-                roundTo2Decimals((it - (posExpectedUsed ?: 0.0)).coerceAtLeast(0.0))
+                roundTo2Decimals((it - (posExpectedUsed ?: 0.0) - internalUsedQty).coerceAtLeast(0.0))
+            }
+            val presentStockQty = closeQty ?: algoRemainingQty
+            val presentStockSource = when {
+                closeQty != null -> "VERIFIED"
+                algoRemainingQty != null -> "LIVE_ALGO"
+                else -> "UNSET"
             }
             val doubleCheckDiff = if (closeQty != null && algoRemainingQty != null) {
                 roundTo2Decimals(closeQty - algoRemainingQty)
@@ -440,6 +537,8 @@ object KitchenInventoryCalculator {
                 consumedQty = consumed,
                 latestStatus = status,
                 carryoverFromDate = carryoverFromDate,
+                cartonSize = cartonSize,
+                cartonLabel = cartonLabel,
                 openingSealedQty = openEntry?.sealedQty ?: 0,
                 openingOpenedQty = openEntry?.openedQty ?: 0,
                 openingOpenedRemainingQty = openEntry?.openedRemainingQty ?: 0.0,
@@ -451,7 +550,10 @@ object KitchenInventoryCalculator {
                 closingOpenedRemainingQty = closeEntry?.openedRemainingQty,
                 posExpectedUsed = posExpectedUsed,
                 posExpectedPacks = posExpectedPacks,
+                internalUsedQty = internalUsedQty,
                 algoRemainingQty = algoRemainingQty,
+                presentStockQty = presentStockQty,
+                presentStockSource = presentStockSource,
                 doubleCheckDiff = doubleCheckDiff,
                 diffSeverity = diffSeverity
             )

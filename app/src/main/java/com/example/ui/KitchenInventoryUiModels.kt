@@ -3,6 +3,7 @@ package com.example.ui
 import com.example.data.entity.KitchenInventoryEntryEntity
 import com.example.data.entity.KitchenInventoryItemEntity
 import com.example.data.entity.KitchenInventoryShiftEntity
+import com.example.domain.kitchen.KitchenInternalUsageEntry
 import com.example.domain.kitchen.KitchenReorderRecommendation
 import com.example.domain.kitchen.KitchenSection
 import com.example.domain.kitchen.KitchenShiftType
@@ -36,7 +37,9 @@ data class KitchenInventoryDashboardSummary(
     val reorderList: List<KitchenReorderRecommendation>,
     val varianceRows: List<KitchenVarianceRow>,
     val carryoverFromDate: String? = null,
-    val stockInCountToday: Int = 0
+    val stockInCountToday: Int = 0,
+    val internalUsageCountToday: Int = 0,
+    val internalEntriesToday: List<KitchenInternalUsageEntry> = emptyList()
 ) {
     val activeShiftProgressPercent: Int
         get() {

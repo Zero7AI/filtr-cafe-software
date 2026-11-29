@@ -61,6 +61,7 @@ import com.example.domain.kds.KdsBaristaColorPalette
 import com.example.domain.kds.KdsQueueBuilder
 import com.example.domain.kds.KdsQueueUnitItem
 import com.example.domain.kitchen.KitchenCountingMode
+import com.example.domain.kitchen.KitchenInternalUsageEntry
 import com.example.domain.kitchen.KitchenInventoryCalculator
 import com.example.domain.kitchen.KitchenSection
 import com.example.domain.kitchen.KitchenShiftType
@@ -585,6 +586,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .flatMapLatest { dateKey -> repository.getKitchenEntriesForDate(dateKey) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private val _kitchenInternalEntries = MutableStateFlow<List<KitchenInternalUsageEntry>>(emptyList())
+
+    private fun loadInternalEntriesFromPrefs(dateKey: String): List<KitchenInternalUsageEntry> {
+        val raw = prefs.getString("kitchen_internal_$dateKey", null) ?: return emptyList()
+        return repository.parseInternalUsageJson(raw)
+    }
+
+    private fun saveInternalEntriesToPrefs(dateKey: String, entries: List<KitchenInternalUsageEntry>) {
+        prefs.edit().putString("kitchen_internal_$dateKey", repository.serializeInternalUsageJson(entries)).apply()
+    }
+
     private data class KitchenBaseInputs(
         val dateKey: String,
         val activeItems: List<KitchenInventoryItemEntity>,
@@ -599,6 +611,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val invItems: List<InventoryItemEntity>,
         val invOrders: List<InventoryOrderWithItems>,
         val invUsages: List<InventoryUsageEntity>
+    )
+
+    private data class KitchenExtraInputs(
+        val internalEntries: List<KitchenInternalUsageEntry>,
+        val staffName: String
     )
 
     private fun dayBoundsMs(dateKey: String): Pair<Long, Long> {
@@ -639,12 +656,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ) { allEntries, orders, invItems, invOrders, invUsages ->
             KitchenLiveInputs(allEntries, orders, invItems, invOrders, invUsages)
         },
-        _uiState.map { it.operatorName.ifBlank { it.currentRole } }.distinctUntilChanged()
-    ) { base, live, staffName ->
+        combine(
+            _kitchenInternalEntries,
+            _uiState.map { it.operatorName.ifBlank { it.currentRole } }.distinctUntilChanged()
+        ) { internalEntries, staffName ->
+            KitchenExtraInputs(internalEntries, staffName)
+        }
+    ) { base, live, extra ->
         val dateKey = base.dateKey
         val activeItems = base.activeItems
         val shiftsToday = base.shiftsToday
         val entriesToday = base.entriesToday
+        val staffName = extra.staffName
+        val dayInternalEntries = extra.internalEntries.ifEmpty { loadInternalEntriesFromPrefs(dateKey) }
+            .filter { it.dateKey == dateKey }
 
         val openingShift = shiftsToday.firstOrNull { it.shiftType == KitchenShiftType.OPENING.id }
         val closingShift = shiftsToday.firstOrNull { it.shiftType == KitchenShiftType.CLOSING.id }
@@ -702,6 +727,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         // Stock IN (Purchase Orders + Kitchen Stock IN logged in dateKey)
+        val cartonBillUnits = setOf("carton", "cartons", "crate", "crates")
         val packBillUnits = setOf(
             "pack", "packs", "pkt", "pkts", "packet", "packets", "box", "boxes",
             "case", "cases", "tin", "tins", "can", "cans", "bottle", "bottles", "jar", "jars"
@@ -726,9 +752,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val uLower = line.unit.trim().lowercase(Locale.US)
                 val kUnitLower = matchedKitchen.unitLabel.trim().lowercase(Locale.US)
                 val safePack = if (matchedKitchen.packSize > 0.0) matchedKitchen.packSize else 1.0
+                val (cartonSize, _) = KitchenInventoryCalculator.resolveCartonSpec(matchedKitchen)
                 val addedQty: Double
                 val addedPacks: Double
-                if (uLower in packBillUnits && safePack > 1.0) {
+                if (uLower in cartonBillUnits && cartonSize > 1) {
+                    addedPacks = rawQty * cartonSize
+                    addedQty = addedPacks * safePack
+                } else if (uLower in packBillUnits && safePack > 1.0) {
                     addedPacks = rawQty
                     addedQty = rawQty * safePack
                 } else if (uLower != kUnitLower) {
@@ -744,6 +774,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        val internalUsageByKitchenId = mutableMapOf<String, Double>()
+        for (ie in dayInternalEntries) {
+            internalUsageByKitchenId[ie.kitchenItemId] =
+                (internalUsageByKitchenId[ie.kitchenItemId] ?: 0.0) + ie.quantity.coerceAtLeast(0.0)
+        }
+
         val activeIds = activeItems.map { it.id }.toSet()
         val openingByItem = openingEntries.filter { it.itemId in activeIds }.associateBy { it.itemId }
         val closingByItem = closingEntries.filter { it.itemId in activeIds }.associateBy { it.itemId }
@@ -754,7 +790,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             closingEntries = closingEntries,
             posUsageByKitchenId = posUsageByKitchenId,
             purchasedInByKitchenId = purchasedInByKitchenId,
-            carryoverFromDate = carryoverFromDate
+            carryoverFromDate = carryoverFromDate,
+            internalUsageByKitchenId = internalUsageByKitchenId
         )
         val varianceById = varianceRows.associateBy { it.item.id }
 
@@ -805,7 +842,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             reorderList = reorderList,
             varianceRows = varianceRows,
             carryoverFromDate = carryoverFromDate,
-            stockInCountToday = stockInCountToday
+            stockInCountToday = stockInCountToday,
+            internalUsageCountToday = dayInternalEntries.size,
+            internalEntriesToday = dayInternalEntries.sortedByDescending { it.timestamp }
         )
     }.stateIn(
         viewModelScope,
@@ -5071,9 +5110,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshKitchenInventory() {
         refreshDateKeyIfNeeded()
         val key = _activeDateKey.value
+        _kitchenInternalEntries.value = loadInternalEntriesFromPrefs(key)
         viewModelScope.launch(Dispatchers.IO) {
             repository.reconcileKitchenInventoryFromCloud(key)
             refreshPreviousClosingReferenceInternal(key)
+            val cloudInternal = repository.fetchCloudKitchenInternalUsage(key)
+            if (cloudInternal != null) {
+                saveInternalEntriesToPrefs(key, cloudInternal)
+                _kitchenInternalEntries.value = cloudInternal
+            }
         }
     }
 
@@ -5082,7 +5127,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         sealedInQty: Int,
         looseInQty: Double,
         ratePerPack: Double,
-        supplierName: String
+        supplierName: String,
+        cartonsInQty: Int = 0
     ) {
         if (!ensureAppAllowed()) return
         refreshDateKeyIfNeeded()
@@ -5096,7 +5142,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 looseInQty = looseInQty,
                 ratePerPack = ratePerPack,
                 supplierName = supplierName,
-                staffName = operator
+                staffName = operator,
+                cartonsInQty = cartonsInQty
             )
             res.onSuccess { added ->
                 _uiState.update {
@@ -5109,6 +5156,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(snackbarMessage = err.message ?: "Failed to record stock IN")
                 }
             }
+        }
+    }
+
+    fun recordKitchenInternalUsage(
+        category: String,
+        sourceType: String,
+        menuItem: MenuItemEntity?,
+        menuQty: Double,
+        kitchenItem: KitchenInventoryItemEntity?,
+        rawQuantity: Double,
+        note: String
+    ) {
+        if (!ensureAppAllowed()) return
+        refreshDateKeyIfNeeded()
+        val dateKey = _activeDateKey.value
+        val operator = _uiState.value.operatorName.ifBlank { _uiState.value.currentRole }
+        val activeItems = kitchenActiveItems.value
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = repository.createInternalUsageEntries(
+                dateKey = dateKey,
+                category = category,
+                sourceType = sourceType,
+                menuItem = menuItem,
+                menuQty = menuQty,
+                kitchenItem = kitchenItem,
+                rawQuantity = rawQuantity,
+                staffName = operator,
+                note = note,
+                activeKitchenItems = activeItems
+            )
+            res.onSuccess { created ->
+                val current = loadInternalEntriesFromPrefs(dateKey)
+                val updated = created + current
+                saveInternalEntriesToPrefs(dateKey, updated)
+                _kitchenInternalEntries.value = updated
+                repository.saveCloudKitchenInternalUsage(dateKey, updated)
+                _uiState.update {
+                    it.copy(snackbarMessage = "Logged ${category.lowercase(Locale.US)} usage (${created.size} item${if (created.size == 1) "" else "s"})")
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(snackbarMessage = err.message ?: "Failed to log internal usage")
+                }
+            }
+        }
+    }
+
+    fun deleteKitchenInternalUsage(entryId: String) {
+        if (!ensureAppAllowed()) return
+        val dateKey = _activeDateKey.value
+        viewModelScope.launch(Dispatchers.IO) {
+            val current = loadInternalEntriesFromPrefs(dateKey)
+            val updated = current.filterNot { it.id == entryId }
+            saveInternalEntriesToPrefs(dateKey, updated)
+            _kitchenInternalEntries.value = updated
+            repository.saveCloudKitchenInternalUsage(dateKey, updated)
+            _uiState.update { it.copy(snackbarMessage = "Removed internal usage entry") }
         }
     }
 

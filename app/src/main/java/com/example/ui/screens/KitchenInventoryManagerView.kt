@@ -25,6 +25,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
@@ -32,6 +33,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -87,7 +89,9 @@ fun KitchenInventoryManagerView(
         targetLevel: Double,
         isActive: Boolean
     ) -> Unit,
-    onOpenStockIn: (preselectItemId: String?) -> Unit = {}
+    onOpenStockIn: (preselectItemId: String?) -> Unit = {},
+    onOpenInternalUsage: () -> Unit = {},
+    onDeleteInternalEntry: (String) -> Unit = {}
 ) {
     var selectedTab by remember { mutableStateOf(ManagerKitchenTab.COMPARISON) }
     var searchQuery by remember { mutableStateOf("") }
@@ -143,7 +147,8 @@ fun KitchenInventoryManagerView(
                     onSearchChanged = { searchQuery = it },
                     sectionFilter = sectionFilter,
                     onSectionFilterChanged = { sectionFilter = it },
-                    onOpenStockIn = onOpenStockIn
+                    onOpenStockIn = onOpenStockIn,
+                    onOpenInternalUsage = onOpenInternalUsage
                 )
             }
 
@@ -155,6 +160,8 @@ fun KitchenInventoryManagerView(
                 ManagerHistoryContent(
                     allShifts = allShifts,
                     allEntries = allEntries,
+                    internalEntriesToday = summary.internalEntriesToday,
+                    onDeleteInternalEntry = onDeleteInternalEntry,
                     onSelectShift = { inspectingShift = it }
                 )
             }
@@ -268,7 +275,8 @@ private fun ManagerComparisonContent(
     onSearchChanged: (String) -> Unit,
     sectionFilter: String,
     onSectionFilterChanged: (String) -> Unit,
-    onOpenStockIn: (preselectItemId: String?) -> Unit = {}
+    onOpenStockIn: (preselectItemId: String?) -> Unit = {},
+    onOpenInternalUsage: () -> Unit = {}
 ) {
     val filteredRows = remember(summary.varianceRows, searchQuery, sectionFilter) {
         summary.varianceRows.filter { row ->
@@ -303,7 +311,7 @@ private fun ManagerComparisonContent(
                             color = KitchenSky
                         )
                         Text(
-                            text = "${summary.stockInCountToday} Stock IN entries today",
+                            text = "${summary.stockInCountToday} Stock IN • ${summary.internalUsageCountToday} Self/Sample",
                             fontSize = 11.sp,
                             color = KitchenGreen,
                             fontWeight = FontWeight.SemiBold,
@@ -323,15 +331,30 @@ private fun ManagerComparisonContent(
         }
 
         item {
-            Button(
-                onClick = { onOpenStockIn(null) },
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = KitchenGreen),
-                modifier = Modifier.fillMaxWidth().height(44.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text("+ Add Stock IN (Received Delivery)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Button(
+                    onClick = { onOpenStockIn(null) },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = KitchenGreen),
+                    modifier = Modifier.weight(1f).height(44.dp)
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("+ Stock IN", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+                }
+                Button(
+                    onClick = onOpenInternalUsage,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = KitchenOrange),
+                    modifier = Modifier.weight(1f).height(44.dp)
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Self / Sample", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+                }
             }
         }
 
@@ -359,14 +382,20 @@ private fun ManagerComparisonContent(
                 "OK" -> KitchenGreen
                 else -> KitchenMuted
             }
-            val availLabel = row.availableQty?.let {
-                KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(row.item, it)
+            val openLabel = row.openingQty?.let {
+                KitchenInventoryCalculator.formatCartonPackSummary(
+                    row.item,
+                    it,
+                    row.openingSealedQty,
+                    row.openingOpenedQty,
+                    row.openingOpenedRemainingQty
+                )
             } ?: "—"
-            val algoLabel = row.algoRemainingQty?.let {
-                KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(row.item, it)
+            val presentLabel = row.presentStockQty?.let {
+                KitchenInventoryCalculator.formatCartonPackSummary(row.item, it)
             } ?: "—"
             val closeLabel = row.closingQty?.let {
-                KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(
+                KitchenInventoryCalculator.formatCartonPackSummary(
                     row.item,
                     it,
                     row.closingSealedQty,
@@ -374,6 +403,7 @@ private fun ManagerComparisonContent(
                     row.closingOpenedRemainingQty
                 )
             } ?: "Pending"
+            val relationLabel = KitchenInventoryCalculator.formatThreeTierRelation(row.item)
 
             Surface(
                 color = Color.White,
@@ -394,14 +424,11 @@ private fun ManagerComparisonContent(
                                 fontWeight = FontWeight.Bold,
                                 color = KitchenInk
                             )
-                            if (row.purchasedInQty > 0.0) {
-                                Text(
-                                    text = "+ Stock IN: ${KitchenInventoryCalculator.formatHumanUnitQty(row.purchasedInQty, row.item.unitLabel)}",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = KitchenGreen
-                                )
-                            }
+                            Text(
+                                text = relationLabel,
+                                fontSize = 10.sp,
+                                color = KitchenMuted
+                            )
                         }
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -435,75 +462,139 @@ private fun ManagerComparisonContent(
                             }
                         }
                     }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Avail (Carry+IN): $availLabel",
-                        fontSize = 12.sp,
-                        color = KitchenMuted
-                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    // Row 1: Opening (Carry) | Stock IN (+) | POS Sold (-)
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            text = "Algo (POS): $algoLabel",
-                            fontSize = 12.sp,
-                            color = KitchenSky,
-                            fontWeight = FontWeight.Bold,
+                        LedgerMiniCell(
+                            label = "Opening",
+                            value = openLabel,
+                            valueColor = KitchenInk,
                             modifier = Modifier.weight(1f)
                         )
-                        Text(
-                            text = "Closing: $closeLabel",
-                            fontSize = 12.sp,
-                            color = KitchenInk,
-                            fontWeight = FontWeight.SemiBold,
+                        LedgerMiniCell(
+                            label = "Stock IN (+)",
+                            value = if (row.purchasedInQty > 0.0) {
+                                "+${KitchenInventoryCalculator.formatHumanUnitQty(row.purchasedInQty, row.item.unitLabel)}"
+                            } else "—",
+                            valueColor = if (row.purchasedInQty > 0.0) KitchenGreen else KitchenMuted,
+                            modifier = Modifier.weight(1f)
+                        )
+                        LedgerMiniCell(
+                            label = "POS Sold (−)",
+                            value = row.posExpectedUsed?.let {
+                                "−${KitchenInventoryCalculator.formatHumanUnitQty(it, row.item.unitLabel)}"
+                            } ?: "0",
+                            valueColor = if ((row.posExpectedUsed ?: 0.0) > 0.0) Color(0xFF7C3AED) else KitchenMuted,
                             modifier = Modifier.weight(1f)
                         )
                     }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    // Row 2: Self/Sample (-) | Present Stock | Closing Check
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text(
-                            text = row.posExpectedUsed?.let {
-                                "POS Sold: −${KitchenInventoryCalculator.formatHumanUnitQty(it, row.item.unitLabel)}"
-                            } ?: "No POS orders yet",
-                            fontSize = 11.sp,
-                            color = KitchenMuted
+                        LedgerMiniCell(
+                            label = "Self/Sample (−)",
+                            value = if (row.internalUsedQty > 0.0) {
+                                "−${KitchenInventoryCalculator.formatHumanUnitQty(row.internalUsedQty, row.item.unitLabel)}"
+                            } else "0",
+                            valueColor = if (row.internalUsedQty > 0.0) KitchenOrange else KitchenMuted,
+                            modifier = Modifier.weight(1f)
                         )
-                        if (row.doubleCheckDiff != null) {
-                            val diffVal = row.doubleCheckDiff
-                            val diffStr = if (kotlin.math.abs(diffVal) < 0.01) {
-                                "Exact ✓"
-                            } else {
-                                "${if (diffVal > 0) "+" else "−"}${KitchenInventoryCalculator.formatHumanUnitQty(kotlin.math.abs(diffVal), row.item.unitLabel)}"
-                            }
-                            Surface(
-                                color = diffColor.copy(alpha = 0.14f),
-                                shape = RoundedCornerShape(6.dp)
-                            ) {
+                        LedgerMiniCell(
+                            label = "Present [${row.presentStockSource}]",
+                            value = presentLabel,
+                            valueColor = if (row.presentStockSource == "VERIFIED") KitchenGreen else KitchenSky,
+                            modifier = Modifier.weight(1f)
+                        )
+                        LedgerMiniCell(
+                            label = "Closing",
+                            value = closeLabel,
+                            valueColor = if (row.closingQty != null) KitchenInk else KitchenMuted,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (row.doubleCheckDiff != null || row.wastageQty > 0.0) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (row.wastageQty > 0.0) {
                                 Text(
-                                    text = "Diff: $diffStr",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = diffColor,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    text = "Wastage: ${KitchenInventoryCalculator.formatQty(row.wastageQty, row.item.unitLabel)} (${row.wastageReason.ifBlank { "Damaged" }})",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = KitchenRed
                                 )
+                            } else {
+                                Spacer(modifier = Modifier.width(1.dp))
+                            }
+                            if (row.doubleCheckDiff != null) {
+                                val diffVal = row.doubleCheckDiff
+                                val diffStr = if (kotlin.math.abs(diffVal) < 0.01) {
+                                    "Exact ✓"
+                                } else {
+                                    "${if (diffVal > 0) "+" else "−"}${KitchenInventoryCalculator.formatHumanUnitQty(kotlin.math.abs(diffVal), row.item.unitLabel)}"
+                                }
+                                Surface(
+                                    color = diffColor.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Diff: $diffStr",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = diffColor,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
                         }
                     }
-                    if (row.wastageQty > 0.0) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Wastage: ${KitchenInventoryCalculator.formatQty(row.wastageQty, row.item.unitLabel)} (${row.wastageReason.ifBlank { "Damaged" }})",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = KitchenRed
-                        )
-                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun LedgerMiniCell(
+    label: String,
+    value: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = Color(0xFFF8FAFC),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, KitchenBorder.copy(alpha = 0.7f)),
+        modifier = modifier
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp)) {
+            Text(
+                text = label,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                color = KitchenMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = valueColor,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -686,6 +777,8 @@ private fun ManagerReorderContent(summary: KitchenInventoryDashboardSummary) {
 private fun ManagerHistoryContent(
     allShifts: List<KitchenInventoryShiftEntity>,
     allEntries: List<KitchenInventoryEntryEntity>,
+    internalEntriesToday: List<com.example.domain.kitchen.KitchenInternalUsageEntry> = emptyList(),
+    onDeleteInternalEntry: (String) -> Unit = {},
     onSelectShift: (KitchenInventoryShiftEntity) -> Unit
 ) {
     LazyColumn(
@@ -693,6 +786,87 @@ private fun ManagerHistoryContent(
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (internalEntriesToday.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Today's Self / Testing / Sample Logs (${internalEntriesToday.size})",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = KitchenInk
+                )
+            }
+            items(internalEntriesToday, key = { it.id }) { entry ->
+                Surface(
+                    color = Color.White,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, KitchenOrange.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    color = KitchenOrange.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Text(
+                                        text = entry.category,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Black,
+                                        color = KitchenOrange,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Text(
+                                    text = if (entry.menuItemName.isNotBlank()) {
+                                        "${entry.menuQty.toInt()}× ${entry.menuItemName} → ${entry.kitchenItemName}"
+                                    } else {
+                                        entry.kitchenItemName
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = KitchenInk,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = "−${KitchenInventoryCalculator.formatHumanUnitQty(entry.quantity, entry.unitLabel)} • ${formatKitchenTime(entry.timestamp)}" +
+                                    if (entry.note.isNotBlank()) " • ${entry.note}" else "",
+                                fontSize = 11.sp,
+                                color = KitchenMuted
+                            )
+                        }
+                        IconButton(onClick = { onDeleteInternalEntry(entry.id) }) {
+                            Icon(
+                                imageVector = Icons.Default.Delete,
+                                contentDescription = "Delete log",
+                                tint = KitchenRed,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            item {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Shift Audits",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = KitchenInk
+                )
+            }
+        }
         if (allShifts.isEmpty()) {
             item {
                 Surface(

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/admin-auth';
 import {
+  calculatePacksAndCost,
   computeIngredientUsage,
   matchCatalogItem,
 } from '@/lib/domain/inventory';
@@ -12,19 +13,24 @@ import {
   computeVarianceRows,
   convertQtyToTargetUnit,
   evaluateStockStatus,
+  formatThreeTierRelation,
   KITCHEN_SEED_CATALOG,
+  resolveCartonSpec,
   usesSealedOpenedMode,
 } from '@/lib/domain/kitchen';
 import {
   addPurchasedStockForLinesServer,
   matchKitchenNameToMasterCatalog,
   normalizeAndHealRecipeUsagesServer,
+  round4,
   syncKitchenCountToInventoryMasterServer,
 } from '@/lib/domain/stock-sync';
 import {
   InventoryItem,
   InventoryOrderItem,
   InventoryUsage,
+  KitchenInternalCategory,
+  KitchenInternalUsageEntry,
   KitchenInventoryEntry,
   KitchenInventoryItem,
   KitchenInventoryShift,
@@ -113,6 +119,8 @@ export async function GET(request: NextRequest) {
       invItemsRes,
       invUsagesRes,
       purchaseOrdersRes,
+      internalEntries,
+      menuItemsRes,
     ] = await Promise.all([
       loadCatalog(),
       getSyncMetadataJson<string[]>('kitchen_inv_shift_index', []),
@@ -129,9 +137,18 @@ export async function GET(request: NextRequest) {
       supabase.from('inventory_usage').select('*'),
       supabase
         .from('inventory_orders')
-        .select('order_id, timestamp, inventory_order_items(*)')
+        .select('order_id, timestamp, supplier_name, notes, inventory_order_items(*)')
         .gte('timestamp', startMs)
         .lte('timestamp', endMs),
+      getSyncMetadataJson<KitchenInternalUsageEntry[]>(
+        `kitchen_inv_internal_${dateKey}`,
+        []
+      ),
+      supabase
+        .from('menu_items')
+        .select('id, name, category, is_available')
+        .eq('is_available', true)
+        .order('name'),
     ]);
 
     const masterItems = (invItemsRes.data || []) as InventoryItem[];
@@ -158,12 +175,29 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // Map today's Purchase Tracking deliveries to each Kitchen item
+    // Map today's Purchase Tracking & Stock IN deliveries to each Kitchen item
     const purchasedInByKitchenId = new Map<string, { qty: number; packs: number }>();
     const purchaseOrders = (purchaseOrdersRes.data || []) as Array<{
+      order_id?: string;
+      timestamp?: number;
+      supplier_name?: string;
+      notes?: string;
       inventory_order_items?: InventoryOrderItem[];
     }>;
+    const stockInEvents: Array<{
+      orderId: string;
+      timestamp: number;
+      supplierName: string;
+      itemName: string;
+      kitchenItemId: string;
+      quantity: number;
+      unit: string;
+      addedQty: number;
+      unitLabel: string;
+      notes: string;
+    }> = [];
     let purchasedInCount = 0;
+    const cartonUnits = new Set(['carton', 'cartons', 'crate', 'crates']);
     const packBillUnits = new Set([
       'pack', 'packs', 'pkt', 'pkts', 'packet', 'packets', 'box', 'boxes',
       'case', 'cases', 'tin', 'tins', 'can', 'cans', 'bottle', 'bottles', 'jar', 'jars',
@@ -185,19 +219,36 @@ export async function GET(request: NextRequest) {
         purchasedInCount++;
         const uLower = (line.unit || '').trim().toLowerCase();
         const kUnitLower = (matchedKitchen.unitLabel || '').trim().toLowerCase();
+        const { cartonSize } = resolveCartonSpec(matchedKitchen);
+        const safePack = matchedKitchen.packSize > 0 ? matchedKitchen.packSize : 1;
         let addedQty = rawQty;
-        let addedPacks = matchedKitchen.packSize > 0 ? rawQty / matchedKitchen.packSize : rawQty;
-        if (packBillUnits.has(uLower) && matchedKitchen.packSize > 1) {
+        let addedPacks = rawQty / safePack;
+        if (cartonUnits.has(uLower) && cartonSize > 1) {
+          addedPacks = rawQty * cartonSize;
+          addedQty = addedPacks * safePack;
+        } else if (packBillUnits.has(uLower) && safePack > 1) {
           addedPacks = rawQty;
-          addedQty = rawQty * matchedKitchen.packSize;
+          addedQty = rawQty * safePack;
         } else if (uLower !== kUnitLower) {
           addedQty = convertQtyToTargetUnit(rawQty, uLower, kUnitLower);
-          addedPacks = matchedKitchen.packSize > 0 ? addedQty / matchedKitchen.packSize : addedQty;
+          addedPacks = addedQty / safePack;
         }
         const prev = purchasedInByKitchenId.get(matchedKitchen.id) || { qty: 0, packs: 0 };
         purchasedInByKitchenId.set(matchedKitchen.id, {
           qty: prev.qty + addedQty,
           packs: prev.packs + addedPacks,
+        });
+        stockInEvents.push({
+          orderId: String(po.order_id || line.order_id || ''),
+          timestamp: Number(po.timestamp || 0),
+          supplierName: String(po.supplier_name || 'Supplier'),
+          itemName: matchedKitchen.name,
+          kitchenItemId: matchedKitchen.id,
+          quantity: rawQty,
+          unit: line.unit || matchedKitchen.unitLabel,
+          addedQty,
+          unitLabel: matchedKitchen.unitLabel,
+          notes: String(po.notes || ''),
         });
       }
     }
@@ -215,17 +266,45 @@ export async function GET(request: NextRequest) {
       closingEntries,
       posUsageByKitchenId,
       purchasedInByKitchenId,
-      carryover.fromDate
+      carryover.fromDate,
+      internalEntries
     );
 
     const reorderRecommendations = varianceRows
       .map((row) => {
-        const currentStock =
-          row.closingQty ?? row.algoRemainingQty ?? row.openingQty;
+        const currentStock = row.presentStockQty ?? row.openingQty;
         if (currentStock === null) return null;
         return computeReorderRecommendation(row.item, currentStock);
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    const recipeCountByInvId = new Map<number, number>();
+    for (const ru of recipeUsages) {
+      recipeCountByInvId.set(
+        ru.inventory_item_id,
+        (recipeCountByInvId.get(ru.inventory_item_id) || 0) + 1
+      );
+    }
+    const relationsSummary = catalog.map((kItem) => {
+      const matchedMaster =
+        matchKitchenNameToMasterCatalog(kItem.name, masterItems) ||
+        matchCatalogItem(kItem.name, masterItems);
+      const linkedRecipesCount = matchedMaster
+        ? recipeCountByInvId.get(matchedMaster.id) || 0
+        : 0;
+      const tierStr = formatThreeTierRelation(kItem);
+      const relationLabel = linkedRecipesCount > 0
+        ? `${tierStr} • ${linkedRecipesCount} recipe${linkedRecipesCount === 1 ? '' : 's'}`
+        : tierStr;
+      return {
+        kitchenItemId: kItem.id,
+        masterName: matchedMaster?.name || null,
+        masterUnit: matchedMaster?.unit || null,
+        masterPackSize: matchedMaster?.standard_quantity ?? null,
+        linkedRecipesCount,
+        relationLabel,
+      };
+    });
 
     return NextResponse.json({
       dateKey,
@@ -237,6 +316,10 @@ export async function GET(request: NextRequest) {
       closingShift,
       varianceRows,
       reorderRecommendations,
+      internalEntries: [...internalEntries].sort((a, b) => b.timestamp - a.timestamp),
+      stockInEvents: stockInEvents.sort((a, b) => b.timestamp - a.timestamp),
+      menuItems: menuItemsRes.data || [],
+      relationsSummary,
     });
   } catch (err) {
     return NextResponse.json(
@@ -267,6 +350,7 @@ export async function POST(request: NextRequest) {
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, '_')}_${Date.now().toString().slice(-4)}`;
 
+      const cartonSizeRaw = Math.max(0, Math.round(Number(incoming.cartonSize || 0)));
       const updatedItem: KitchenInventoryItem = {
         id,
         name: incoming.name.trim(),
@@ -276,6 +360,10 @@ export async function POST(request: NextRequest) {
         unitLabel: incoming.unitLabel?.trim() || 'pcs',
         containerLabel: incoming.containerLabel?.trim() || '',
         packSize: Math.max(0.01, Number(incoming.packSize || 1)),
+        ...(cartonSizeRaw > 1 ? { cartonSize: cartonSizeRaw } : {}),
+        ...(incoming.cartonLabel?.trim()
+          ? { cartonLabel: incoming.cartonLabel.trim() }
+          : {}),
         minStockThreshold: Math.max(0, Number(incoming.minStockThreshold ?? 1)),
         targetStockLevel: Math.max(0, Number(incoming.targetStockLevel ?? 2)),
         orderIndex: Number(incoming.orderIndex ?? catalog.length + 1),
@@ -532,6 +620,7 @@ export async function POST(request: NextRequest) {
     if (action === 'addStockIn') {
       const dateKey = String(body?.dateKey || getIstDateKey());
       const itemId = String(body?.itemId || '').trim();
+      const cartonsInQty = Math.max(0, Number(body?.cartonsInQty || 0));
       const sealedInQty = Math.max(0, Number(body?.sealedInQty || 0));
       const looseInQty = Math.max(0, Number(body?.looseInQty || 0));
       const ratePerPack = Math.max(0, Number(body?.ratePerPack || 0));
@@ -545,7 +634,7 @@ export async function POST(request: NextRequest) {
         String(body?.notes || '').trim() ||
         `Kitchen IN by ${staffName}`;
 
-      if (!itemId || (sealedInQty <= 0 && looseInQty <= 0)) {
+      if (!itemId || (cartonsInQty <= 0 && sealedInQty <= 0 && looseInQty <= 0)) {
         return NextResponse.json(
           { error: 'Select an item and enter incoming quantity > 0' },
           { status: 400 }
@@ -568,11 +657,16 @@ export async function POST(request: NextRequest) {
 
       const usesPacks = usesSealedOpenedMode(item.countingMode);
       const packSize = item.packSize > 0 ? item.packSize : 1;
+      const { cartonSize } = resolveCartonSpec(item);
+      const totalSealedIn =
+        cartonsInQty > 0 && cartonSize > 1
+          ? cartonsInQty * cartonSize + sealedInQty
+          : sealedInQty;
       const addedQty = usesPacks
-        ? sealedInQty * packSize + looseInQty
+        ? totalSealedIn * packSize + looseInQty
         : looseInQty > 0
           ? looseInQty
-          : sealedInQty * packSize;
+          : totalSealedIn * packSize;
 
       const compactDate = dateKey.replace(/-/g, '');
       const likePrefix = `INV-${compactDate}-`;
@@ -593,13 +687,13 @@ export async function POST(request: NextRequest) {
       });
       const ts = dateKey === todayKey ? Date.now() : endMs - 60_000;
 
-      const usePackLine = usesPacks && packSize > 1 && looseInQty === 0 && sealedInQty > 0;
-      const lineQty = usePackLine ? sealedInQty : addedQty;
+      const usePackLine = usesPacks && packSize > 1 && looseInQty === 0 && totalSealedIn > 0;
+      const lineQty = usePackLine ? totalSealedIn : addedQty;
       const lineUnit = usePackLine ? item.containerLabel || 'pack' : item.unitLabel;
       const totalAmount =
         ratePerPack > 0
           ? usePackLine
-            ? Math.round(sealedInQty * ratePerPack * 100) / 100
+            ? Math.round(totalSealedIn * ratePerPack * 100) / 100
             : Math.round(
                 (packSize > 1 ? addedQty / packSize : addedQty) * ratePerPack * 100
               ) / 100
@@ -644,6 +738,162 @@ export async function POST(request: NextRequest) {
         addedQty,
         unit: item.unitLabel,
       });
+    }
+
+    if (action === 'logInternalUsage') {
+      const dateKey = String(body?.dateKey || getIstDateKey());
+      const rawCat = String(body?.category || 'STAFF').toUpperCase();
+      const category: KitchenInternalCategory =
+        rawCat === 'TESTING' || rawCat === 'SAMPLE' || rawCat === 'WASTAGE'
+          ? (rawCat as KitchenInternalCategory)
+          : 'STAFF';
+      const sourceType: 'MENU_ITEM' | 'INGREDIENT' =
+        body?.sourceType === 'MENU_ITEM' ? 'MENU_ITEM' : 'INGREDIENT';
+      const staffName = String(
+        body?.staffName || auth.session.operatorName || 'Admin'
+      ).trim();
+      const note = String(body?.note || '').trim();
+      const now = Date.now();
+
+      const supabase = getSupabaseAdmin();
+      const [catalog, invRes, existingInternal] = await Promise.all([
+        loadCatalog(),
+        supabase.from('inventory_items').select('*'),
+        getSyncMetadataJson<KitchenInternalUsageEntry[]>(
+          `kitchen_inv_internal_${dateKey}`,
+          []
+        ),
+      ]);
+      const masterItems = (invRes.data || []) as InventoryItem[];
+      const newEntries: KitchenInternalUsageEntry[] = [];
+      const deductFromMaster: Array<{ master: InventoryItem; qty: number; unit: string }> = [];
+
+      if (sourceType === 'MENU_ITEM') {
+        const menuItemId = Number(body?.menuItemId || 0);
+        const menuQty = Math.max(1, Number(body?.menuQty || 1));
+        const [{ data: menuRow }, { data: rawUsages }] = await Promise.all([
+          supabase.from('menu_items').select('id, name').eq('id', menuItemId).maybeSingle(),
+          supabase.from('inventory_usage').select('*').eq('menu_item_id', menuItemId),
+        ]);
+        const menuName = String(menuRow?.name || body?.menuItemName || '').trim();
+        const usages = await normalizeAndHealRecipeUsagesServer(
+          (rawUsages || []) as InventoryUsage[],
+          masterItems
+        );
+        if (usages.length === 0) {
+          return NextResponse.json(
+            { error: `No recipe ingredients configured for ${menuName || 'selected menu item'}` },
+            { status: 400 }
+          );
+        }
+        for (const ru of usages) {
+          const master = masterItems.find((m) => m.id === ru.inventory_item_id);
+          const rawQty = Math.max(0, Number(ru.quantity_used || 0) * menuQty);
+          if (rawQty <= 0) continue;
+          const kItem = catalog.find((k) => {
+            if (master) {
+              return (
+                matchKitchenNameToMasterCatalog(k.name, masterItems)?.id === master.id ||
+                matchCatalogItem(k.name, masterItems)?.id === master.id
+              );
+            }
+            return k.name.trim().toLowerCase() === (ru.inventory_item_name || '').trim().toLowerCase();
+          });
+          if (kItem) {
+            const kQty = convertQtyToTargetUnit(rawQty, ru.unit, kItem.unitLabel);
+            newEntries.push({
+              id: `int_${now}_${Math.random().toString(36).slice(2, 6)}`,
+              dateKey,
+              timestamp: now,
+              category,
+              sourceType: 'MENU_ITEM',
+              menuItemName: menuName,
+              menuQty,
+              kitchenItemId: kItem.id,
+              kitchenItemName: kItem.name,
+              quantity: Math.round(kQty * 100) / 100,
+              unitLabel: kItem.unitLabel,
+              staffName,
+              note,
+            });
+          }
+          if (master) {
+            deductFromMaster.push({ master, qty: rawQty, unit: ru.unit });
+          }
+        }
+      } else {
+        const kitchenItemId = String(body?.kitchenItemId || '').trim();
+        const qty = Math.max(0, Number(body?.quantity || 0));
+        const item = catalog.find((c) => c.id === kitchenItemId);
+        if (!item || qty <= 0) {
+          return NextResponse.json(
+            { error: 'Select ingredient and enter quantity > 0' },
+            { status: 400 }
+          );
+        }
+        newEntries.push({
+          id: `int_${now}_${Math.random().toString(36).slice(2, 6)}`,
+          dateKey,
+          timestamp: now,
+          category,
+          sourceType: 'INGREDIENT',
+          kitchenItemId: item.id,
+          kitchenItemName: item.name,
+          quantity: Math.round(qty * 100) / 100,
+          unitLabel: item.unitLabel,
+          staffName,
+          note,
+        });
+        const master =
+          matchKitchenNameToMasterCatalog(item.name, masterItems) ||
+          matchCatalogItem(item.name, masterItems);
+        if (master) {
+          deductFromMaster.push({ master, qty, unit: item.unitLabel });
+        }
+      }
+
+      if (newEntries.length === 0) {
+        return NextResponse.json(
+          { error: 'No matching kitchen catalog ingredients found for this entry' },
+          { status: 400 }
+        );
+      }
+
+      const nextList = [...newEntries, ...(existingInternal || [])];
+      await setSyncMetadata(`kitchen_inv_internal_${dateKey}`, nextList);
+
+      for (const d of deductFromMaster) {
+        const current = Number(d.master.current_stock || 0);
+        if (current <= 0) continue;
+        const { packs } = calculatePacksAndCost(d.qty, d.unit, d.master);
+        if (packs > 0) {
+          const nextStock = round4(Math.max(0, current - packs));
+          await supabase
+            .from('inventory_items')
+            .update({ current_stock: nextStock })
+            .eq('id', d.master.id);
+        }
+      }
+
+      return NextResponse.json({
+        success: true,
+        entries: newEntries,
+      });
+    }
+
+    if (action === 'deleteInternalUsage') {
+      const dateKey = String(body?.dateKey || getIstDateKey());
+      const entryId = String(body?.entryId || '').trim();
+      if (!entryId) {
+        return NextResponse.json({ error: 'entryId required' }, { status: 400 });
+      }
+      const existing = await getSyncMetadataJson<KitchenInternalUsageEntry[]>(
+        `kitchen_inv_internal_${dateKey}`,
+        []
+      );
+      const nextList = (existing || []).filter((e) => e.id !== entryId);
+      await setSyncMetadata(`kitchen_inv_internal_${dateKey}`, nextList);
+      return NextResponse.json({ success: true });
     }
 
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 });

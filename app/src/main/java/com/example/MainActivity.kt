@@ -1250,6 +1250,7 @@ class MainActivity : ComponentActivity() {
                                     val allEntries by viewModel.kitchenAllEntries.collectAsStateWithLifecycle()
                                     val prevClosingShift by viewModel.previousClosingShift.collectAsStateWithLifecycle()
                                     val prevClosingEntries by viewModel.previousClosingEntries.collectAsStateWithLifecycle()
+                                    val menuItemsList by viewModel.menuItems.collectAsStateWithLifecycle()
 
                                     KitchenInventoryScreen(
                                         isManager = !isStaffMode,
@@ -1307,6 +1308,21 @@ class MainActivity : ComponentActivity() {
                                                 ratePerPack = rate,
                                                 supplierName = supplier
                                             )
+                                        },
+                                        menuItems = menuItemsList,
+                                        onLogInternalUsage = { category, sourceType, menuItem, menuQty, kitchenItem, rawQty, note ->
+                                            viewModel.recordKitchenInternalUsage(
+                                                category = category,
+                                                sourceType = sourceType,
+                                                menuItem = menuItem,
+                                                menuQty = menuQty,
+                                                kitchenItem = kitchenItem,
+                                                rawQuantity = rawQty,
+                                                note = note
+                                            )
+                                        },
+                                        onDeleteInternalUsage = { entryId ->
+                                            viewModel.deleteKitchenInternalUsage(entryId)
                                         }
                                     )
                                 }

@@ -1,10 +1,66 @@
 import {
   KitchenCountingModeId,
+  KitchenInternalUsageEntry,
   KitchenInventoryEntry,
   KitchenInventoryItem,
   KitchenSectionId,
   KitchenStockStatus,
 } from './types';
+
+export const DEFAULT_CARTON_SPECS: Record<
+  string,
+  { cartonSize: number; cartonLabel: string }
+> = {
+  custom_out_milk: { cartonSize: 12, cartonLabel: 'cartons' },
+  df_french_fries: { cartonSize: 4, cartonLabel: 'cartons' },
+  nt_condensed_milk: { cartonSize: 24, cartonLabel: 'cartons' },
+  df_whipped_cream: { cartonSize: 12, cartonLabel: 'cartons' },
+  nt_cranberry_juice: { cartonSize: 12, cartonLabel: 'cartons' },
+  nt_water_bottle: { cartonSize: 24, cartonLabel: 'cases' },
+};
+
+export function resolveCartonSpec(item: KitchenInventoryItem): {
+  cartonSize: number;
+  cartonLabel: string;
+} {
+  if (item.cartonSize && item.cartonSize > 1) {
+    return {
+      cartonSize: Math.round(item.cartonSize),
+      cartonLabel: (item.cartonLabel || 'cartons').trim() || 'cartons',
+    };
+  }
+  const byId = DEFAULT_CARTON_SPECS[item.id];
+  if (byId) return byId;
+  const n = (item.name || '').toLowerCase();
+  if (/\buht\s*milk|\bnandini\b.*\bmilk\b|\bmilk\s*tetrapak/i.test(n)) {
+    return { cartonSize: 12, cartonLabel: 'cartons' };
+  }
+  if (/french\s*fries/i.test(n)) return { cartonSize: 4, cartonLabel: 'cartons' };
+  if (/condensed\s*milk/i.test(n)) return { cartonSize: 24, cartonLabel: 'cartons' };
+  if (/whipped\s*cream|whipping\s*cream/i.test(n)) {
+    return { cartonSize: 12, cartonLabel: 'cartons' };
+  }
+  if (/cranberry\s*juice/i.test(n)) return { cartonSize: 12, cartonLabel: 'cartons' };
+  if (/water\s*bottle/i.test(n)) return { cartonSize: 24, cartonLabel: 'cases' };
+  return { cartonSize: 0, cartonLabel: 'cartons' };
+}
+
+export function formatThreeTierRelation(item: KitchenInventoryItem): string {
+  const usesPacks = usesSealedOpenedMode(item.countingMode);
+  const { cartonSize, cartonLabel } = resolveCartonSpec(item);
+  const packWord = (item.containerLabel || 'packs').trim().replace(/s$/, '') || 'pack';
+  const cWord = cartonLabel.replace(/s$/, '') || 'carton';
+  const parts: string[] = [];
+  if (cartonSize > 1 && usesPacks) {
+    parts.push(`1 ${cWord} = ${cartonSize} ${item.containerLabel || 'packs'}`);
+  }
+  if (usesPacks && item.packSize > 1) {
+    parts.push(`1 ${packWord} = ${formatHumanUnitQty(item.packSize, item.unitLabel)}`);
+  } else {
+    parts.push(`Unit: ${item.unitLabel}`);
+  }
+  return parts.join(' • ');
+}
 
 export interface KitchenSectionMeta {
   id: KitchenSectionId;
@@ -156,6 +212,8 @@ export function computeReorderRecommendation(
 export interface KitchenVarianceRow {
   item: KitchenInventoryItem;
   carryoverFromDate: string | null;
+  cartonSize: number;
+  cartonLabel: string;
   openingQty: number | null;
   openingSealedQty: number;
   openingOpenedQty: number;
@@ -172,7 +230,16 @@ export interface KitchenVarianceRow {
   consumedQty: number | null;
   posExpectedUsed: number | null;
   posExpectedPacks: number | null;
+  internalUsedQty: number;
+  internalBreakdown: {
+    staff: number;
+    testing: number;
+    sample: number;
+    wastage: number;
+  };
   algoRemainingQty: number | null;
+  presentStockQty: number | null;
+  presentStockSource: 'VERIFIED' | 'LIVE_ALGO' | 'UNSET';
   doubleCheckDiff: number | null;
   diffSeverity: 'NONE' | 'OK' | 'WARNING' | 'HIGH';
   unaccountedDiff: number | null;
@@ -197,6 +264,9 @@ export interface SealedOpenedBreakdown {
   sealed: number;
   openedCount: number;
   openedRemaining: number;
+  cartons: number;
+  loosePacks: number;
+  cartonSummary: string;
   primaryLabel: string;
   secondaryLabel: string;
 }
@@ -211,6 +281,7 @@ export function formatSealedAndOpenedBreakdown(
   const safeTotal = Math.max(0, round2(totalUsableQty));
   const safePack = item.packSize > 0 ? item.packSize : 1;
   const packWord = (item.containerLabel || 'packs').trim() || 'packs';
+  const { cartonSize, cartonLabel } = resolveCartonSpec(item);
 
   if (usesSealedOpenedMode(item.countingMode) && safePack > 0) {
     let sealed: number;
@@ -226,6 +297,16 @@ export function formatSealedAndOpenedBreakdown(
       openedCount = openedRemaining > 0.01 ? 1 : 0;
     }
 
+    const cartons =
+      cartonSize > 1 && sealed >= cartonSize ? Math.floor(sealed / cartonSize) : 0;
+    const loosePacks = cartons > 0 ? round2(sealed - cartons * cartonSize) : sealed;
+    const cartonSummary =
+      cartons > 0
+        ? loosePacks > 0.01
+          ? `${cartons} ${cartonLabel} + ${formatCompactQty(loosePacks)} ${packWord}`
+          : `${cartons} ${cartonLabel}`
+        : '';
+
     const openPart =
       openedCount > 0 && openedRemaining > 0.01
         ? item.countingMode === 'SEALED_AND_PERCENTAGE'
@@ -234,15 +315,19 @@ export function formatSealedAndOpenedBreakdown(
         : '';
 
     const primaryLabel = `${formatCompactQty(sealed)} ${packWord}${openPart}`;
-    const secondaryLabel =
+    const totalPart =
       item.countingMode !== 'SEALED_AND_PERCENTAGE' && safePack > 1
         ? `Total: ${formatHumanUnitQty(safeTotal, item.unitLabel)}`
         : '';
+    const secondaryLabel = [cartonSummary, totalPart].filter(Boolean).join(' • ');
 
     return {
       sealed,
       openedCount,
       openedRemaining,
+      cartons,
+      loosePacks,
+      cartonSummary,
       primaryLabel,
       secondaryLabel,
     };
@@ -252,6 +337,9 @@ export function formatSealedAndOpenedBreakdown(
     sealed: 0,
     openedCount: 0,
     openedRemaining: safeTotal,
+    cartons: 0,
+    loosePacks: 0,
+    cartonSummary: '',
     primaryLabel: formatHumanUnitQty(safeTotal, item.unitLabel),
     secondaryLabel: '',
   };
@@ -294,16 +382,36 @@ export function computeVarianceRows(
   closingEntries: KitchenInventoryEntry[],
   posUsageByKitchenId?: Map<string, number>,
   purchasedInByKitchenId?: Map<string, { qty: number; packs: number }>,
-  carryoverFromDate: string | null = null
+  carryoverFromDate: string | null = null,
+  internalEntries?: KitchenInternalUsageEntry[]
 ): KitchenVarianceRow[] {
   const openingByItem = new Map(openingEntries.map((e) => [e.itemId, e]));
   const closingByItem = new Map(closingEntries.map((e) => [e.itemId, e]));
+  const internalByItem = new Map<
+    string,
+    { staff: number; testing: number; sample: number; wastage: number }
+  >();
+  for (const ie of internalEntries || []) {
+    const cur = internalByItem.get(ie.kitchenItemId) || {
+      staff: 0,
+      testing: 0,
+      sample: 0,
+      wastage: 0,
+    };
+    const q = Math.max(0, Number(ie.quantity || 0));
+    if (ie.category === 'STAFF') cur.staff += q;
+    else if (ie.category === 'TESTING') cur.testing += q;
+    else if (ie.category === 'SAMPLE') cur.sample += q;
+    else cur.wastage += q;
+    internalByItem.set(ie.kitchenItemId, cur);
+  }
 
   return items
     .filter((i) => i.isActive)
     .map((item) => {
       const openEntry = openingByItem.get(item.id);
       const closeEntry = closingByItem.get(item.id);
+      const { cartonSize, cartonLabel } = resolveCartonSpec(item);
       const openQty = openEntry
         ? usesSealedOpenedMode(item.countingMode) &&
           openEntry.packSizeSnapshot > 0 &&
@@ -329,6 +437,25 @@ export function computeVarianceRows(
             : null;
       const closeQty = closeEntry ? closeEntry.totalUsableQty : null;
       const waste = closeEntry ? closeEntry.wastageQty : 0;
+      const ibRaw = internalByItem.get(item.id) || {
+        staff: 0,
+        testing: 0,
+        sample: 0,
+        wastage: 0,
+      };
+      const internalBreakdown = {
+        staff: round2(ibRaw.staff),
+        testing: round2(ibRaw.testing),
+        sample: round2(ibRaw.sample),
+        wastage: round2(ibRaw.wastage + waste),
+      };
+      const internalUsedQty = round2(
+        internalBreakdown.staff +
+          internalBreakdown.testing +
+          internalBreakdown.sample +
+          internalBreakdown.wastage
+      );
+
       const consumed =
         availableQty !== null && closeQty !== null
           ? round2(Math.max(0, availableQty - closeQty - waste))
@@ -341,8 +468,16 @@ export function computeVarianceRows(
           : null;
       const algoRemainingQty =
         availableQty !== null
-          ? round2(Math.max(0, availableQty - (posExpectedUsed ?? 0)))
+          ? round2(Math.max(0, availableQty - (posExpectedUsed ?? 0) - internalUsedQty))
           : null;
+      const presentStockQty =
+        closeQty !== null ? closeQty : algoRemainingQty;
+      const presentStockSource: 'VERIFIED' | 'LIVE_ALGO' | 'UNSET' =
+        closeQty !== null
+          ? 'VERIFIED'
+          : algoRemainingQty !== null
+            ? 'LIVE_ALGO'
+            : 'UNSET';
       const doubleCheckDiff =
         closeQty !== null && algoRemainingQty !== null
           ? round2(closeQty - algoRemainingQty)
@@ -354,13 +489,17 @@ export function computeVarianceRows(
           : null;
       const latestStatus: KitchenStockStatus = closeEntry
         ? closeEntry.stockStatus
-        : openEntry
-          ? evaluateStockStatus(algoRemainingQty ?? openEntry.totalUsableQty, item.minStockThreshold)
-          : 'GREEN';
+        : algoRemainingQty !== null
+          ? evaluateStockStatus(algoRemainingQty, item.minStockThreshold)
+          : openEntry
+            ? evaluateStockStatus(openEntry.totalUsableQty, item.minStockThreshold)
+            : 'GREEN';
 
       return {
         item,
         carryoverFromDate,
+        cartonSize,
+        cartonLabel,
         openingQty: openQty,
         openingSealedQty: openEntry?.sealedQty ?? 0,
         openingOpenedQty: openEntry?.openedQty ?? 0,
@@ -377,13 +516,104 @@ export function computeVarianceRows(
         consumedQty: consumed,
         posExpectedUsed,
         posExpectedPacks,
+        internalUsedQty,
+        internalBreakdown,
         algoRemainingQty,
+        presentStockQty,
+        presentStockSource,
         doubleCheckDiff,
         diffSeverity,
         unaccountedDiff,
         latestStatus,
       };
     });
+}
+
+function escapeCsvCell(raw: string): string {
+  const cleaned = String(raw ?? '').replace(/[\r\n]+/g, ' ');
+  if (cleaned.includes(',') || cleaned.includes('"')) {
+    return `"${cleaned.replace(/"/g, '""')}"`;
+  }
+  return cleaned;
+}
+
+export function buildKitchenAuditCsv(
+  dateKey: string,
+  rows: KitchenVarianceRow[]
+): string {
+  const headers = [
+    'Date',
+    'Item',
+    'Zone',
+    'Relation',
+    'Opening Carryover',
+    'Stock IN (+)',
+    'POS Consumed (-)',
+    'Self/Test/Sample (-)',
+    'Present Stock',
+    'Present Source',
+    'Closing Physical',
+    'Double-Check Diff',
+    'Status',
+  ];
+  const lines = [headers.map(escapeCsvCell).join(',')];
+
+  for (const r of rows) {
+    const rel = formatThreeTierRelation(r.item);
+    const openStr =
+      r.openingQty !== null ? formatHumanUnitQty(r.openingQty, r.item.unitLabel) : '';
+    const inStr =
+      r.purchasedInQty > 0
+        ? formatHumanUnitQty(r.purchasedInQty, r.item.unitLabel)
+        : '0';
+    const posStr =
+      r.posExpectedUsed !== null
+        ? formatHumanUnitQty(r.posExpectedUsed, r.item.unitLabel)
+        : '0';
+    const intStr =
+      r.internalUsedQty > 0
+        ? formatHumanUnitQty(r.internalUsedQty, r.item.unitLabel)
+        : '0';
+    const presentStr =
+      r.presentStockQty !== null
+        ? formatSealedAndOpenedBreakdown(r.item, r.presentStockQty).primaryLabel
+        : '';
+    const closeStr =
+      r.closingQty !== null
+        ? formatSealedAndOpenedBreakdown(
+            r.item,
+            r.closingQty,
+            r.closingSealedQty,
+            r.closingOpenedQty,
+            r.closingOpenedRemainingQty
+          ).primaryLabel
+        : '';
+    const diffStr =
+      r.doubleCheckDiff !== null
+        ? `${r.doubleCheckDiff > 0 ? '+' : r.doubleCheckDiff < 0 ? '-' : ''}${formatHumanUnitQty(Math.abs(r.doubleCheckDiff), r.item.unitLabel)}`
+        : '';
+
+    lines.push(
+      [
+        dateKey,
+        r.item.name,
+        r.item.sectionId,
+        rel,
+        openStr,
+        inStr,
+        posStr,
+        intStr,
+        presentStr,
+        r.presentStockSource,
+        closeStr,
+        diffStr,
+        r.latestStatus,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+  }
+  return '\uFEFF' + lines.join('\r\n');
 }
 
 function seedItem(

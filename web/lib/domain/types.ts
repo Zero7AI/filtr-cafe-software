@@ -254,12 +254,32 @@ export interface KitchenInventoryItem {
   unitLabel: string;
   containerLabel: string;
   packSize: number;
+  cartonSize?: number;
+  cartonLabel?: string;
   minStockThreshold: number;
   targetStockLevel: number;
   orderIndex: number;
   isDefault: boolean;
   isActive: boolean;
   updatedAt: number;
+}
+
+export type KitchenInternalCategory = 'STAFF' | 'TESTING' | 'SAMPLE' | 'WASTAGE';
+
+export interface KitchenInternalUsageEntry {
+  id: string;
+  dateKey: string;
+  timestamp: number;
+  category: KitchenInternalCategory;
+  sourceType: 'MENU_ITEM' | 'INGREDIENT';
+  menuItemName?: string;
+  menuQty?: number;
+  kitchenItemId: string;
+  kitchenItemName: string;
+  quantity: number;
+  unitLabel: string;
+  staffName: string;
+  note: string;
 }
 
 export interface KitchenInventoryEntry {

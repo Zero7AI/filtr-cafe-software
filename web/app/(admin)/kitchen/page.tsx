@@ -16,6 +16,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   ClipboardCheck,
+  Coffee,
+  Download,
   Edit2,
   Plus,
   RefreshCw,
@@ -28,29 +30,62 @@ import KpiCard from '@/components/admin/KpiCard';
 import { useToast } from '@/components/admin/ToastContext';
 import { formatIstTime, getIstDateKey } from '@/lib/domain/ist';
 import {
+  buildKitchenAuditCsv,
   calculateTotalUsableQty,
   computeDiffSeverity,
   formatCompactQty,
   formatHumanUnitQty,
   formatSealedAndOpenedBreakdown,
+  formatThreeTierRelation,
   KITCHEN_COUNTING_MODES,
   KITCHEN_SECTIONS,
   KitchenReorderRecommendation,
   KitchenVarianceRow,
+  resolveCartonSpec,
   usesSealedOpenedMode,
 } from '@/lib/domain/kitchen';
 import {
+  KitchenInternalCategory,
+  KitchenInternalUsageEntry,
   KitchenInventoryItem,
   KitchenInventoryShift,
   KitchenSectionId,
 } from '@/lib/domain/types';
+
+interface StockInEventRow {
+  orderId: string;
+  timestamp: number;
+  supplierName: string;
+  itemName: string;
+  kitchenItemId: string;
+  quantity: number;
+  unit: string;
+  addedQty: number;
+  unitLabel: string;
+  notes: string;
+}
+
+interface MenuQuickItem {
+  id: number;
+  name: string;
+  category: string;
+}
+
+interface RelationSummaryRow {
+  kitchenItemId: string;
+  masterName: string | null;
+  masterUnit: string | null;
+  masterPackSize: number | null;
+  linkedRecipesCount: number;
+  relationLabel: string;
+}
 
 export default function AdminKitchenPage() {
   const { refreshTick } = useAdminContext();
   const { pushToast } = useToast();
 
   const [dateKey, setDateKey] = useState(getIstDateKey());
-  const [tab, setTab] = useState<'VARIANCE' | 'REORDER' | 'CATALOG'>('VARIANCE');
+  const [tab, setTab] = useState<'VARIANCE' | 'MOVEMENTS' | 'REORDER' | 'CATALOG'>('VARIANCE');
   const [sectionFilter, setSectionFilter] = useState<'ALL' | KitchenSectionId>('ALL');
   const [catalog, setCatalog] = useState<KitchenInventoryItem[]>([]);
   const [openingShift, setOpeningShift] = useState<KitchenInventoryShift | null>(null);
@@ -59,14 +94,19 @@ export default function AdminKitchenPage() {
   const [purchasedInCount, setPurchasedInCount] = useState(0);
   const [varianceRows, setVarianceRows] = useState<KitchenVarianceRow[]>([]);
   const [reorders, setReorders] = useState<KitchenReorderRecommendation[]>([]);
+  const [internalEntries, setInternalEntries] = useState<KitchenInternalUsageEntry[]>([]);
+  const [stockInEvents, setStockInEvents] = useState<StockInEventRow[]>([]);
+  const [menuItems, setMenuItems] = useState<MenuQuickItem[]>([]);
+  const [relationsSummary, setRelationsSummary] = useState<RelationSummaryRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [syncingMaster, setSyncingMaster] = useState(false);
 
   const [itemModal, setItemModal] = useState(false);
   const [editItem, setEditItem] = useState<Partial<KitchenInventoryItem>>({});
 
-  // Physical Count Quick-Update Modal
+  // Physical Count Quick-Update Modal (Cartons + Sealed Packs + Open Pack)
   const [countRow, setCountRow] = useState<KitchenVarianceRow | null>(null);
+  const [cartonsCountInput, setCartonsCountInput] = useState('0');
   const [sealedInput, setSealedInput] = useState('0');
   const [openRemInput, setOpenRemInput] = useState('0');
   const [wastageInput, setWastageInput] = useState('0');
@@ -76,11 +116,23 @@ export default function AdminKitchenPage() {
   // Stock IN (Received Stock) Modal
   const [stockInModal, setStockInModal] = useState(false);
   const [stockInItemId, setStockInItemId] = useState('');
+  const [stockInCartons, setStockInCartons] = useState('0');
   const [stockInSealed, setStockInSealed] = useState('1');
   const [stockInLoose, setStockInLoose] = useState('0');
   const [stockInRate, setStockInRate] = useState('');
   const [stockInSupplier, setStockInSupplier] = useState('Kitchen Stock IN');
   const [savingStockIn, setSavingStockIn] = useState(false);
+
+  // Self / Testing / Sample Modal
+  const [internalModal, setInternalModal] = useState(false);
+  const [internalCategory, setInternalCategory] = useState<KitchenInternalCategory>('SAMPLE');
+  const [internalSourceType, setInternalSourceType] = useState<'MENU_ITEM' | 'INGREDIENT'>('MENU_ITEM');
+  const [internalMenuId, setInternalMenuId] = useState<number>(0);
+  const [internalMenuQty, setInternalMenuQty] = useState('1');
+  const [internalKitchenId, setInternalKitchenId] = useState('');
+  const [internalRawQty, setInternalRawQty] = useState('100');
+  const [internalNote, setInternalNote] = useState('');
+  const [savingInternal, setSavingInternal] = useState(false);
 
   const loadKitchen = useCallback(async () => {
     try {
@@ -96,6 +148,10 @@ export default function AdminKitchenPage() {
         setPurchasedInCount(Number(d.purchasedInCount || 0));
         setVarianceRows(d.varianceRows || []);
         setReorders(d.reorderRecommendations || []);
+        setInternalEntries(d.internalEntries || []);
+        setStockInEvents(d.stockInEvents || []);
+        setMenuItems(d.menuItems || []);
+        setRelationsSummary(d.relationsSummary || []);
       }
     } finally {
       setLoading(false);
@@ -104,24 +160,42 @@ export default function AdminKitchenPage() {
 
   const openPhysicalCountModal = (row: KitchenVarianceRow) => {
     setCountRow(row);
+    const usesPacks = usesSealedOpenedMode(row.item.countingMode);
+    const cSize = row.cartonSize > 1 ? row.cartonSize : 0;
+
     if (row.closingQty !== null) {
-      if (usesSealedOpenedMode(row.item.countingMode)) {
-        setSealedInput(String(row.closingSealedQty ?? 0));
+      if (usesPacks) {
+        const totalSealed = Math.max(0, row.closingSealedQty ?? 0);
+        if (cSize > 1) {
+          setCartonsCountInput(String(Math.floor(totalSealed / cSize)));
+          setSealedInput(String(totalSealed % cSize));
+        } else {
+          setCartonsCountInput('0');
+          setSealedInput(String(totalSealed));
+        }
         setOpenRemInput(String(row.closingOpenedRemainingQty ?? 0));
       } else {
+        setCartonsCountInput('0');
         setSealedInput('0');
         setOpenRemInput(String(row.closingQty));
       }
       setWastageInput(String(row.wastageQty || 0));
       setWastageReasonInput(row.wastageReason || '');
     } else {
-      // Pre-fill from Algorithmic Expected Remaining (Carryover + Stock IN - POS), never 0!
+      // Pre-fill from Algorithmic Expected Remaining (Carryover + Stock IN - POS - Self/Sample), never 0!
       const prefillTotal = row.algoRemainingQty ?? row.availableQty ?? row.openingQty ?? 0;
-      if (usesSealedOpenedMode(row.item.countingMode)) {
+      if (usesPacks) {
         const b = formatSealedAndOpenedBreakdown(row.item, prefillTotal);
-        setSealedInput(String(b.sealed));
+        if (cSize > 1) {
+          setCartonsCountInput(String(b.cartons));
+          setSealedInput(String(b.loosePacks));
+        } else {
+          setCartonsCountInput('0');
+          setSealedInput(String(b.sealed));
+        }
         setOpenRemInput(String(b.openedRemaining));
       } else {
+        setCartonsCountInput('0');
         setSealedInput('0');
         setOpenRemInput(String(prefillTotal));
       }
@@ -134,6 +208,7 @@ export default function AdminKitchenPage() {
     const firstId = row?.item.id || varianceRows[0]?.item.id || catalog[0]?.id || '';
     const item = catalog.find((c) => c.id === firstId);
     setStockInItemId(firstId);
+    setStockInCartons('0');
     if (item && usesSealedOpenedMode(item.countingMode)) {
       setStockInSealed('1');
       setStockInLoose('0');
@@ -158,6 +233,7 @@ export default function AdminKitchenPage() {
           action: 'addStockIn',
           dateKey,
           itemId: stockInItemId,
+          cartonsInQty: Math.max(0, Number(stockInCartons || 0)),
           sealedInQty: Math.max(0, Number(stockInSealed || 0)),
           looseInQty: Math.max(0, Number(stockInLoose || 0)),
           ratePerPack: Math.max(0, Number(stockInRate || 0)),
@@ -180,13 +256,99 @@ export default function AdminKitchenPage() {
     }
   };
 
+  const openInternalUsageModal = (row?: KitchenVarianceRow) => {
+    setInternalCategory(row ? 'SAMPLE' : 'STAFF');
+    if (row) {
+      setInternalSourceType('INGREDIENT');
+      setInternalKitchenId(row.item.id);
+      setInternalRawQty(
+        row.item.unitLabel === 'ml' ? '120' : row.item.unitLabel === 'g' ? '35' : '1'
+      );
+    } else {
+      setInternalSourceType(menuItems.length > 0 ? 'MENU_ITEM' : 'INGREDIENT');
+      setInternalMenuId(menuItems[0]?.id || 0);
+      setInternalMenuQty('1');
+      setInternalKitchenId(catalog[0]?.id || '');
+      setInternalRawQty('100');
+    }
+    setInternalNote('');
+    setInternalModal(true);
+  };
+
+  const saveInternalUsage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingInternal) return;
+    setSavingInternal(true);
+    try {
+      const selectedMenu = menuItems.find((m) => m.id === internalMenuId);
+      const res = await fetch('/api/admin/kitchen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'logInternalUsage',
+          dateKey,
+          category: internalCategory,
+          sourceType: internalSourceType,
+          menuItemId: internalMenuId,
+          menuItemName: selectedMenu?.name || '',
+          menuQty: Math.max(1, Number(internalMenuQty || 1)),
+          kitchenItemId: internalKitchenId,
+          quantity: Math.max(0, Number(internalRawQty || 0)),
+          note: internalNote.trim(),
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) {
+        pushToast(
+          `Logged ${internalCategory.toLowerCase()} usage (${(d.entries || []).length} ingredient${(d.entries || []).length === 1 ? '' : 's'})`,
+          'success'
+        );
+        setInternalModal(false);
+        loadKitchen();
+      } else {
+        pushToast(d.error || 'Failed to log internal usage', 'error');
+      }
+    } finally {
+      setSavingInternal(false);
+    }
+  };
+
+  const deleteInternalEntry = async (entryId: string) => {
+    if (!confirm('Remove this Self / Sample / Testing log entry?')) return;
+    const res = await fetch('/api/admin/kitchen', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'deleteInternalUsage', dateKey, entryId }),
+    });
+    if (res.ok) {
+      pushToast('Removed internal usage entry', 'success');
+      loadKitchen();
+    } else {
+      pushToast('Failed to delete entry', 'error');
+    }
+  };
+
+  const downloadAuditCsv = () => {
+    const csv = buildKitchenAuditCsv(dateKey, varianceRows);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `FILTR_Kitchen_Audit_${dateKey}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const savePhysicalCount = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!countRow || savingCount) return;
     setSavingCount(true);
     try {
       const usesPacks = usesSealedOpenedMode(countRow.item.countingMode);
-      const sealedQty = usesPacks ? Math.max(0, Number(sealedInput || 0)) : 0;
+      const cSize = countRow.cartonSize > 1 ? countRow.cartonSize : 0;
+      const cartons = usesPacks && cSize > 1 ? Math.max(0, Number(cartonsCountInput || 0)) : 0;
+      const loosePacks = usesPacks ? Math.max(0, Number(sealedInput || 0)) : 0;
+      const sealedQty = cartons * cSize + loosePacks;
       const openedRemainingQty = Math.max(0, Number(openRemInput || 0));
       const openedQty = usesPacks && openedRemainingQty > 0 ? 1 : 0;
       const res = await fetch('/api/admin/kitchen', {
@@ -290,62 +452,62 @@ export default function AdminKitchenPage() {
     }
   };
 
+  const verifiedCount = useMemo(
+    () => varianceRows.filter((r) => r.presentStockSource === 'VERIFIED').length,
+    [varianceRows]
+  );
+  const liveAlgoCount = useMemo(
+    () => varianceRows.filter((r) => r.presentStockSource === 'LIVE_ALGO').length,
+    [varianceRows]
+  );
+  const diffAlertCount = useMemo(
+    () => varianceRows.filter((r) => r.diffSeverity === 'HIGH' || r.diffSeverity === 'WARNING').length,
+    [varianceRows]
+  );
+  const relationByKitchenId = useMemo(
+    () => new Map(relationsSummary.map((r) => [r.kitchenItemId, r])),
+    [relationsSummary]
+  );
+
   return (
     <div className="space-y-5">
-      {/* Shift & Reorder Summary */}
+      {/* Live Stock, Stock IN, Self/Sample & Reorder KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <KpiCard
-          label={`Baseline (${carryoverFromDate || dateKey})`}
-          value={
-            carryoverFromDate
-              ? 'CARRIED OVER'
-              : openingShift?.entries?.length
-                ? openingShift.status
-                : 'NOT STARTED'
-          }
+          label="Present Stock (Now)"
+          value={`${verifiedCount} Verified / ${liveAlgoCount} Algo`}
           subtitle={
             carryoverFromDate
-              ? `Auto-carried from ${carryoverFromDate} closing • no re-entry needed`
-              : openingShift?.entries?.length
-                ? `By ${openingShift.staffName} • ${openingShift.entries.length} checked`
-                : 'Enter initial baseline or + Stock IN'
+              ? `Carried from ${carryoverFromDate} closing • live POS deducted`
+              : 'Log Stock IN or Closing counts'
           }
           badgeText={carryoverFromDate || undefined}
-          badgeColor={
-            carryoverFromDate || openingShift?.status === 'SUBMITTED' ? 'success' : 'warning'
-          }
+          badgeColor={verifiedCount > 0 || liveAlgoCount > 0 ? 'success' : 'warning'}
         />
         <KpiCard
-          label={`Closing (${dateKey})`}
-          value={
-            closingShift?.entries?.length
-              ? `${closingShift.entries.length} Counted`
-              : closingShift?.status || 'NOT STARTED'
-          }
-          subtitle={
-            closingShift?.entries?.length
-              ? `Source of truth • ${closingShift.staffName}`
-              : 'Update Closing count at day end'
-          }
-          badgeText={closingShift ? formatIstTime(closingShift.lastUpdatedAt) : undefined}
-          badgeColor={closingShift?.entries?.length ? 'success' : 'default'}
-        />
-        <KpiCard
-          label="Stock IN & Reorder"
-          value={`${purchasedInCount} In / ${reorders.length} Low`}
+          label={`Stock IN (${dateKey})`}
+          value={`${purchasedInCount} Deliveries In`}
           subtitle="Added via + Stock IN or Purchase Bills"
-          badgeColor={reorders.length > 0 ? 'warning' : 'success'}
-          icon={<AlertTriangle className="h-4 w-4" />}
+          badgeColor={purchasedInCount > 0 ? 'success' : 'default'}
+          icon={<Plus className="h-4 w-4" />}
         />
         <KpiCard
-          label="Zone Catalog SKUs"
-          value={String(catalog.length)}
-          subtitle="Across 4 temperature storage zones"
-          icon={<Refrigerator className="h-4 w-4" />}
+          label="Self / Testing / Samples"
+          value={`${internalEntries.length} Logged`}
+          subtitle="Staff drinks, dial-in cups, samples & spills"
+          badgeColor={internalEntries.length > 0 ? 'warning' : 'default'}
+          icon={<Coffee className="h-4 w-4" />}
+        />
+        <KpiCard
+          label="Variance & Reorder"
+          value={`${diffAlertCount} Diffs / ${reorders.length} Low`}
+          subtitle="Physical vs Algo alerts & low-stock items"
+          badgeColor={diffAlertCount > 0 || reorders.length > 0 ? 'warning' : 'success'}
+          icon={<AlertTriangle className="h-4 w-4" />}
         />
       </div>
 
-      {/* Tabs + Date + Add */}
+      {/* Tabs + Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Tabs
           selectedKey={tab}
@@ -356,7 +518,11 @@ export default function AdminKitchenPage() {
           <Tabs.ListContainer>
             <Tabs.List aria-label="Kitchen inventory tabs">
               <Tabs.Tab id="VARIANCE" className="text-xs px-3.5">
-                Dual Stock: Physical vs Algo
+                Column Stock Ledger
+                <Tabs.Indicator />
+              </Tabs.Tab>
+              <Tabs.Tab id="MOVEMENTS" className="text-xs px-3.5">
+                Movements & Samples ({stockInEvents.length + internalEntries.length})
                 <Tabs.Indicator />
               </Tabs.Tab>
               <Tabs.Tab id="REORDER" className="text-xs px-3.5">
@@ -364,7 +530,7 @@ export default function AdminKitchenPage() {
                 <Tabs.Indicator />
               </Tabs.Tab>
               <Tabs.Tab id="CATALOG" className="text-xs px-3.5">
-                Zone Catalog ({catalog.length})
+                Relations & Catalog ({catalog.length})
                 <Tabs.Indicator />
               </Tabs.Tab>
             </Tabs.List>
@@ -392,11 +558,24 @@ export default function AdminKitchenPage() {
           <Button
             size="sm"
             variant="outline"
+            className="border-warning/50 text-warning"
+            onPress={() => openInternalUsageModal()}
+          >
+            <Coffee className="h-3.5 w-3.5" />
+            <span>+ Self / Sample / Test</span>
+          </Button>
+          <Button size="sm" variant="outline" onPress={downloadAuditCsv}>
+            <Download className="h-3.5 w-3.5" />
+            <span>CSV</span>
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
             isDisabled={syncingMaster}
             onPress={syncLatestClosingToMaster}
           >
             <RefreshCw className={`h-3.5 w-3.5 text-success ${syncingMaster ? 'animate-spin' : ''}`} />
-            <span>{syncingMaster ? 'Syncing...' : 'Sync Stock to Master'}</span>
+            <span>{syncingMaster ? 'Syncing...' : 'Sync Master'}</span>
           </Button>
           <Button
             size="sm"
@@ -410,6 +589,8 @@ export default function AdminKitchenPage() {
                 unitLabel: 'pcs',
                 containerLabel: '',
                 packSize: 1,
+                cartonSize: 0,
+                cartonLabel: 'cartons',
                 minStockThreshold: 10,
                 targetStockLevel: 30,
                 isActive: true,
@@ -418,7 +599,7 @@ export default function AdminKitchenPage() {
             }}
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>Add Kitchen Item</span>
+            <span>Add Item</span>
           </Button>
         </div>
       </div>
@@ -457,18 +638,21 @@ export default function AdminKitchenPage() {
               <Table.ScrollContainer>
                 <Table.Content aria-label="Kitchen shift variance">
                   <Table.Header>
-                    <Table.Column isRowHeader>Item & Pack</Table.Column>
-                    <Table.Column>Prev Closing + IN</Table.Column>
-                    <Table.Column>Algorithmic Left (POS)</Table.Column>
-                    <Table.Column>Closing Check (Physical)</Table.Column>
+                    <Table.Column isRowHeader>Item & 3-Tier Relation</Table.Column>
+                    <Table.Column>Opening (Carry)</Table.Column>
+                    <Table.Column>Stock IN (+)</Table.Column>
+                    <Table.Column>POS Consumed (−)</Table.Column>
+                    <Table.Column>Self / Sample (−)</Table.Column>
+                    <Table.Column>Present Stock (Live)</Table.Column>
+                    <Table.Column>Closing Check</Table.Column>
                     <Table.Column className="text-right">Double-Check Diff</Table.Column>
-                    <Table.Column>Status</Table.Column>
-                    <Table.Column className="text-right">Stock IN / Closing</Table.Column>
+                    <Table.Column className="text-right">Actions</Table.Column>
                   </Table.Header>
                   <Table.Body>
                     {filteredVariance.map((r) => {
                       const usesPacks = usesSealedOpenedMode(r.item.countingMode);
                       const packWord = (r.item.containerLabel || 'packs').trim() || 'packs';
+                      const rel = relationByKitchenId.get(r.item.id);
                       const openBd =
                         r.openingQty !== null
                           ? formatSealedAndOpenedBreakdown(
@@ -479,9 +663,15 @@ export default function AdminKitchenPage() {
                               r.openingOpenedRemainingQty
                             )
                           : null;
-                      const algoBd =
-                        r.algoRemainingQty !== null
-                          ? formatSealedAndOpenedBreakdown(r.item, r.algoRemainingQty)
+                      const presentBd =
+                        r.presentStockQty !== null
+                          ? formatSealedAndOpenedBreakdown(
+                              r.item,
+                              r.presentStockQty,
+                              r.closingQty !== null ? r.closingSealedQty : undefined,
+                              r.closingQty !== null ? r.closingOpenedQty : undefined,
+                              r.closingQty !== null ? r.closingOpenedRemainingQty : undefined
+                            )
                           : null;
                       const closeBd =
                         r.closingQty !== null
@@ -501,9 +691,7 @@ export default function AdminKitchenPage() {
                               {r.item.iconEmoji} {r.item.name}
                             </p>
                             <p className="text-[11px] text-muted">
-                              {usesPacks && r.item.packSize > 1
-                                ? `1 ${packWord.replace(/s$/, '')} = ${formatHumanUnitQty(r.item.packSize, r.item.unitLabel)}`
-                                : r.item.unitLabel}
+                              {rel?.relationLabel || formatThreeTierRelation(r.item)}
                             </p>
                           </Table.Cell>
 
@@ -522,38 +710,90 @@ export default function AdminKitchenPage() {
                             ) : (
                               <span className="text-xs text-muted">—</span>
                             )}
-                            {r.purchasedInQty > 0 ? (
-                              <p className="text-[11px] font-bold text-success tabular-nums mt-0.5">
-                                + In:{' '}
-                                {usesPacks && r.item.packSize > 1
-                                  ? `${formatCompactQty(r.purchasedInPacks)} ${packWord} (${formatHumanUnitQty(r.purchasedInQty, r.item.unitLabel)})`
-                                  : formatHumanUnitQty(r.purchasedInQty, r.item.unitLabel)}
-                              </p>
-                            ) : null}
                           </Table.Cell>
 
                           <Table.Cell>
-                            {algoBd ? (
+                            {r.purchasedInQty > 0 ? (
+                              <div>
+                                <p className="text-xs font-bold text-success tabular-nums">
+                                  +{formatHumanUnitQty(r.purchasedInQty, r.item.unitLabel)}
+                                </p>
+                                {usesPacks && r.item.packSize > 1 ? (
+                                  <p className="text-[10px] text-muted tabular-nums">
+                                    +{formatCompactQty(r.purchasedInPacks)} {packWord}
+                                    {r.cartonSize > 1 && r.purchasedInPacks >= r.cartonSize
+                                      ? ` (${formatCompactQty(r.purchasedInPacks / r.cartonSize)} ${r.cartonLabel})`
+                                      : ''}
+                                  </p>
+                                ) : null}
+                              </div>
+                            ) : (
+                              <span className="text-xs text-muted">—</span>
+                            )}
+                          </Table.Cell>
+
+                          <Table.Cell>
+                            {r.posExpectedUsed !== null && r.posExpectedUsed > 0 ? (
                               <div>
                                 <p className="text-xs font-bold text-accent tabular-nums">
-                                  {algoBd.primaryLabel}
+                                  −{formatHumanUnitQty(r.posExpectedUsed, r.item.unitLabel)}
+                                </p>
+                                {r.posExpectedPacks !== null && r.posExpectedPacks > 0 ? (
+                                  <p className="text-[10px] text-muted tabular-nums">
+                                    ({formatCompactQty(r.posExpectedPacks)} {packWord})
+                                  </p>
+                                ) : null}
+                              </div>
+                            ) : (
+                              <span className="text-xs text-muted">—</span>
+                            )}
+                          </Table.Cell>
+
+                          <Table.Cell>
+                            {r.internalUsedQty > 0 ? (
+                              <div>
+                                <p className="text-xs font-bold text-warning tabular-nums">
+                                  −{formatHumanUnitQty(r.internalUsedQty, r.item.unitLabel)}
                                 </p>
                                 <p className="text-[10px] text-muted tabular-nums">
-                                  {r.posExpectedUsed !== null && r.posExpectedUsed > 0
-                                    ? `−POS: ${
-                                        r.posExpectedPacks !== null && r.posExpectedPacks > 0
-                                          ? `${formatCompactQty(r.posExpectedPacks)} ${packWord} (${formatHumanUnitQty(r.posExpectedUsed, r.item.unitLabel)})`
-                                          : formatHumanUnitQty(r.posExpectedUsed, r.item.unitLabel)
-                                      }`
-                                    : 'No POS orders yet'}
+                                  {[
+                                    r.internalBreakdown.staff > 0 ? `Staff` : '',
+                                    r.internalBreakdown.testing > 0 ? `Test` : '',
+                                    r.internalBreakdown.sample > 0 ? `Sample` : '',
+                                    r.internalBreakdown.wastage > 0 ? `Waste` : '',
+                                  ]
+                                    .filter(Boolean)
+                                    .join('/')}
                                 </p>
                               </div>
                             ) : (
-                              <span className="text-xs text-muted">
-                                {r.posExpectedUsed !== null
-                                  ? `−${formatHumanUnitQty(r.posExpectedUsed, r.item.unitLabel)}`
-                                  : '—'}
-                              </span>
+                              <span className="text-xs text-muted">—</span>
+                            )}
+                          </Table.Cell>
+
+                          <Table.Cell>
+                            {presentBd ? (
+                              <div className="space-y-0.5">
+                                <div className="flex items-center gap-1.5">
+                                  <p className="text-xs font-bold text-foreground tabular-nums">
+                                    {presentBd.primaryLabel}
+                                  </p>
+                                  <Chip
+                                    size="sm"
+                                    variant="soft"
+                                    color={r.presentStockSource === 'VERIFIED' ? 'success' : 'accent'}
+                                  >
+                                    {r.presentStockSource === 'VERIFIED' ? 'VERIFIED' : 'ALGO'}
+                                  </Chip>
+                                </div>
+                                {presentBd.secondaryLabel ? (
+                                  <p className="text-[10px] text-muted tabular-nums">
+                                    {presentBd.secondaryLabel}
+                                  </p>
+                                ) : null}
+                              </div>
+                            ) : (
+                              <span className="text-xs text-muted">Not set</span>
                             )}
                           </Table.Cell>
 
@@ -563,28 +803,14 @@ export default function AdminKitchenPage() {
                                 <p className="text-xs font-bold text-foreground tabular-nums">
                                   {closeBd.primaryLabel}
                                 </p>
-                                {closeBd.secondaryLabel ? (
-                                  <p className="text-[10px] text-muted tabular-nums">
-                                    {closeBd.secondaryLabel}
-                                  </p>
-                                ) : null}
                                 {r.consumedQty !== null ? (
                                   <p className="text-[10px] text-muted tabular-nums">
-                                    Used: {formatHumanUnitQty(r.consumedQty, r.item.unitLabel)}
+                                    Total Used: {formatHumanUnitQty(r.consumedQty, r.item.unitLabel)}
                                   </p>
                                 ) : null}
                               </div>
-                            ) : openBd ? (
-                              <div>
-                                <p className="text-xs text-muted tabular-nums">
-                                  {openBd.primaryLabel}
-                                </p>
-                                <span className="text-[10px] text-warning">
-                                  Pending closing count
-                                </span>
-                              </div>
                             ) : (
-                              <span className="text-xs text-muted">Not entered</span>
+                              <span className="text-[11px] text-warning">Pending closing</span>
                             )}
                           </Table.Cell>
 
@@ -610,32 +836,24 @@ export default function AdminKitchenPage() {
                             )}
                           </Table.Cell>
 
-                          <Table.Cell>
-                            <Chip
-                              size="sm"
-                              variant="soft"
-                              color={
-                                r.latestStatus === 'RED'
-                                  ? 'danger'
-                                  : r.latestStatus === 'ORANGE'
-                                    ? 'warning'
-                                    : 'success'
-                              }
-                            >
-                              {r.latestStatus}
-                            </Chip>
-                          </Table.Cell>
-
                           <Table.Cell className="text-right whitespace-nowrap">
-                            <div className="flex items-center justify-end gap-1.5">
+                            <div className="flex items-center justify-end gap-1">
                               <Button
                                 size="sm"
                                 variant="outline"
-                                className="border-success/40 text-success"
+                                className="border-success/40 text-success px-2"
                                 onPress={() => openStockInModal(r)}
                               >
                                 <Plus className="h-3.5 w-3.5" />
                                 <span>IN</span>
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="border-warning/40 text-warning px-2"
+                                onPress={() => openInternalUsageModal(r)}
+                              >
+                                <Coffee className="h-3.5 w-3.5" />
                               </Button>
                               <Button
                                 size="sm"
@@ -656,6 +874,101 @@ export default function AdminKitchenPage() {
             </Table>
           </Card.Content>
         </Card>
+      ) : tab === 'MOVEMENTS' ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <Card className="border border-border/80">
+            <Card.Header className="pb-2 flex flex-row items-center justify-between">
+              <div>
+                <p className="text-sm font-bold">Stock IN Deliveries ({stockInEvents.length})</p>
+                <p className="text-[11px] text-muted">Direct Kitchen IN + Purchase Bills on {dateKey}</p>
+              </div>
+              <Button size="sm" variant="outline" onPress={() => openStockInModal()}>
+                <Plus className="h-3.5 w-3.5 text-success" />
+                <span>Add IN</span>
+              </Button>
+            </Card.Header>
+            <Card.Content className="p-3 space-y-2">
+              {stockInEvents.length === 0 ? (
+                <p className="text-xs text-muted py-6 text-center">No Stock IN deliveries recorded for {dateKey}.</p>
+              ) : (
+                stockInEvents.map((ev, i) => (
+                  <div
+                    key={`${ev.orderId}_${ev.kitchenItemId}_${i}`}
+                    className="rounded-xl border border-separator bg-surface-secondary/40 p-3 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div>
+                      <p className="font-bold text-foreground">
+                        {ev.itemName}{' '}
+                        <span className="text-success">
+                          +{formatHumanUnitQty(ev.addedQty, ev.unitLabel)}
+                        </span>
+                      </p>
+                      <p className="text-[11px] text-muted">
+                        {ev.orderId} • {ev.supplierName} • {formatIstTime(ev.timestamp)}
+                      </p>
+                    </div>
+                    <Chip size="sm" variant="soft" color="success">
+                      {ev.quantity} {ev.unit}
+                    </Chip>
+                  </div>
+                ))
+              )}
+            </Card.Content>
+          </Card>
+
+          <Card className="border border-border/80">
+            <Card.Header className="pb-2 flex flex-row items-center justify-between">
+              <div>
+                <p className="text-sm font-bold">Self / Testing / Samples ({internalEntries.length})</p>
+                <p className="text-[11px] text-muted">Excluded from POS revenue but deducted from Algo Stock</p>
+              </div>
+              <Button size="sm" variant="outline" onPress={() => openInternalUsageModal()}>
+                <Coffee className="h-3.5 w-3.5 text-warning" />
+                <span>Log Drink / Sample</span>
+              </Button>
+            </Card.Header>
+            <Card.Content className="p-3 space-y-2">
+              {internalEntries.length === 0 ? (
+                <p className="text-xs text-muted py-6 text-center">No Self, Testing, or Sample logs for {dateKey}.</p>
+              ) : (
+                internalEntries.map((ie) => (
+                  <div
+                    key={ie.id}
+                    className="rounded-xl border border-separator bg-surface-secondary/40 p-3 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <Chip size="sm" variant="soft" color={ie.category === 'WASTAGE' ? 'danger' : 'warning'}>
+                          {ie.category}
+                        </Chip>
+                        <span className="font-bold text-foreground">
+                          {ie.kitchenItemName} (−{formatHumanUnitQty(ie.quantity, ie.unitLabel)})
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-muted">
+                        {ie.sourceType === 'MENU_ITEM' && ie.menuItemName
+                          ? `${ie.menuQty || 1}× ${ie.menuItemName} • `
+                          : ''}
+                        By {ie.staffName} at {formatIstTime(ie.timestamp)}
+                        {ie.note ? ` • "${ie.note}"` : ''}
+                      </p>
+                    </div>
+                    <Button
+                      isIconOnly
+                      size="sm"
+                      variant="ghost"
+                      className="text-danger"
+                      onPress={() => deleteInternalEntry(ie.id)}
+                      aria-label="Delete internal usage entry"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                ))
+              )}
+            </Card.Content>
+          </Card>
+        </div>
       ) : tab === 'REORDER' ? (
         filteredReorders.length === 0 ? (
           <Card className="border border-border/80">
@@ -705,61 +1018,73 @@ export default function AdminKitchenPage() {
           <Card.Content className="p-3">
             <Table variant="secondary">
               <Table.ScrollContainer>
-                <Table.Content aria-label="Kitchen zone catalog">
+                <Table.Content aria-label="Kitchen zone catalog & relations">
                   <Table.Header>
                     <Table.Column isRowHeader>Item</Table.Column>
                     <Table.Column>Zone</Table.Column>
-                    <Table.Column>Counting Mode</Table.Column>
-                    <Table.Column className="text-right">Pack Size</Table.Column>
-                    <Table.Column className="text-right">Min</Table.Column>
-                    <Table.Column className="text-right">Target</Table.Column>
+                    <Table.Column>3-Tier Relation (Carton → Pack → Unit)</Table.Column>
+                    <Table.Column>Linked Master & Recipes</Table.Column>
+                    <Table.Column className="text-right">Min / Target</Table.Column>
                     <Table.Column className="text-right">Actions</Table.Column>
                   </Table.Header>
                   <Table.Body>
-                    {filteredCatalog.map((item) => (
-                      <Table.Row key={item.id} id={item.id}>
-                        <Table.Cell className="font-semibold">
-                          {item.iconEmoji} {item.name}
-                        </Table.Cell>
-                        <Table.Cell className="text-xs text-muted">{item.sectionId}</Table.Cell>
-                        <Table.Cell className="text-xs text-muted">{item.countingMode}</Table.Cell>
-                        <Table.Cell className="text-right text-xs tabular-nums">
-                          {item.packSize} {item.unitLabel}
-                        </Table.Cell>
-                        <Table.Cell className="text-right text-xs tabular-nums">
-                          {item.minStockThreshold}
-                        </Table.Cell>
-                        <Table.Cell className="text-right text-xs tabular-nums">
-                          {item.targetStockLevel}
-                        </Table.Cell>
-                        <Table.Cell className="text-right">
-                          <div className="flex items-center justify-end gap-1">
-                            <Button
-                              isIconOnly
-                              size="sm"
-                              variant="ghost"
-                              onPress={() => {
-                                setEditItem(item);
-                                setItemModal(true);
-                              }}
-                              aria-label={`Edit ${item.name}`}
-                            >
-                              <Edit2 className="h-3.5 w-3.5" />
-                            </Button>
-                            <Button
-                              isIconOnly
-                              size="sm"
-                              variant="ghost"
-                              className="text-danger"
-                              onPress={() => deleteCatalogItem(item)}
-                              aria-label={`Delete ${item.name}`}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
-                        </Table.Cell>
-                      </Table.Row>
-                    ))}
+                    {filteredCatalog.map((item) => {
+                      const rel = relationByKitchenId.get(item.id);
+                      return (
+                        <Table.Row key={item.id} id={item.id}>
+                          <Table.Cell className="font-semibold">
+                            {item.iconEmoji} {item.name}
+                          </Table.Cell>
+                          <Table.Cell className="text-xs text-muted">{item.sectionId}</Table.Cell>
+                          <Table.Cell className="text-xs font-medium text-foreground">
+                            {formatThreeTierRelation(item)}
+                          </Table.Cell>
+                          <Table.Cell className="text-xs text-muted">
+                            {rel?.masterName ? (
+                              <span>
+                                {rel.masterName} • {rel.linkedRecipesCount} recipes
+                              </span>
+                            ) : (
+                              'Unlinked'
+                            )}
+                          </Table.Cell>
+                          <Table.Cell className="text-right text-xs tabular-nums">
+                            {item.minStockThreshold} / {item.targetStockLevel}
+                          </Table.Cell>
+                          <Table.Cell className="text-right">
+                            <div className="flex items-center justify-end gap-1">
+                              <Button
+                                isIconOnly
+                                size="sm"
+                                variant="ghost"
+                                onPress={() => {
+                                  const spec = resolveCartonSpec(item);
+                                  setEditItem({
+                                    ...item,
+                                    cartonSize: spec.cartonSize,
+                                    cartonLabel: spec.cartonLabel,
+                                  });
+                                  setItemModal(true);
+                                }}
+                                aria-label={`Edit ${item.name}`}
+                              >
+                                <Edit2 className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                isIconOnly
+                                size="sm"
+                                variant="ghost"
+                                className="text-danger"
+                                onPress={() => deleteCatalogItem(item)}
+                                aria-label={`Delete ${item.name}`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
+                          </Table.Cell>
+                        </Table.Row>
+                      );
+                    })}
                   </Table.Body>
                 </Table.Content>
               </Table.ScrollContainer>
@@ -872,53 +1197,103 @@ export default function AdminKitchenPage() {
             </div>
           </div>
 
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Label className="text-xs font-medium">Carton Size (packs / carton)</Label>
+              <Input
+                type="number"
+                step="1"
+                min="0"
+                variant="secondary"
+                value={String(editItem.cartonSize ?? 0)}
+                onChange={(e) =>
+                  setEditItem({ ...editItem, cartonSize: Number(e.target.value) })
+                }
+                placeholder="0 if no carton"
+              />
+            </div>
+            <div className="space-y-1">
+              <Label className="text-xs font-medium">Carton Label</Label>
+              <Input
+                type="text"
+                variant="secondary"
+                value={editItem.cartonLabel || 'cartons'}
+                onChange={(e) =>
+                  setEditItem({ ...editItem, cartonLabel: e.target.value })
+                }
+                placeholder="cartons / cases"
+              />
+            </div>
+          </div>
+
           <Button type="submit" variant="primary" fullWidth>
             Save Kitchen Item
           </Button>
         </form>
       </AdminModal>
 
-      {/* Update Physical Count Modal (Sealed + Opened + Live Double-Check Preview) */}
+      {/* Update Physical Count Modal (Cartons + Sealed Packs + Open Pack + Live Diff) */}
       <AdminModal
         isOpen={!!countRow}
         onClose={() => setCountRow(null)}
-        title={countRow ? `${countRow.item.iconEmoji} ${countRow.item.name} — Physical Count` : 'Physical Count'}
-        subtitle={
-          countRow
-            ? usesSealedOpenedMode(countRow.item.countingMode) && countRow.item.packSize > 1
-              ? `1 ${(countRow.item.containerLabel || 'pack').replace(/s$/, '')} = ${formatHumanUnitQty(countRow.item.packSize, countRow.item.unitLabel)}`
-              : `Tracked in ${countRow.item.unitLabel}`
-            : ''
-        }
+        title={countRow ? `${countRow.item.iconEmoji} ${countRow.item.name} — Closing Physical Check` : 'Closing Check'}
+        subtitle={countRow ? formatThreeTierRelation(countRow.item) : ''}
       >
         {countRow ? (
           <form onSubmit={savePhysicalCount} className="space-y-4">
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="rounded-xl border border-separator bg-surface-secondary/50 p-3">
-                <p className="text-muted">Opening + Purchased In</p>
-                <p className="font-bold text-sm mt-0.5 tabular-nums">
-                  {countRow.availableQty !== null
-                    ? formatSealedAndOpenedBreakdown(countRow.item, countRow.availableQty).primaryLabel
-                    : 'Not set yet'}
-                </p>
-              </div>
-              <div className="rounded-xl border border-separator bg-surface-secondary/50 p-3">
-                <p className="text-muted">Algorithmic POS Expected</p>
-                <p className="font-bold text-sm text-accent mt-0.5 tabular-nums">
-                  {countRow.algoRemainingQty !== null
-                    ? formatSealedAndOpenedBreakdown(countRow.item, countRow.algoRemainingQty).primaryLabel
-                    : '—'}
-                </p>
-              </div>
+            <div className="rounded-xl border border-separator bg-surface-secondary/50 p-3 text-xs space-y-1">
+              <p className="text-muted">
+                Formula: Carryover{' '}
+                <strong>
+                  {countRow.openingQty !== null
+                    ? formatHumanUnitQty(countRow.openingQty, countRow.item.unitLabel)
+                    : '0'}
+                </strong>
+                {' + IN '}
+                <strong className="text-success">
+                  {formatHumanUnitQty(countRow.purchasedInQty, countRow.item.unitLabel)}
+                </strong>
+                {' − POS '}
+                <strong className="text-accent">
+                  {formatHumanUnitQty(countRow.posExpectedUsed ?? 0, countRow.item.unitLabel)}
+                </strong>
+                {' − Self/Sample '}
+                <strong className="text-warning">
+                  {formatHumanUnitQty(countRow.internalUsedQty, countRow.item.unitLabel)}
+                </strong>
+              </p>
+              <p className="font-bold text-accent">
+                Expected Algorithmic Remaining:{' '}
+                {countRow.algoRemainingQty !== null
+                  ? formatSealedAndOpenedBreakdown(countRow.item, countRow.algoRemainingQty).primaryLabel
+                  : '—'}
+              </p>
             </div>
 
             {usesSealedOpenedMode(countRow.item.countingMode) ? (
-              <div className="grid grid-cols-2 gap-3">
+              <div className={`grid ${countRow.cartonSize > 1 ? 'grid-cols-3' : 'grid-cols-2'} gap-3`}>
+                {countRow.cartonSize > 1 ? (
+                  <div className="space-y-1">
+                    <Label className="text-xs font-medium">
+                      {countRow.cartonLabel} (×{countRow.cartonSize})
+                    </Label>
+                    <Input
+                      type="number"
+                      step="1"
+                      min="0"
+                      variant="secondary"
+                      value={cartonsCountInput}
+                      onChange={(e) => setCartonsCountInput(e.target.value)}
+                      className="text-center font-bold tabular-nums"
+                    />
+                  </div>
+                ) : null}
                 <div className="space-y-1">
                   <Label className="text-xs font-medium">
-                    Sealed {(countRow.item.containerLabel || 'Packs').trim()}
+                    {countRow.cartonSize > 1 ? 'Loose ' : 'Sealed '}
+                    {(countRow.item.containerLabel || 'Packs').trim()}
                   </Label>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1">
                     <Button
                       size="sm"
                       variant="outline"
@@ -953,7 +1328,7 @@ export default function AdminKitchenPage() {
 
                 <div className="space-y-1">
                   <Label className="text-xs font-medium">
-                    Opened Pack Left (
+                    Open Pack (
                     {countRow.item.countingMode === 'SEALED_AND_PERCENTAGE'
                       ? '%'
                       : countRow.item.unitLabel}
@@ -1015,7 +1390,10 @@ export default function AdminKitchenPage() {
 
             {(() => {
               const usesPacks = usesSealedOpenedMode(countRow.item.countingMode);
-              const s = usesPacks ? Math.max(0, Number(sealedInput || 0)) : 0;
+              const cSize = countRow.cartonSize > 1 ? countRow.cartonSize : 0;
+              const cCount = usesPacks && cSize > 1 ? Math.max(0, Number(cartonsCountInput || 0)) : 0;
+              const sLoose = usesPacks ? Math.max(0, Number(sealedInput || 0)) : 0;
+              const s = cCount * cSize + sLoose;
               const oRem = Math.max(0, Number(openRemInput || 0));
               const oCount = usesPacks && oRem > 0 ? 1 : 0;
               const nextTotal = calculateTotalUsableQty(
@@ -1068,25 +1446,28 @@ export default function AdminKitchenPage() {
         ) : null}
       </AdminModal>
 
-      {/* Add Stock IN (Received Delivery) Modal */}
+      {/* Add Stock IN (Cartons + Sealed Packs + Loose) Modal */}
       <AdminModal
         isOpen={stockInModal}
         onClose={() => setStockInModal(false)}
         title="Add Stock IN (Received)"
-        subtitle="Adds newly arrived stock to Running Kitchen Stock, Master Stock & Purchase Ledger"
+        subtitle="Adds incoming cartons, sealed packs, or weight directly to Running Stock & Purchase Ledger"
       >
         {(() => {
           const selItem = catalog.find((c) => c.id === stockInItemId);
           const selRow = varianceRows.find((v) => v.item.id === stockInItemId);
           const usesPacks = selItem ? usesSealedOpenedMode(selItem.countingMode) : false;
           const packSize = selItem && selItem.packSize > 0 ? selItem.packSize : 1;
+          const spec = selItem ? resolveCartonSpec(selItem) : { cartonSize: 0, cartonLabel: 'cartons' };
+          const cQty = usesPacks && spec.cartonSize > 1 ? Math.max(0, Number(stockInCartons || 0)) : 0;
           const sQty = usesPacks ? Math.max(0, Number(stockInSealed || 0)) : 0;
+          const totalSealed = cQty * (spec.cartonSize || 0) + sQty;
           const lQty = Math.max(0, Number(stockInLoose || 0));
           const addedTotal = usesPacks
-            ? sQty * packSize + lQty
+            ? totalSealed * packSize + lQty
             : lQty > 0
               ? lQty
-              : sQty * packSize;
+              : totalSealed * packSize;
           const curAvail = selRow?.availableQty ?? selRow?.openingQty ?? 0;
           const newAvail = curAvail + addedTotal;
 
@@ -1099,6 +1480,7 @@ export default function AdminKitchenPage() {
                   onChange={(e) => {
                     const nextId = e.target.value;
                     setStockInItemId(nextId);
+                    setStockInCartons('0');
                     const nextItem = catalog.find((c) => c.id === nextId);
                     if (nextItem && usesSealedOpenedMode(nextItem.countingMode)) {
                       setStockInSealed('1');
@@ -1115,21 +1497,33 @@ export default function AdminKitchenPage() {
                     .filter((c) => c.isActive)
                     .map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.iconEmoji} {c.name} ({c.unitLabel}
-                        {usesSealedOpenedMode(c.countingMode) && c.packSize > 1
-                          ? `, 1 ${c.containerLabel || 'pack'} = ${formatHumanUnitQty(c.packSize, c.unitLabel)}`
-                          : ''}
-                        )
+                        {c.iconEmoji} {c.name} ({formatThreeTierRelation(c)})
                       </option>
                     ))}
                 </select>
               </div>
 
               {selItem && usesPacks ? (
-                <div className="grid grid-cols-2 gap-3">
+                <div className={`grid ${spec.cartonSize > 1 ? 'grid-cols-3' : 'grid-cols-2'} gap-3`}>
+                  {spec.cartonSize > 1 ? (
+                    <div className="space-y-1">
+                      <Label className="text-xs font-medium">
+                        {spec.cartonLabel} (×{spec.cartonSize})
+                      </Label>
+                      <Input
+                        type="number"
+                        step="1"
+                        min="0"
+                        variant="secondary"
+                        value={stockInCartons}
+                        onChange={(e) => setStockInCartons(e.target.value)}
+                        className="font-bold tabular-nums"
+                      />
+                    </div>
+                  ) : null}
                   <div className="space-y-1">
                     <Label className="text-xs font-medium">
-                      Sealed {(selItem.containerLabel || 'Packs').trim()} Received
+                      Sealed {(selItem.containerLabel || 'Packs').trim()}
                     </Label>
                     <Input
                       type="number"
@@ -1232,6 +1626,131 @@ export default function AdminKitchenPage() {
             </form>
           );
         })()}
+      </AdminModal>
+
+      {/* Self / Testing / Sample Modal */}
+      <AdminModal
+        isOpen={internalModal}
+        onClose={() => setInternalModal(false)}
+        title="Log Self / Testing / Sample Usage"
+        subtitle="Deducts non-POS drinks or ingredients from Live Algo Stock so Closing Variance stays accurate"
+      >
+        <form onSubmit={saveInternalUsage} className="space-y-4">
+          <div className="flex flex-wrap gap-1.5">
+            {(['STAFF', 'TESTING', 'SAMPLE', 'WASTAGE'] as KitchenInternalCategory[]).map((cat) => (
+              <Button
+                key={cat}
+                size="sm"
+                variant={internalCategory === cat ? 'primary' : 'outline'}
+                onPress={() => setInternalCategory(cat)}
+              >
+                {cat === 'STAFF'
+                  ? 'Self / Staff'
+                  : cat === 'TESTING'
+                    ? 'Testing / Dial-in'
+                    : cat === 'SAMPLE'
+                      ? 'Customer Sample'
+                      : 'Wastage / Spill'}
+              </Button>
+            ))}
+          </div>
+
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              variant={internalSourceType === 'MENU_ITEM' ? 'primary' : 'outline'}
+              onPress={() => setInternalSourceType('MENU_ITEM')}
+            >
+              By Menu Drink / Food
+            </Button>
+            <Button
+              size="sm"
+              variant={internalSourceType === 'INGREDIENT' ? 'primary' : 'outline'}
+              onPress={() => setInternalSourceType('INGREDIENT')}
+            >
+              By Raw Ingredient
+            </Button>
+          </div>
+
+          {internalSourceType === 'MENU_ITEM' ? (
+            <div className="grid grid-cols-3 gap-3">
+              <div className="col-span-2 space-y-1">
+                <Label className="text-xs font-medium">Menu Item</Label>
+                <select
+                  value={internalMenuId}
+                  onChange={(e) => setInternalMenuId(Number(e.target.value))}
+                  aria-label="Menu item for internal usage"
+                  className="w-full rounded-xl border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+                >
+                  {menuItems.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name} ({m.category})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs font-medium">Cups / Qty</Label>
+                <Input
+                  type="number"
+                  min="1"
+                  step="1"
+                  variant="secondary"
+                  value={internalMenuQty}
+                  onChange={(e) => setInternalMenuQty(e.target.value)}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-3 gap-3">
+              <div className="col-span-2 space-y-1">
+                <Label className="text-xs font-medium">Kitchen Ingredient</Label>
+                <select
+                  value={internalKitchenId}
+                  onChange={(e) => setInternalKitchenId(e.target.value)}
+                  aria-label="Ingredient for internal usage"
+                  className="w-full rounded-xl border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+                >
+                  {catalog
+                    .filter((c) => c.isActive)
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.iconEmoji} {c.name} ({c.unitLabel})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs font-medium">
+                  Qty ({catalog.find((c) => c.id === internalKitchenId)?.unitLabel || 'pcs'})
+                </Label>
+                <Input
+                  type="number"
+                  min="0.01"
+                  step="0.01"
+                  variant="secondary"
+                  value={internalRawQty}
+                  onChange={(e) => setInternalRawQty(e.target.value)}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-1">
+            <Label className="text-xs font-medium">Reason / Note (optional)</Label>
+            <Input
+              type="text"
+              variant="secondary"
+              value={internalNote}
+              onChange={(e) => setInternalNote(e.target.value)}
+              placeholder="e.g. Sample iced latte for guest / Espresso dial-in"
+            />
+          </div>
+
+          <Button type="submit" variant="primary" fullWidth isDisabled={savingInternal}>
+            {savingInternal ? 'Logging...' : 'Log Self / Testing / Sample'}
+          </Button>
+        </form>
       </AdminModal>
     </div>
   );
