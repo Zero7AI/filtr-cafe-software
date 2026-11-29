@@ -86,6 +86,44 @@ export default function AdminInventoryPage() {
   // Ingredient Master Modal
   const [masterModal, setMasterModal] = useState(false);
   const [editMaster, setEditMaster] = useState<Partial<InventoryItem>>({});
+  const [alsoLogPurchase, setAlsoLogPurchase] = useState(false);
+  const [masterPurchaseQty, setMasterPurchaseQty] = useState('1');
+  const [masterSupplierName, setMasterSupplierName] = useState('Local Market');
+
+  const categoryChoices = useMemo(() => {
+    const defaults = [
+      'Produce & Fresh',
+      'Dairy & Liquids',
+      'Syrups & Sauces',
+      'Coffee & Tea',
+      'Bakery & Food',
+      'Spices & Condiments',
+      'Packaging',
+      'General',
+    ];
+    const set = new Set<string>(defaults);
+    for (const it of items) {
+      if (it.category?.trim()) set.add(it.category.trim());
+    }
+    if (editMaster.category?.trim()) set.add(editMaster.category.trim());
+    return Array.from(set);
+  }, [items, editMaster.category]);
+
+  const openNewMasterItemModal = () => {
+    setEditMaster({
+      name: '',
+      category: 'Produce & Fresh',
+      unit: 'kg',
+      standard_quantity: 1,
+      default_price: 0,
+      current_stock: 0,
+      is_active: true,
+    });
+    setAlsoLogPurchase(true);
+    setMasterPurchaseQty('1');
+    setMasterSupplierName('Local Market');
+    setMasterModal(true);
+  };
 
   const loadData = useCallback(async () => {
     try {
@@ -258,15 +296,18 @@ export default function AdminInventoryPage() {
         })),
       }),
     });
+    const d = await res.json().catch(() => ({}));
     if (res.ok) {
-      pushToast('Purchase bill saved & SKU price history updated', 'success');
+      const autoList: string[] = Array.isArray(d.autoCreatedSkus) ? d.autoCreatedSkus : [];
+      const extra = autoList.length > 0 ? ` • Added to Master: ${autoList.join(', ')}` : '';
+      pushToast(`Purchase bill saved & SKU price history updated${extra}`, 'success');
       setBillModal(false);
       setSupplierName('');
       setBillNotes('');
       setBillLines([{ item_name: '', quantity: 1, unit: 'kg', unit_price: 0 }]);
       loadData();
     } else {
-      pushToast('Failed to save bill', 'error');
+      pushToast(d.error || 'Failed to save bill', 'error');
     }
   };
 
@@ -288,14 +329,21 @@ export default function AdminInventoryPage() {
     const res = await fetch('/api/admin/inventory', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'upsertInventoryItem', ...editMaster }),
+      body: JSON.stringify({
+        action: 'upsertInventoryItem',
+        ...editMaster,
+        alsoLogPurchase: !editMaster.id && alsoLogPurchase,
+        purchase_qty: Math.max(0.01, Number(masterPurchaseQty || 1)),
+        supplier_name: masterSupplierName.trim() || 'Local Market',
+      }),
     });
+    const d = await res.json().catch(() => ({}));
     if (res.ok) {
-      pushToast(`Saved ${editMaster.name}`, 'success');
+      const suffix = d.loggedOrderId ? ` & logged bill ${d.loggedOrderId}` : '';
+      pushToast(`Saved ${editMaster.name}${suffix}`, 'success');
       setMasterModal(false);
       loadData();
     } else {
-      const d = await res.json().catch(() => ({}));
       pushToast(d.error || 'Failed to save ingredient', 'error');
     }
   };
@@ -408,6 +456,11 @@ export default function AdminInventoryPage() {
               />
             </label>
 
+            <Button size="sm" variant="outline" onPress={openNewMasterItemModal}>
+              <Package className="h-3.5 w-3.5 text-accent" />
+              <span>Add Item</span>
+            </Button>
+
             <Button size="sm" variant="primary" onPress={() => setBillModal(true)}>
               <Plus className="h-3.5 w-3.5" />
               <span>Add Bill</span>
@@ -479,24 +532,9 @@ export default function AdminInventoryPage() {
           )}
 
           {tab === 'MASTER' && (
-            <Button
-              size="sm"
-              variant="outline"
-              onPress={() => {
-                setEditMaster({
-                  name: '',
-                  category: 'Dairy & Liquids',
-                  unit: 'kg',
-                  standard_quantity: 1,
-                  default_price: 0,
-                  current_stock: 0,
-                  is_active: true,
-                });
-                setMasterModal(true);
-              }}
-            >
+            <Button size="sm" variant="outline" onPress={openNewMasterItemModal}>
               <Plus className="h-3.5 w-3.5 text-accent" />
-              <span>Add Master SKU</span>
+              <span>Add Item</span>
             </Button>
           )}
 
@@ -894,6 +932,14 @@ export default function AdminInventoryPage() {
               </Button>
             </div>
 
+            <div className="grid grid-cols-12 gap-2 px-1 text-[11px] font-semibold text-muted">
+              <span className="col-span-5">Ingredient (existing or new)</span>
+              <span className="col-span-2">Qty</span>
+              <span className="col-span-2">Unit</span>
+              <span className="col-span-2">Rate (₹)</span>
+              <span className="col-span-1" />
+            </div>
+
             {billLines.map((line, idx) => (
               <div key={idx} className="grid grid-cols-12 gap-2 items-center">
                 <Input
@@ -906,7 +952,7 @@ export default function AdminInventoryPage() {
                       prev.map((l, i) => (i === idx ? { ...l, item_name: e.target.value } : l))
                     )
                   }
-                  placeholder="Ingredient"
+                  placeholder="e.g. Banana, Onion, Honey Cinnamon"
                   required
                   className="col-span-5 text-xs"
                 />
@@ -924,17 +970,22 @@ export default function AdminInventoryPage() {
                   }
                   className="col-span-2 text-xs tabular-nums"
                 />
-                <Input
-                  type="text"
-                  variant="secondary"
+                <select
                   value={line.unit}
                   onChange={(e) =>
                     setBillLines((prev) =>
                       prev.map((l, i) => (i === idx ? { ...l, unit: e.target.value } : l))
                     )
                   }
-                  className="col-span-2 text-xs"
-                />
+                  aria-label="Bill line unit"
+                  className="col-span-2 rounded-xl border border-border bg-surface-secondary px-2 py-2 text-xs text-foreground"
+                >
+                  {['kg', 'g', 'L', 'ml', 'pcs', 'pack'].map((u) => (
+                    <option key={u} value={u}>
+                      {u}
+                    </option>
+                  ))}
+                </select>
                 <Input
                   type="number"
                   step="0.01"
@@ -970,6 +1021,9 @@ export default function AdminInventoryPage() {
                 <option key={it.id} value={it.name} />
               ))}
             </datalist>
+            <p className="text-[11px] text-muted">
+              Missing items (like Banana, Onion, or Honey Cinnamon) are automatically created in Ingredient Master & Recipes when saved.
+            </p>
           </div>
 
           <Button type="submit" variant="primary" fullWidth>
@@ -982,11 +1036,16 @@ export default function AdminInventoryPage() {
         </form>
       </AdminModal>
 
-      {/* Master SKU Modal */}
+      {/* Master SKU / Quick Add Item Modal */}
       <AdminModal
         isOpen={masterModal}
         onClose={() => setMasterModal(false)}
-        title={editMaster.id ? 'Edit Ingredient Master SKU' : 'New Ingredient Master SKU'}
+        title={editMaster.id ? 'Edit Ingredient Master SKU' : 'Add New Item / Ingredient'}
+        subtitle={
+          editMaster.id
+            ? undefined
+            : 'Adds item to Master & Recipes, and optionally logs your manual purchase price'
+        }
       >
         <form onSubmit={saveMasterItem} className="space-y-3">
           <TextField
@@ -995,27 +1054,41 @@ export default function AdminInventoryPage() {
             isRequired
             fullWidth
           >
-            <Label className="text-xs font-medium">Ingredient Name</Label>
-            <Input variant="secondary" />
+            <Label className="text-xs font-medium">Item / Ingredient Name</Label>
+            <Input variant="secondary" placeholder="e.g. Banana, Onion, Honey Cinnamon" />
           </TextField>
 
           <div className="grid grid-cols-2 gap-3">
-            <TextField
-              value={editMaster.category || 'General'}
-              onChange={(v) => setEditMaster({ ...editMaster, category: v })}
-              fullWidth
-            >
+            <div className="space-y-1">
               <Label className="text-xs font-medium">Category</Label>
-              <Input variant="secondary" />
-            </TextField>
-            <TextField
-              value={editMaster.unit || 'kg'}
-              onChange={(v) => setEditMaster({ ...editMaster, unit: v })}
-              fullWidth
-            >
+              <select
+                value={editMaster.category || 'Produce & Fresh'}
+                onChange={(e) => setEditMaster({ ...editMaster, category: e.target.value })}
+                aria-label="Ingredient category"
+                className="w-full rounded-xl border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+              >
+                {categoryChoices.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1">
               <Label className="text-xs font-medium">Unit</Label>
-              <Input variant="secondary" placeholder="kg, g, L, ml, pcs" />
-            </TextField>
+              <select
+                value={editMaster.unit || 'kg'}
+                onChange={(e) => setEditMaster({ ...editMaster, unit: e.target.value })}
+                aria-label="Ingredient unit"
+                className="w-full rounded-xl border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+              >
+                {['kg', 'g', 'L', 'ml', 'pcs', 'slices', 'serving'].map((u) => (
+                  <option key={u} value={u}>
+                    {u}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3">
@@ -1033,7 +1106,7 @@ export default function AdminInventoryPage() {
               />
             </div>
             <div className="space-y-1">
-              <Label className="text-xs font-medium">Default Pack Rate (₹)</Label>
+              <Label className="text-xs font-medium">Rate per Pack (₹)</Label>
               <Input
                 type="number"
                 step="0.01"
@@ -1046,6 +1119,54 @@ export default function AdminInventoryPage() {
               />
             </div>
           </div>
+
+          {!editMaster.id && (
+            <div className="rounded-xl border border-separator bg-surface-secondary/40 p-3 space-y-2.5">
+              <Switch
+                isSelected={alsoLogPurchase}
+                onChange={setAlsoLogPurchase}
+                size="sm"
+              >
+                <Switch.Content>
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                  <Label className="text-xs font-medium">
+                    Also log manual purchase into Price History & Stock
+                  </Label>
+                </Switch.Content>
+              </Switch>
+
+              {alsoLogPurchase && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label className="text-xs font-medium">
+                      Qty Bought ({editMaster.unit || 'kg'})
+                    </Label>
+                    <Input
+                      type="number"
+                      step="0.01"
+                      variant="secondary"
+                      fullWidth
+                      value={masterPurchaseQty}
+                      onChange={(e) => setMasterPurchaseQty(e.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs font-medium">Supplier / Source</Label>
+                    <Input
+                      type="text"
+                      variant="secondary"
+                      fullWidth
+                      value={masterSupplierName}
+                      onChange={(e) => setMasterSupplierName(e.target.value)}
+                      placeholder="e.g. Local Market"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           <Switch
             isSelected={editMaster.is_active !== false}
@@ -1061,7 +1182,7 @@ export default function AdminInventoryPage() {
           </Switch>
 
           <Button type="submit" variant="primary" fullWidth>
-            Save Master SKU
+            {editMaster.id ? 'Save Master SKU' : 'Save Item'}
           </Button>
         </form>
       </AdminModal>

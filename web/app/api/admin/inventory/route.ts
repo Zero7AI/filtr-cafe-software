@@ -4,7 +4,11 @@ import {
   applyLatestPurchasePrices,
   buildBillLedger,
   buildSkuPriceHistoryMatrix,
+  isLikelyNonIngredientHardware,
+  matchCatalogItem,
   normalizeCatalogItemUnit,
+  normalizeUnit,
+  resolvePackUnitPrice,
 } from '@/lib/domain/inventory';
 import {
   addPurchasedStockForLinesServer,
@@ -32,6 +36,78 @@ export const maxDuration = 60;
 
 const DEFAULT_SHEET_URL =
   'https://docs.google.com/spreadsheets/d/1UsUM0SLdDf4uHXhJuao96Twkd-Eq5Yxl4_VHM_sFw90/edit?gid=0#gid=0';
+
+async function generateNextPurchaseOrderId(
+  supabase: ReturnType<typeof getSupabaseAdmin>
+): Promise<string> {
+  const datePrefix = getIstCompactDate();
+  const likePrefix = `INV-${datePrefix}-`;
+  const { data: existingOrders } = await supabase
+    .from('inventory_orders')
+    .select('order_id')
+    .like('order_id', `${likePrefix}%`);
+
+  let maxSeq = 0;
+  for (const row of existingOrders || []) {
+    const seq = parseInt(String(row.order_id || '').split('-').pop() || '0', 10);
+    if (!Number.isNaN(seq) && seq > maxSeq) maxSeq = seq;
+  }
+  return `${likePrefix}${String(maxSeq + 1).padStart(3, '0')}`;
+}
+
+function inferItemCategory(name: string): string {
+  const n = name.toLowerCase();
+  if (/banana|onion|tomato|lemon|lime|mint|potato|corn|fruit|veg|chilli|ginger/.test(n)) {
+    return 'Produce & Fresh';
+  }
+  if (/milk|cream|butter|cheese|paneer|curd|yogurt/.test(n)) {
+    return 'Dairy & Liquids';
+  }
+  if (/syrup|honey|cinnamon|sauce|monin|caramel|hazelnut|vanilla|chocolate/.test(n)) {
+    return 'Syrups & Sauces';
+  }
+  if (/coffee|bean|tea|matcha|espresso/.test(n)) {
+    return 'Coffee & Tea';
+  }
+  if (/cup|lid|straw|tissue|box|pouch|fork|pack/.test(n)) {
+    return 'Packaging';
+  }
+  return 'General';
+}
+
+async function ensureMissingCatalogSkus(
+  supabase: ReturnType<typeof getSupabaseAdmin>,
+  linePayloads: InventoryOrderItem[],
+  catalog: InventoryItem[]
+): Promise<string[]> {
+  const createdNames: string[] = [];
+  for (const line of linePayloads) {
+    const cleanName = (line.item_name || '').trim();
+    if (!cleanName || isLikelyNonIngredientHardware(cleanName)) continue;
+    if (matchCatalogItem(cleanName, catalog)) continue;
+
+    const unit = normalizeCatalogItemUnit(normalizeUnit(line.unit || 'kg'), 1, cleanName);
+    const { data: inserted } = await supabase
+      .from('inventory_items')
+      .insert({
+        name: cleanName,
+        category: inferItemCategory(cleanName),
+        unit,
+        standard_quantity: 1,
+        default_price: Math.max(0, Number(line.unit_price || 0)),
+        current_stock: 0,
+        is_active: true,
+      })
+      .select('*')
+      .maybeSingle();
+
+    if (inserted) {
+      catalog.push(inserted as InventoryItem);
+      createdNames.push(cleanName);
+    }
+  }
+  return createdNames;
+}
 
 export async function GET() {
   const auth = await requireAdmin();
@@ -135,19 +211,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'At least one item is required' }, { status: 400 });
       }
 
-      const datePrefix = getIstCompactDate();
-      const likePrefix = `INV-${datePrefix}-`;
-      const { data: existingOrders } = await supabase
-        .from('inventory_orders')
-        .select('order_id')
-        .like('order_id', `${likePrefix}%`);
-
-      let maxSeq = 0;
-      for (const row of existingOrders || []) {
-        const seq = parseInt(String(row.order_id || '').split('-').pop() || '0', 10);
-        if (!Number.isNaN(seq) && seq > maxSeq) maxSeq = seq;
-      }
-      const orderId = `${likePrefix}${String(maxSeq + 1).padStart(3, '0')}`;
+      const orderId = await generateNextPurchaseOrderId(supabase);
       const timestamp = Number(body?.timestamp || Date.now());
 
       const linePayloads: InventoryOrderItem[] = rawLines.map(
@@ -185,10 +249,11 @@ export async function POST(request: NextRequest) {
 
       const { data: catalogData } = await supabase.from('inventory_items').select('*');
       const catalog = (catalogData || []) as InventoryItem[];
+      const autoCreatedSkus = await ensureMissingCatalogSkus(supabase, linePayloads, catalog);
       await addPurchasedStockForLinesServer(linePayloads, catalog).catch(() => []);
 
       pushSkuPriceHistoryToWebhook(true).catch(() => {});
-      return NextResponse.json({ success: true, orderId });
+      return NextResponse.json({ success: true, orderId, autoCreatedSkus });
     }
 
     if (action === 'deletePurchaseBill') {
@@ -220,6 +285,11 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'Ingredient name is required' }, { status: 400 });
       }
 
+      const alsoLogPurchase = Boolean(body?.alsoLogPurchase);
+      const purchaseQty = Math.max(0.01, Number(body?.purchase_qty || 1));
+      const supplierName = String(body?.supplier_name || 'Local Market').trim() || 'Local Market';
+      const purchaseNotes = String(body?.notes || 'Manual Purchase Tracking entry').trim();
+
       const payload = {
         name,
         category,
@@ -230,15 +300,29 @@ export async function POST(request: NextRequest) {
         is_active: isActive,
       };
 
-      if (id > 0) {
+      let targetId = id;
+      if (targetId <= 0) {
+        const { data: existingItem } = await supabase
+          .from('inventory_items')
+          .select('id')
+          .ilike('name', name)
+          .limit(1)
+          .maybeSingle();
+        if (existingItem?.id) {
+          targetId = Number(existingItem.id);
+        }
+      }
+
+      let savedItem: InventoryItem | null = null;
+      if (targetId > 0) {
         const { data, error } = await supabase
           .from('inventory_items')
           .update(payload)
-          .eq('id', id)
+          .eq('id', targetId)
           .select('*')
           .single();
         if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-        return NextResponse.json({ success: true, item: data });
+        savedItem = data as InventoryItem;
       } else {
         const { data, error } = await supabase
           .from('inventory_items')
@@ -246,8 +330,50 @@ export async function POST(request: NextRequest) {
           .select('*')
           .single();
         if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-        return NextResponse.json({ success: true, item: data });
+        savedItem = data as InventoryItem;
       }
+
+      let loggedOrderId: string | null = null;
+      if (alsoLogPurchase && defaultPrice > 0 && savedItem) {
+        const orderId = await generateNextPurchaseOrderId(supabase);
+        const subtotal = purchaseQty * defaultPrice;
+        const { error: ordErr } = await supabase.from('inventory_orders').insert({
+          order_id: orderId,
+          timestamp: Date.now(),
+          supplier_name: supplierName,
+          total_amount: subtotal,
+          notes: purchaseNotes,
+          sync_status: 'SYNCED',
+        });
+        if (!ordErr) {
+          const lineItem: InventoryOrderItem = {
+            order_id: orderId,
+            item_name: savedItem.name,
+            quantity: purchaseQty,
+            unit: savedItem.unit,
+            unit_price: defaultPrice,
+            subtotal: resolvePackUnitPrice(
+              {
+                order_id: orderId,
+                item_name: savedItem.name,
+                quantity: purchaseQty,
+                unit: savedItem.unit,
+                unit_price: defaultPrice,
+                subtotal,
+              },
+              savedItem
+            ) > 0
+              ? subtotal
+              : subtotal,
+          };
+          await supabase.from('inventory_order_items').insert([lineItem]);
+          await addPurchasedStockForLinesServer([lineItem], [savedItem]).catch(() => []);
+          pushSkuPriceHistoryToWebhook(true).catch(() => {});
+          loggedOrderId = orderId;
+        }
+      }
+
+      return NextResponse.json({ success: true, item: savedItem, loggedOrderId });
     }
 
     if (action === 'toggleInventoryItem') {
