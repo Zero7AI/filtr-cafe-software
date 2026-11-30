@@ -5701,7 +5701,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     snackbarMessage = if (status == KitchenClosingStatus.DRAFT) {
                         "Saved draft closing for $saved item(s)"
                     } else {
-                        "Daily closing finalized for $saved item(s)"
+                        "Daily closing saved for $saved item(s). Remaining stock updated."
                     }
                 )
             }

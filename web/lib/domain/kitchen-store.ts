@@ -562,15 +562,7 @@ export async function submitDailyClosingV2Server(params: {
       return { ok: false, status: 404, error: `Unknown SKU: ${input.skuId}` };
     }
 
-    // Prevent two conflicting FINAL closings for the same SKU and business date
-    const alreadyFinal = newClosingMap.get(`${row.item.id}:FINAL`);
-    if (alreadyFinal) {
-      return {
-        ok: false,
-        status: 409,
-        error: `${row.item.name} already has a finalized closing for ${dateKey}. Use Admin Correction to adjust.`,
-      };
-    }
+    const priorClosing = newClosingMap.get(`${row.item.id}:FINAL`);
 
     const calc = computeDailyClosing({
       opening: row.openingBalance,
@@ -631,7 +623,7 @@ export async function submitDailyClosingV2Server(params: {
           row.trackingType === 'PACKET'
             ? `Consumed ${calc.consumptionQty} pkt(s) • Closing: ${calc.closingBalance.sealedQty} sealed + ${calc.closingBalance.unsealedQty} unsealed`
             : `Consumed ${calc.consumptionQty} ${row.currentBalance.unitLabel} • Closing: ${calc.closingBalance.weightQty} ${row.currentBalance.unitLabel}`,
-        reason: 'Daily physical closing',
+        reason: priorClosing ? 'Daily closing updated' : 'Daily physical closing',
         actorName: params.staffName,
         actorRole: params.actorRole,
         timestamp: now,

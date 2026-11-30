@@ -30,7 +30,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NightsStay
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -556,7 +555,9 @@ private fun KitchenEmployeeDashboard(
                 title = "DAILY CLOSING",
                 subtitle = when {
                     closedFinalCount >= activeItems.size && activeItems.isNotEmpty() ->
-                        "All items finalized for today • Carried forward automatically"
+                        "All items saved for today • Tap anytime to adjust remaining stock"
+                    closedFinalCount > 0 ->
+                        "$closedFinalCount saved today • Tap to update or close more items"
                     draftCount > 0 ->
                         "$draftCount Draft saved • Tap to complete remaining sealed/unsealed or weight counts"
                     else ->
@@ -1817,10 +1818,10 @@ private fun KitchenShiftSubmittedView(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         ) {
-                            Icon(Icons.Default.Lock, contentDescription = null, tint = KitchenGreen, modifier = Modifier.size(14.dp))
+                            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = KitchenGreen, modifier = Modifier.size(14.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "Locked against duplicate submission",
+                                text = "Saved — editable anytime if more stock is used",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = KitchenGreen
@@ -2063,9 +2064,16 @@ private fun KitchenStockInDialog(
                                                 sealedDrafts = sealedDrafts + (item.id to (sealedAdd - 1).coerceAtLeast(0))
                                             },
                                             enabled = sealedAdd > 0,
-                                            modifier = Modifier.width(46.dp)
+                                            shape = RoundedCornerShape(12.dp),
+                                            contentPadding = PaddingValues(0.dp),
+                                            modifier = Modifier.size(46.dp)
                                         ) {
-                                            Text("−", fontSize = 16.sp, fontWeight = FontWeight.Black)
+                                            Text(
+                                                text = "−",
+                                                fontSize = 20.sp,
+                                                fontWeight = FontWeight.Black,
+                                                color = if (sealedAdd > 0) KitchenInk else KitchenMuted
+                                            )
                                         }
                                         OutlinedTextField(
                                             value = if (sealedAdd > 0) sealedAdd.toString() else "",
@@ -2086,9 +2094,16 @@ private fun KitchenStockInDialog(
                                                 sealedDrafts = sealedDrafts + (item.id to (sealedAdd + 1))
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = KitchenGreen),
-                                            modifier = Modifier.width(46.dp)
+                                            shape = RoundedCornerShape(12.dp),
+                                            contentPadding = PaddingValues(0.dp),
+                                            modifier = Modifier.size(46.dp)
                                         ) {
-                                            Text("+", fontSize = 16.sp, fontWeight = FontWeight.Black)
+                                            Text(
+                                                text = "+",
+                                                fontSize = 20.sp,
+                                                fontWeight = FontWeight.Black,
+                                                color = Color.White
+                                            )
                                         }
                                     }
                                     if (sealedAdd > 0) {
@@ -2433,29 +2448,40 @@ private fun KitchenDailyClosingV2Dialog(
         else activeItems.filter { it.name.contains(search, ignoreCase = true) }
     }
 
-    val validationErrors = remember(activeItems, v2Balances, touchedSkus, sealedInputs, unsealedInputs, weightInputs) {
+    val validationErrors = remember(activeItems, v2Balances, closingBySku, touchedSkus, sealedInputs, unsealedInputs, weightInputs) {
         val errs = mutableMapOf<String, String>()
         activeItems.forEach { item ->
             if (item.id !in touchedSkus) return@forEach
             val tType = KitchenInventoryLedger.getTrackingType(item.countingMode)
             val bal = v2Balances[item.id] ?: KitchenInventoryLedger.createEmptyBalance(item)
+            val rec = closingBySku[item.id]
             if (tType == KitchenTrackingType.PACKET) {
                 val raw = sealedInputs[item.id].orEmpty().trim()
-                val hasUn = unsealedInputs[item.id] == true
+                val hasUn = unsealedInputs[item.id] ?: (bal.unsealedQty == 1)
                 val sVal = if (raw.isEmpty()) bal.sealedQty else raw.toIntOrNull()
+                val maxPacketsAllowed = if (rec?.status == KitchenClosingStatus.FINAL) {
+                    maxOf(rec.availableSealed + rec.availableUnsealed, bal.totalPackets)
+                } else {
+                    bal.totalPackets
+                }
                 if (sVal == null || sVal < 0) {
                     errs[item.id] = "Sealed count must be 0 or more."
-                } else if (v2Balances.containsKey(item.id) && sVal + (if (hasUn) 1 else 0) > bal.totalPackets) {
-                    errs[item.id] = "Exceeds available (${bal.totalPackets} pkts)."
+                } else if (v2Balances.containsKey(item.id) && sVal + (if (hasUn) 1 else 0) > maxPacketsAllowed) {
+                    errs[item.id] = "Exceeds available ($maxPacketsAllowed pkts)."
                 }
             } else {
                 val raw = weightInputs[item.id].orEmpty().trim()
                 if (raw.isNotEmpty()) {
                     val wVal = raw.toDoubleOrNull()
+                    val maxWeightAllowed = if (rec?.status == KitchenClosingStatus.FINAL) {
+                        maxOf(rec.availableWeight, bal.weightQty)
+                    } else {
+                        bal.weightQty
+                    }
                     if (wVal == null || wVal < 0.0) {
                         errs[item.id] = "Remaining weight cannot be negative."
-                    } else if (v2Balances.containsKey(item.id) && wVal > bal.weightQty + 0.001) {
-                        errs[item.id] = "Exceeds available (${bal.weightQty} ${item.unitLabel})."
+                    } else if (v2Balances.containsKey(item.id) && wVal > maxWeightAllowed + 0.001) {
+                        errs[item.id] = "Exceeds available ($maxWeightAllowed ${item.unitLabel})."
                     }
                 }
             }
@@ -2463,15 +2489,14 @@ private fun KitchenDailyClosingV2Dialog(
         errs
     }
 
-    val preparedSubmissions = remember(activeItems, v2Balances, touchedSkus, sealedInputs, unsealedInputs, weightInputs, closingBySku) {
+    val preparedSubmissions = remember(activeItems, v2Balances, touchedSkus, sealedInputs, unsealedInputs, weightInputs) {
         activeItems.mapNotNull { item ->
             if (item.id !in touchedSkus) return@mapNotNull null
-            if (closingBySku[item.id]?.status == KitchenClosingStatus.FINAL) return@mapNotNull null
             val tType = KitchenInventoryLedger.getTrackingType(item.countingMode)
             val bal = v2Balances[item.id] ?: KitchenInventoryLedger.createEmptyBalance(item)
             if (tType == KitchenTrackingType.PACKET) {
                 val raw = sealedInputs[item.id].orEmpty().trim()
-                val hasUn = unsealedInputs[item.id] == true
+                val hasUn = unsealedInputs[item.id] ?: (bal.unsealedQty == 1)
                 val sVal = if (raw.isEmpty()) bal.sealedQty else (raw.toIntOrNull() ?: return@mapNotNull null)
                 DailyClosingV2Submission(item = item, closingSealed = sVal, hasUnsealed = hasUn)
             } else {
@@ -2517,25 +2542,30 @@ private fun KitchenDailyClosingV2Dialog(
                             Text("${item.iconEmoji} ${item.name}", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = KitchenInk)
                             if (bal != null) {
                                 Text(
-                                    text = "Available: ${KitchenInventoryLedger.formatBalanceSummary(bal)}",
+                                    text = "Current Balance: ${KitchenInventoryLedger.formatBalanceSummary(bal)}",
                                     fontSize = 11.sp,
                                     color = KitchenMuted
                                 )
                             }
-                            if (rec != null && rec.status == KitchenClosingStatus.FINAL) {
+                            if (rec != null && isFinal) {
                                 Text(
                                     text = if (tType == KitchenTrackingType.PACKET) {
-                                        "Finalized (${rec.closingSealed} sealed + ${rec.closingUnsealed} unsealed) • Consumed: ${rec.consumption.toInt()} pkts"
+                                        "Saved today (${rec.closingSealed} sealed + ${rec.closingUnsealed} unsealed) • Used: ${rec.consumption.toInt()} pkts • Adjust below anytime"
                                     } else {
-                                        "Finalized (${rec.closingWeight} ${item.unitLabel}) • Consumed: ${rec.consumption} ${item.unitLabel}"
+                                        "Saved today (${rec.closingWeight} ${item.unitLabel}) • Used: ${rec.consumption} ${item.unitLabel} • Adjust below anytime"
                                     },
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = KitchenGreen
                                 )
-                            } else if (tType == KitchenTrackingType.PACKET) {
+                            }
+                            if (tType == KitchenTrackingType.PACKET) {
                                 val currentSealedAvail = bal?.sealedQty ?: 0
-                                val availTotal = bal?.totalPackets ?: currentSealedAvail
+                                val maxPacketsAllowed = if (rec != null && isFinal) {
+                                    maxOf(rec.availableSealed + rec.availableUnsealed, bal?.totalPackets ?: currentSealedAvail)
+                                } else {
+                                    bal?.totalPackets ?: currentSealedAvail
+                                }
                                 val unsealedOn = unsealedInputs[item.id] ?: ((bal?.unsealedQty ?: 0) == 1)
                                 val isTouched = item.id in touchedSkus
                                 val displaySealed = if (isTouched) {
@@ -2543,21 +2573,32 @@ private fun KitchenDailyClosingV2Dialog(
                                 } else {
                                     currentSealedAvail.toString()
                                 }
+                                val curSealedNum = (if (isTouched) sealedInputs[item.id]?.toIntOrNull() else currentSealedAvail) ?: currentSealedAvail
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                     OutlinedButton(
                                         onClick = {
+                                            idemKey = "dc_and_${System.currentTimeMillis()}"
                                             touchedSkus = touchedSkus + item.id
                                             val curVal = sealedInputs[item.id]?.toIntOrNull() ?: currentSealedAvail
                                             val nextVal = (curVal - 1).coerceAtLeast(0)
                                             sealedInputs = sealedInputs + (item.id to nextVal.toString())
                                         },
-                                        modifier = Modifier.width(46.dp)
+                                        enabled = curSealedNum > 0,
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(0.dp),
+                                        modifier = Modifier.size(46.dp)
                                     ) {
-                                        Text("−", fontWeight = FontWeight.Black)
+                                        Text(
+                                            text = "−",
+                                            fontSize = 20.sp,
+                                            fontWeight = FontWeight.Black,
+                                            color = if (curSealedNum > 0) KitchenInk else KitchenMuted
+                                        )
                                     }
                                     OutlinedTextField(
                                         value = displaySealed,
                                         onValueChange = { raw ->
+                                            idemKey = "dc_and_${System.currentTimeMillis()}"
                                             val clean = raw.filter { it.isDigit() }
                                             touchedSkus = touchedSkus + item.id
                                             sealedInputs = sealedInputs + (item.id to clean)
@@ -2569,19 +2610,28 @@ private fun KitchenDailyClosingV2Dialog(
                                     )
                                     OutlinedButton(
                                         onClick = {
+                                            idemKey = "dc_and_${System.currentTimeMillis()}"
                                             touchedSkus = touchedSkus + item.id
                                             val curVal = sealedInputs[item.id]?.toIntOrNull() ?: currentSealedAvail
-                                            val maxAllowed = bal?.totalPackets ?: (currentSealedAvail + 10)
-                                            val nextVal = (curVal + 1).coerceAtMost(maxAllowed)
+                                            val nextVal = (curVal + 1).coerceAtMost(maxPacketsAllowed)
                                             sealedInputs = sealedInputs + (item.id to nextVal.toString())
                                         },
-                                        modifier = Modifier.width(46.dp)
+                                        enabled = curSealedNum < maxPacketsAllowed,
+                                        shape = RoundedCornerShape(12.dp),
+                                        contentPadding = PaddingValues(0.dp),
+                                        modifier = Modifier.size(46.dp)
                                     ) {
-                                        Text("+", fontWeight = FontWeight.Black)
+                                        Text(
+                                            text = "+",
+                                            fontSize = 20.sp,
+                                            fontWeight = FontWeight.Black,
+                                            color = if (curSealedNum < maxPacketsAllowed) KitchenInk else KitchenMuted
+                                        )
                                     }
                                 }
                                 OutlinedButton(
                                     onClick = {
+                                        idemKey = "dc_and_${System.currentTimeMillis()}"
                                         touchedSkus = touchedSkus + item.id
                                         unsealedInputs = unsealedInputs + (item.id to !unsealedOn)
                                     },
@@ -2590,10 +2640,14 @@ private fun KitchenDailyClosingV2Dialog(
                                     Text(if (unsealedOn) "Unsealed Open: YES (1)" else "Unsealed Open: NO (0)", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
                                 val enteredSealed = if (isTouched) (sealedInputs[item.id]?.toIntOrNull() ?: currentSealedAvail) else currentSealedAvail
-                                val liveUsed = availTotal - (enteredSealed + (if (unsealedOn) 1 else 0))
-                                if (isTouched && err == null && liveUsed > 0) {
+                                val liveUsed = maxPacketsAllowed - (enteredSealed + (if (unsealedOn) 1 else 0))
+                                if (isTouched && err == null && (liveUsed > 0 || isFinal)) {
                                     Text(
-                                        text = "Used: −$liveUsed pkts (Carry forward: $enteredSealed sealed + ${if (unsealedOn) 1 else 0} unsealed)",
+                                        text = if (isFinal) {
+                                            "Updated Total Used: $liveUsed pkts • New Balance: $enteredSealed sealed + ${if (unsealedOn) 1 else 0} unsealed"
+                                        } else {
+                                            "Used: −$liveUsed pkts (Carry forward: $enteredSealed sealed + ${if (unsealedOn) 1 else 0} unsealed)"
+                                        },
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = KitchenOrange
@@ -2601,6 +2655,11 @@ private fun KitchenDailyClosingV2Dialog(
                                 }
                             } else {
                                 val currentWeightAvail = bal?.weightQty ?: 0.0
+                                val maxWeightAllowed = if (rec != null && isFinal) {
+                                    maxOf(rec.availableWeight, currentWeightAvail)
+                                } else {
+                                    currentWeightAvail
+                                }
                                 val isTouched = item.id in touchedSkus
                                 val defaultWeightStr = if (currentWeightAvail == currentWeightAvail.toLong().toDouble()) {
                                     currentWeightAvail.toLong().toString()
@@ -2616,6 +2675,7 @@ private fun KitchenDailyClosingV2Dialog(
                                     OutlinedTextField(
                                         value = displayWeight,
                                         onValueChange = { raw ->
+                                            idemKey = "dc_and_${System.currentTimeMillis()}"
                                             val clean = raw.filter { it.isDigit() || it == '.' }
                                             touchedSkus = touchedSkus + item.id
                                             weightInputs = weightInputs + (item.id to clean)
@@ -2628,10 +2688,14 @@ private fun KitchenDailyClosingV2Dialog(
                                     Text(item.unitLabel, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = KitchenInk)
                                 }
                                 val enteredW = displayWeight.toDoubleOrNull()
-                                if (isTouched && err == null && enteredW != null && currentWeightAvail - enteredW > 0.001) {
-                                    val usedW = kotlin.math.round((currentWeightAvail - enteredW) * 100.0) / 100.0
+                                if (isTouched && err == null && enteredW != null && (maxWeightAllowed - enteredW > 0.001 || isFinal)) {
+                                    val usedW = kotlin.math.round((maxWeightAllowed - enteredW) * 100.0) / 100.0
                                     Text(
-                                        text = "Used: −$usedW ${item.unitLabel} (Carry forward: $enteredW ${item.unitLabel})",
+                                        text = if (isFinal) {
+                                            "Updated Total Used: $usedW ${item.unitLabel} • New Balance: $enteredW ${item.unitLabel}"
+                                        } else {
+                                            "Used: −$usedW ${item.unitLabel} (Carry forward: $enteredW ${item.unitLabel})"
+                                        },
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = KitchenOrange

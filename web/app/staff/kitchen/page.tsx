@@ -6,7 +6,6 @@ import {
   ArrowLeft,
   CheckCircle2,
   ClipboardCheck,
-  Lock,
   LogOut,
   PackagePlus,
   RefreshCw,
@@ -155,19 +154,19 @@ export default function StaffKitchenPage() {
             next[r.item.id] = {
               sealed:
                 r.trackingType === 'PACKET'
-                  ? String(r.closingRecord.closingSealed ?? 0)
+                  ? String(r.currentBalance.sealedQty ?? r.closingRecord.closingSealed ?? 0)
                   : '',
-              hasUnsealed: r.closingRecord.closingUnsealed === 1,
+              hasUnsealed: r.currentBalance.unsealedQty === 1,
               weight:
                 r.trackingType === 'WEIGHT'
-                  ? String(r.closingRecord.closingWeight ?? 0)
+                  ? String(r.currentBalance.weightQty ?? r.closingRecord.closingWeight ?? 0)
                   : '',
               touched: false,
             };
           } else if (!existing) {
             next[r.item.id] = {
               sealed: '',
-              hasUnsealed: r.availableBeforeClosing.unsealed === 1,
+              hasUnsealed: r.currentBalance.unsealedQty === 1,
               weight: '',
               touched: false,
             };
@@ -406,14 +405,12 @@ export default function StaffKitchenPage() {
     }> = [];
 
     for (const r of rows) {
-      if (r.closingRecord?.status === 'FINAL') continue;
       const entry = closingInputs[r.item.id];
-      if (!entry) continue;
+      if (!entry || !entry.touched) continue;
 
       if (r.trackingType === 'PACKET') {
         const hasSealedText = entry.sealed.trim() !== '';
-        if (!hasSealedText && !entry.touched) continue;
-        const sealedVal = hasSealedText ? Number(entry.sealed) : r.availableBeforeClosing.sealed;
+        const sealedVal = hasSealedText ? Number(entry.sealed) : r.currentBalance.sealedQty;
         if (!Number.isFinite(sealedVal) || sealedVal < 0 || !Number.isInteger(sealedVal)) {
           errorsBySku[r.item.id] = 'Sealed count must be a whole number (0 or more).';
           continue;
@@ -456,9 +453,9 @@ export default function StaffKitchenPage() {
     setClosingInputs((prev) => {
       const existing = prev[r.item.id];
       const base =
-        existing && existing.sealed.trim() !== ''
+        existing?.touched && existing.sealed.trim() !== ''
           ? Math.floor(Number(existing.sealed))
-          : r.availableBeforeClosing.sealed;
+          : r.currentBalance.sealedQty;
       const maxSealed =
         r.availableBeforeClosing.sealed + r.availableBeforeClosing.unsealed;
       const nextVal = Math.max(0, Math.min(maxSealed, base + delta));
@@ -466,7 +463,9 @@ export default function StaffKitchenPage() {
         ...prev,
         [r.item.id]: {
           sealed: String(nextVal),
-          hasUnsealed: existing?.hasUnsealed ?? r.availableBeforeClosing.unsealed === 1,
+          hasUnsealed: existing?.touched
+            ? existing.hasUnsealed
+            : r.currentBalance.unsealedQty === 1,
           weight: existing?.weight || '',
           touched: true,
         },
@@ -931,7 +930,7 @@ export default function StaffKitchenPage() {
                 const err = closingValidation.errorsBySku[r.item.id];
                 const input = closingInputs[r.item.id] || {
                   sealed: '',
-                  hasUnsealed: r.availableBeforeClosing.unsealed === 1,
+                  hasUnsealed: r.currentBalance.unsealedQty === 1,
                   weight: '',
                   touched: false,
                 };
@@ -942,10 +941,10 @@ export default function StaffKitchenPage() {
                     className={`rounded-2xl border p-4 space-y-3 ${
                       err
                         ? 'border-red-500/60 bg-red-950/20'
-                        : isFinal
-                          ? 'border-neutral-800 bg-neutral-900/50 opacity-85'
-                          : input.touched
-                            ? 'border-amber-500/60 bg-neutral-900'
+                        : input.touched
+                          ? 'border-amber-500/60 bg-neutral-900'
+                          : isFinal
+                            ? 'border-emerald-700/50 bg-neutral-900'
                             : 'border-neutral-800 bg-neutral-900'
                     }`}
                   >
@@ -955,17 +954,17 @@ export default function StaffKitchenPage() {
                           {r.item.iconEmoji} {r.item.name}
                         </p>
                         <p className="text-xs text-neutral-400 mt-0.5">
-                          Available:{' '}
+                          Current:{' '}
                           <strong className="text-neutral-100">
                             {r.trackingType === 'PACKET'
-                              ? `${r.availableBeforeClosing.sealed} sealed + ${r.availableBeforeClosing.unsealed} unsealed`
-                              : `${r.availableBeforeClosing.weight} ${r.item.unitLabel}`}
+                              ? `${r.currentBalance.sealedQty} sealed + ${r.currentBalance.unsealedQty} unsealed`
+                              : `${r.currentBalance.weightQty} ${r.item.unitLabel}`}
                           </strong>
                         </p>
                       </div>
                       {isFinal ? (
                         <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 px-2 py-1 text-[11px] font-bold text-emerald-300">
-                          <Lock className="h-3 w-3" /> Finalized
+                          <CheckCircle2 className="h-3 w-3" /> Saved
                         </span>
                       ) : r.closingRecord?.status === 'DRAFT' ? (
                         <span className="rounded-lg bg-amber-500/15 px-2 py-1 text-[11px] font-bold text-amber-300">
@@ -978,21 +977,23 @@ export default function StaffKitchenPage() {
                       )}
                     </div>
 
-                    {isFinal && r.closingRecord ? (
-                      <div className="rounded-xl bg-neutral-950 border border-neutral-800 px-3 py-2 text-xs text-neutral-300 flex justify-between">
+                    {isFinal && r.closingRecord && (
+                      <div className="rounded-xl bg-neutral-950 border border-neutral-800 px-3 py-2 text-xs text-neutral-300 flex justify-between gap-2">
                         <span>
-                          Closing:{' '}
+                          Saved today:{' '}
                           <strong>
                             {r.trackingType === 'PACKET'
                               ? `${r.closingRecord.closingSealed} sealed + ${r.closingRecord.closingUnsealed} unsealed`
                               : `${r.closingRecord.closingWeight} ${r.item.unitLabel}`}
                           </strong>
                         </span>
-                        <span className="text-amber-300 font-semibold">
+                        <span className="text-emerald-300 font-semibold shrink-0">
                           Used: {r.closingRecord.consumptionQty}
                         </span>
                       </div>
-                    ) : r.trackingType === 'PACKET' ? (
+                    )}
+
+                    {r.trackingType === 'PACKET' ? (
                       <div className="space-y-2.5">
                         <div>
                           <label className="block text-[11px] font-semibold text-neutral-400 mb-1">
@@ -1011,7 +1012,7 @@ export default function StaffKitchenPage() {
                               min={0}
                               step={1}
                               inputMode="numeric"
-                              value={input.touched ? input.sealed : String(r.availableBeforeClosing.sealed)}
+                              value={input.touched ? input.sealed : String(r.currentBalance.sealedQty)}
                               onChange={(e) => {
                                 const val = e.target.value;
                                 setClosingIdemKey(makeIdempotencyKey('dc'));
@@ -1019,7 +1020,7 @@ export default function StaffKitchenPage() {
                                   ...prev,
                                   [r.item.id]: {
                                     ...(prev[r.item.id] || {
-                                      hasUnsealed: r.availableBeforeClosing.unsealed === 1,
+                                      hasUnsealed: r.currentBalance.unsealedQty === 1,
                                       weight: '',
                                     }),
                                     sealed: val,
@@ -1027,7 +1028,7 @@ export default function StaffKitchenPage() {
                                   },
                                 }));
                               }}
-                              placeholder={String(r.availableBeforeClosing.sealed)}
+                              placeholder={String(r.currentBalance.sealedQty)}
                               className="flex-1 min-w-0 h-11 rounded-xl border border-neutral-700 bg-neutral-950 text-center text-base font-bold text-white focus:outline-none focus:border-amber-400"
                             />
                             <button
@@ -1052,7 +1053,10 @@ export default function StaffKitchenPage() {
                                 setClosingInputs((prev) => ({
                                   ...prev,
                                   [r.item.id]: {
-                                    ...(prev[r.item.id] || { sealed: '', weight: '' }),
+                                    ...(prev[r.item.id] || {
+                                      sealed: String(r.currentBalance.sealedQty),
+                                      weight: '',
+                                    }),
                                     hasUnsealed: false,
                                     touched: true,
                                   },
@@ -1073,7 +1077,10 @@ export default function StaffKitchenPage() {
                                 setClosingInputs((prev) => ({
                                   ...prev,
                                   [r.item.id]: {
-                                    ...(prev[r.item.id] || { sealed: '', weight: '' }),
+                                    ...(prev[r.item.id] || {
+                                      sealed: String(r.currentBalance.sealedQty),
+                                      weight: '',
+                                    }),
                                     hasUnsealed: true,
                                     touched: true,
                                   },
@@ -1093,13 +1100,13 @@ export default function StaffKitchenPage() {
                           const availTotal =
                             r.availableBeforeClosing.sealed + r.availableBeforeClosing.unsealed;
                           const curSealedVal = input.touched
-                            ? Number(input.sealed.trim() === '' ? r.availableBeforeClosing.sealed : input.sealed)
-                            : r.availableBeforeClosing.sealed;
+                            ? Number(input.sealed.trim() === '' ? r.currentBalance.sealedQty : input.sealed)
+                            : r.currentBalance.sealedQty;
                           const liveUsed =
                             availTotal - (curSealedVal + (input.hasUnsealed ? 1 : 0));
-                          return input.touched && !err && liveUsed > 0 ? (
+                          return input.touched && !err && (liveUsed > 0 || isFinal) ? (
                             <p className="text-[11px] font-bold text-amber-300 text-right">
-                              Used: −{liveUsed} pkts → Remaining: {curSealedVal} sealed +{' '}
+                              {isFinal ? `Total Used today: ${liveUsed} pkts` : `Used: −${liveUsed} pkts`} → Remaining: {curSealedVal} sealed +{' '}
                               {input.hasUnsealed ? 1 : 0} unsealed
                             </p>
                           ) : null;
@@ -1116,7 +1123,7 @@ export default function StaffKitchenPage() {
                             min={0}
                             step="any"
                             inputMode="decimal"
-                            value={input.touched ? input.weight : String(r.availableBeforeClosing.weight)}
+                            value={input.touched ? input.weight : String(r.currentBalance.weightQty)}
                             onChange={(e) => {
                               const val = e.target.value;
                               setClosingIdemKey(makeIdempotencyKey('dc'));
@@ -1129,7 +1136,7 @@ export default function StaffKitchenPage() {
                                 },
                               }));
                             }}
-                            placeholder={`${r.availableBeforeClosing.weight} ${r.item.unitLabel}`}
+                            placeholder={`${r.currentBalance.weightQty} ${r.item.unitLabel}`}
                             className="flex-1 h-11 rounded-xl border border-neutral-700 bg-neutral-950 px-3 text-base font-bold text-white focus:outline-none focus:border-amber-400"
                           />
                           <span className="h-11 px-3.5 rounded-xl border border-neutral-800 bg-neutral-950 flex items-center text-sm font-bold text-neutral-300">
@@ -1140,9 +1147,9 @@ export default function StaffKitchenPage() {
                           const wNum = Number(input.weight);
                           const liveUsedW =
                             Math.round((r.availableBeforeClosing.weight - wNum) * 100) / 100;
-                          return input.touched && input.weight.trim() !== '' && !err && liveUsedW > 0 ? (
+                          return input.touched && input.weight.trim() !== '' && !err && (liveUsedW > 0 || isFinal) ? (
                             <p className="text-[11px] font-bold text-amber-300 text-right">
-                              Used: −{liveUsedW} {r.item.unitLabel}
+                              {isFinal ? `Total Used today: ${liveUsedW} ${r.item.unitLabel}` : `Used: −${liveUsedW} ${r.item.unitLabel}`}
                             </p>
                           ) : null;
                         })()}
@@ -1186,10 +1193,10 @@ export default function StaffKitchenPage() {
           <div className="w-full max-w-md rounded-3xl border border-neutral-800 bg-neutral-900 p-5 space-y-4">
             <h3 className="text-lg font-bold">Finalize Daily Closing?</h3>
             <p className="text-xs text-neutral-300 leading-relaxed">
-              Submitting final closing for{' '}
+              Saving daily closing for{' '}
               <strong className="text-white">{closingValidation.validItems.length} SKU(s)</strong> on{' '}
-              <strong className="text-white">{dateKey}</strong>. These counts become tomorrow&apos;s opening
-              balance automatically and lock for staff edits.
+              <strong className="text-white">{dateKey}</strong>. These counts carry forward automatically
+              and can still be updated later if more stock is used.
             </p>
             <div className="flex gap-2">
               <button

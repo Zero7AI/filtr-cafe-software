@@ -331,7 +331,24 @@ class KitchenInventoryLedgerTest {
             actorName = "Staff",
             actorRole = "STAFF"
         )
-        val final2Conflict = engine.submitDailyClosing(
+        val final2RetrySameKey = engine.submitDailyClosing(
+            item = milkPacketItem,
+            businessDate = "2026-11-30",
+            idempotencyKey = "dc-final-1",
+            status = KitchenClosingStatus.FINAL,
+            closingSealed = 10,
+            hasUnsealed = false,
+            actorName = "Staff",
+            actorRole = "STAFF"
+        )
+        assertTrue(final1.ok)
+        assertTrue(final2RetrySameKey.ok)
+        assertTrue(final2RetrySameKey.duplicate)
+        assertEquals(12, engine.balances[milkPacketItem.id]!!.sealedQty)
+
+        // Updating closing later the same day with a NEW idempotency key succeeds (never locked out!)
+        // and recalculates total consumption against day's true opening + received (14 - 10 = 4)
+        val final2Updated = engine.submitDailyClosing(
             item = milkPacketItem,
             businessDate = "2026-11-30",
             idempotencyKey = "dc-final-2",
@@ -341,9 +358,11 @@ class KitchenInventoryLedgerTest {
             actorName = "Staff",
             actorRole = "STAFF"
         )
-        assertTrue(final1.ok)
-        assertFalse(final2Conflict.ok)
-        assertEquals(409, final2Conflict.statusCode)
+        assertTrue(final2Updated.ok)
+        assertFalse(final2Updated.duplicate)
+        assertEquals(10, engine.balances[milkPacketItem.id]!!.sealedQty)
+        val updatedRec = engine.closingRecords.first { it.skuId == milkPacketItem.id && it.businessDate == "2026-11-30" }
+        assertEquals(4.0, updatedRec.consumption, 0.001)
     }
 
     @Test

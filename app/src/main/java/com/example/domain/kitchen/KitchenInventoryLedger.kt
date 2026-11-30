@@ -579,23 +579,17 @@ class KitchenV2Engine {
             return ApiResult(true, 200, duplicate = true)
         }
 
-        val alreadyFinal = closingRecords.any {
-            it.skuId == item.id && it.businessDate == businessDate && it.status == KitchenClosingStatus.FINAL
-        }
-        if (alreadyFinal) {
-            return ApiResult(false, 409, "Daily closing already finalized for ${item.name} on $businessDate")
-        }
-
         val current = balances[item.id] ?: KitchenInventoryLedger.createEmptyBalance(item, timestamp)
         val existingDayFinal = closingRecords.firstOrNull {
-            it.skuId == item.id && it.businessDate == businessDate
+            it.skuId == item.id && it.businessDate == businessDate && it.status == KitchenClosingStatus.FINAL
         }
         val txsToday = stockInTxs.filter { it.skuId == item.id && it.businessDate == businessDate }
         val recSealed = txsToday.sumOf { it.sealedReceived }
         val recUnsealed = if (txsToday.any { it.unsealedReceived == 1 }) 1 else 0
         val recWeight = txsToday.sumOf { it.weightReceived }
 
-        val opening = if (existingDayFinal != null) {
+        val effectiveOpening = if (existingDayFinal != null) {
+            // Preserve the day's original opening snapshot when adjusting an existing closing
             KitchenBalanceV2(
                 skuId = item.id,
                 skuName = item.name,
@@ -605,50 +599,29 @@ class KitchenV2Engine {
                 weightQty = existingDayFinal.openingWeight,
                 unitLabel = item.unitLabel
             )
-        } else if (current.trackingType == KitchenTrackingType.PACKET) {
-            // Reconstruct opening before today's stock-ins if no prior day finalized record exists
-            val priorFinal = closingRecords
-                .filter { it.skuId == item.id && it.businessDate < businessDate && it.status == KitchenClosingStatus.FINAL }
-                .maxByOrNull { it.businessDate }
-            priorFinal?.let {
-                KitchenBalanceV2(
-                    skuId = item.id,
-                    skuName = item.name,
-                    trackingType = current.trackingType,
-                    sealedQty = it.closingSealed,
-                    unsealedQty = it.closingUnsealed,
-                    weightQty = 0.0,
-                    unitLabel = item.unitLabel
-                )
-            } ?: current.copy(
-                sealedQty = max(0, current.sealedQty - recSealed),
-                unsealedQty = if (recUnsealed == 1 && txsToday.isNotEmpty() && current.unsealedQty == 1) current.unsealedQty else current.unsealedQty
-            )
         } else {
             val priorFinal = closingRecords
                 .filter { it.skuId == item.id && it.businessDate < businessDate && it.status == KitchenClosingStatus.FINAL }
                 .maxByOrNull { it.businessDate }
-            priorFinal?.let {
+            if (priorFinal != null) {
                 KitchenBalanceV2(
                     skuId = item.id,
                     skuName = item.name,
                     trackingType = current.trackingType,
-                    weightQty = it.closingWeight,
+                    sealedQty = priorFinal.closingSealed,
+                    unsealedQty = priorFinal.closingUnsealed,
+                    weightQty = priorFinal.closingWeight,
                     unitLabel = item.unitLabel
                 )
-            } ?: current.copy(weightQty = max(0.0, current.weightQty - recWeight))
-        }
-
-        // Direct current balance already includes today's Stock Ins if bootstrapped in-session
-        val effectiveOpening = if (current.trackingType == KitchenTrackingType.PACKET && current.totalPackets >= recSealed) {
-            // Ensure avail = current if prior closing didn't exist and opening had no prior closing
-            if (closingRecords.none { it.skuId == item.id && it.businessDate < businessDate }) {
+            } else if (current.trackingType == KitchenTrackingType.PACKET) {
                 current.copy(
                     sealedQty = max(0, current.sealedQty - recSealed),
                     unsealedQty = if (recUnsealed == 1 && current.unsealedQty == 1) 0 else current.unsealedQty
                 )
-            } else opening
-        } else opening
+            } else {
+                current.copy(weightQty = max(0.0, current.weightQty - recWeight))
+            }
+        }
 
         val calc = KitchenInventoryLedger.computeDailyClosing(
             opening = effectiveOpening,
@@ -688,7 +661,7 @@ class KitchenV2Engine {
             closingWeight = calc.closingWeight,
             consumption = calc.consumption,
             staffName = actorName,
-            createdAt = timestamp,
+            createdAt = existingDayFinal?.createdAt ?: timestamp,
             updatedAt = timestamp
         )
         closingRecords.removeAll { it.skuId == item.id && it.businessDate == businessDate }
@@ -708,7 +681,11 @@ class KitchenV2Engine {
                     previousBalance = current,
                     newBalance = calc.nextBalance,
                     deltaSummary = "${KitchenInventoryLedger.formatBalanceSummary(current)} -> ${KitchenInventoryLedger.formatBalanceSummary(calc.nextBalance)}",
-                    reason = "Daily Closing Submitted (Consumed ${calc.consumption})",
+                    reason = if (existingDayFinal != null) {
+                        "Daily Closing Updated (Total Consumed ${calc.consumption})"
+                    } else {
+                        "Daily Closing Submitted (Consumed ${calc.consumption})"
+                    },
                     actorName = actorName,
                     actorRole = actorRole,
                     timestamp = timestamp
