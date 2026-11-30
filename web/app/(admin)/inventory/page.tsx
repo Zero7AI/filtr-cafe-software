@@ -20,10 +20,10 @@ import {
   Edit2,
   ExternalLink,
   IndianRupee,
+  Link2,
   MessageSquare,
   Package,
   Plus,
-  Receipt,
   RefreshCw,
   Trash2,
   TrendingUp,
@@ -38,11 +38,12 @@ import {
   BillLedgerRow,
   buildSkuPriceHistoryCsv,
   formatBillCell,
+  SkuInterRelationMap,
   SkuPriceHistoryMatrix,
   SkuPriceHistoryRow,
 } from '@/lib/domain/inventory';
 import { formatInr } from '@/lib/domain/ist';
-import { InventoryItem, WhatsappMessage } from '@/lib/domain/types';
+import { InventoryItem, KitchenInventoryItem, WhatsappMessage } from '@/lib/domain/types';
 
 export default function AdminInventoryPage() {
   const { refreshTick } = useAdminContext();
@@ -89,6 +90,18 @@ export default function AdminInventoryPage() {
   const [alsoLogPurchase, setAlsoLogPurchase] = useState(false);
   const [masterPurchaseQty, setMasterPurchaseQty] = useState('1');
   const [masterSupplierName, setMasterSupplierName] = useState('Local Market');
+  const [skuLinks, setSkuLinks] = useState<SkuInterRelationMap>({});
+  const [kitchenCatalog, setKitchenCatalog] = useState<KitchenInventoryItem[]>([]);
+  const [linkModalTarget, setLinkModalTarget] = useState<{
+    rawName: string;
+    sampleUnit: string;
+    samplePrice: number;
+  } | null>(null);
+  const [linkMasterId, setLinkMasterId] = useState<number>(0);
+  const [linkKitchenId, setLinkKitchenId] = useState<string>('');
+  const [createNewMasterName, setCreateNewMasterName] = useState('');
+  const [savingLink, setSavingLink] = useState(false);
+  const [syncingKitchenMaster, setSyncingKitchenMaster] = useState(false);
 
   const categoryChoices = useMemo(() => {
     const defaults = [
@@ -140,11 +153,88 @@ export default function AdminInventoryPage() {
         setWebhookConfigured(Boolean(d.googleSheetsWebhookConfigured));
         setWaMessages(d.whatsappMessages || []);
         setPendingWaCount(Number(d.pendingWhatsappCount || 0));
+        setSkuLinks(d.skuLinks || {});
+        setKitchenCatalog(d.kitchenCatalog || []);
       }
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const openLinkSkuModal = (rawName: string, sampleUnit = '', samplePrice = 0) => {
+    const clean = rawName.trim();
+    const existingLink = skuLinks[clean.toLowerCase().replace(/\s+/g, ' ')];
+    const matchedMaster =
+      items.find((i) => i.id === existingLink?.masterItemId) ||
+      items.find((i) => i.name.trim().toLowerCase() === clean.toLowerCase());
+    const matchedKitchen =
+      kitchenCatalog.find((k) => k.id === existingLink?.kitchenItemId) ||
+      kitchenCatalog.find((k) => clean.toLowerCase().includes(k.name.trim().toLowerCase()));
+
+    setLinkModalTarget({ rawName: clean, sampleUnit, samplePrice });
+    setLinkMasterId(matchedMaster?.id || 0);
+    setLinkKitchenId(matchedKitchen?.id || '');
+    setCreateNewMasterName(matchedMaster ? '' : matchedKitchen?.name || clean);
+  };
+
+  const submitLinkSkuRelation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!linkModalTarget) return;
+    setSavingLink(true);
+    try {
+      const res = await fetch('/api/admin/inventory', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'linkSkuRelation',
+          rawSkuName: linkModalTarget.rawName,
+          masterItemId: linkMasterId,
+          createNewMasterName: linkMasterId <= 0 ? createNewMasterName.trim() : '',
+          kitchenItemId: linkKitchenId,
+          sampleUnit: linkModalTarget.sampleUnit,
+          samplePrice: linkModalTarget.samplePrice,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) {
+        pushToast(
+          `Linked "${linkModalTarget.rawName}" -> ${d.masterItemName || 'Ingredient Master'}`,
+          'success'
+        );
+        setLinkModalTarget(null);
+        setSelectedSku(null);
+        loadData();
+      } else {
+        pushToast(d.error || 'Failed to save SKU link', 'error');
+      }
+    } finally {
+      setSavingLink(false);
+    }
+  };
+
+  const syncKitchenToMasterNow = async () => {
+    setSyncingKitchenMaster(true);
+    try {
+      const res = await fetch('/api/admin/inventory', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'syncKitchenToMaster' }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const msg =
+          Number(d.createdCount || 0) > 0
+            ? `Added ${d.createdCount} Kitchen items to Master (${(d.createdNames || []).slice(0, 4).join(', ')})`
+            : 'All recipe ingredients are already in Ingredient Master';
+        pushToast(msg, 'success');
+        loadData();
+      } else {
+        pushToast(d.error || 'Sync failed', 'error');
+      }
+    } finally {
+      setSyncingKitchenMaster(false);
+    }
+  };
 
   useEffect(() => {
     loadData();
@@ -743,15 +833,32 @@ export default function AdminInventoryPage() {
                           </Chip>
                         </Table.Cell>
                         <Table.Cell className="text-right">
-                          <Button
-                            isIconOnly
-                            size="sm"
-                            variant="danger-soft"
-                            onPress={() => deleteBill(row.orderId)}
-                            aria-label="Delete purchase bill"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
+                          <div className="flex items-center justify-end gap-1">
+                            <Button
+                              isIconOnly
+                              size="sm"
+                              variant="ghost"
+                              onPress={() =>
+                                openLinkSkuModal(
+                                  row.rawItemName,
+                                  row.unit,
+                                  row.unitPrice || row.normalizedPrice
+                                )
+                              }
+                              aria-label={`Link ${row.rawItemName} to Master & Kitchen`}
+                            >
+                              <Link2 className="h-3.5 w-3.5 text-accent" />
+                            </Button>
+                            <Button
+                              isIconOnly
+                              size="sm"
+                              variant="danger-soft"
+                              onPress={() => deleteBill(row.orderId)}
+                              aria-label="Delete purchase bill"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
                         </Table.Cell>
                       </Table.Row>
                     ))}
@@ -824,7 +931,23 @@ export default function AdminInventoryPage() {
         </div>
       ) : (
         <Card className="border border-border/80">
-          <Card.Content className="p-3">
+          <Card.Content className="p-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-separator bg-surface-secondary/40 px-3 py-2">
+              <p className="text-xs text-muted">
+                Missing Honey, Cinnamon, Banana, or sauces in Menu Recipes? Sync directly from Kitchen Catalog.
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                isDisabled={syncingKitchenMaster}
+                onPress={syncKitchenToMasterNow}
+              >
+                <Link2 className="h-3.5 w-3.5 text-accent" />
+                <span>
+                  {syncingKitchenMaster ? 'Syncing...' : 'Sync Kitchen Ingredients -> Master'}
+                </span>
+              </Button>
+            </div>
             <Table variant="secondary">
               <Table.ScrollContainer>
                 <Table.Content aria-label="Ingredient master catalog">
@@ -937,6 +1060,25 @@ export default function AdminInventoryPage() {
       >
         {selectedSku ? (
           <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-separator bg-surface-secondary/40 px-3 py-2">
+              <p className="text-xs text-muted">
+                Not merged with the right Master ingredient or Kitchen item?
+              </p>
+              <Button
+                size="sm"
+                variant="outline"
+                onPress={() =>
+                  openLinkSkuModal(
+                    selectedSku.skuName,
+                    selectedSku.unitWeightLabel,
+                    selectedSku.latestPrice
+                  )
+                }
+              >
+                <Link2 className="h-3.5 w-3.5 text-accent" />
+                <span>Link SKU to Master & Kitchen</span>
+              </Button>
+            </div>
             <SkuPriceLineChart
               data={selectedSku.bills
                 .filter((b) => !b.isUnitAnomaly)
@@ -1298,6 +1440,71 @@ export default function AdminInventoryPage() {
             {editMaster.id ? 'Save Master SKU' : 'Save Item'}
           </Button>
         </form>
+      </AdminModal>
+
+      <AdminModal
+        isOpen={!!linkModalTarget}
+        onClose={() => setLinkModalTarget(null)}
+        title="Link Bill SKU -> Ingredient Master & Kitchen"
+        subtitle={
+          linkModalTarget
+            ? `Raw Bill Item: "${linkModalTarget.rawName}"`
+            : 'Map variant names so Bills, Price History, Menu Recipes & Kitchen Stock stay synced'
+        }
+      >
+        {linkModalTarget ? (
+          <form onSubmit={submitLinkSkuRelation} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium">Map to Existing Ingredient Master</Label>
+              <select
+                value={linkMasterId}
+                onChange={(e) => setLinkMasterId(Number(e.target.value))}
+                className="w-full rounded-xl border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+              >
+                <option value={0}>+ Create New Master Ingredient Below</option>
+                {items.map((it) => (
+                  <option key={it.id} value={it.id}>
+                    {it.name} ({it.standard_quantity} {it.unit})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {linkMasterId <= 0 ? (
+              <TextField
+                value={createNewMasterName}
+                onChange={setCreateNewMasterName}
+                isRequired
+                fullWidth
+              >
+                <Label className="text-xs font-medium">
+                  New Ingredient Master Name (used in Menu Recipes & SKU History)
+                </Label>
+                <Input variant="secondary" placeholder="e.g. Honey" />
+              </TextField>
+            ) : null}
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium">Also Link to Kitchen Inventory Item (Optional)</Label>
+              <select
+                value={linkKitchenId}
+                onChange={(e) => setLinkKitchenId(e.target.value)}
+                className="w-full rounded-xl border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+              >
+                <option value="">— No Kitchen Link —</option>
+                {kitchenCatalog.map((k) => (
+                  <option key={k.id} value={k.id}>
+                    {k.iconEmoji} {k.name} ({k.packSize} {k.unitLabel})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <Button type="submit" variant="primary" fullWidth isDisabled={savingLink}>
+              {savingLink ? 'Saving Link...' : 'Save Inter-Relation & Refresh'}
+            </Button>
+          </form>
+        ) : null}
       </AdminModal>
     </div>
   );

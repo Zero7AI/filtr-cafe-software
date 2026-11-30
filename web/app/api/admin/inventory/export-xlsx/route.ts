@@ -4,6 +4,7 @@ import {
   buildBillLedger,
   buildSkuPriceHistoryMatrix,
 } from '@/lib/domain/inventory';
+import { getSkuLinksServer } from '@/lib/domain/stock-sync';
 import { buildSkuPriceHistoryXlsx } from '@/lib/domain/xlsx';
 import {
   InventoryItem,
@@ -24,13 +25,14 @@ export async function GET(request: NextRequest) {
     const includeDates = request.nextUrl.searchParams.get('includeDates') !== 'false';
     const supabase = getSupabaseAdmin();
 
-    const [itemsRes, ordersRes] = await Promise.all([
+    const [itemsRes, ordersRes, skuLinks] = await Promise.all([
       supabase.from('inventory_items').select('*').order('name'),
       supabase
         .from('inventory_orders')
         .select('*, inventory_order_items(*)')
         .order('timestamp', { ascending: true })
         .limit(1000),
+      getSkuLinksServer(),
     ]);
 
     const items = (itemsRes.data || []) as InventoryItem[];
@@ -50,8 +52,8 @@ export async function GET(request: NextRequest) {
       })
     );
 
-    const matrix = buildSkuPriceHistoryMatrix(items, orders);
-    const ledger = buildBillLedger(items, orders);
+    const matrix = buildSkuPriceHistoryMatrix(items, orders, skuLinks);
+    const ledger = buildBillLedger(items, orders, skuLinks);
     const xlsxBytes = buildSkuPriceHistoryXlsx(matrix, ledger, includeDates);
 
     return new NextResponse(Buffer.from(xlsxBytes), {

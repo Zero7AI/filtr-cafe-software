@@ -3,6 +3,7 @@ import { requireAdmin } from '@/lib/admin-auth';
 import {
   calculatePacksAndCost,
   computeIngredientUsage,
+  extractExplicitPackUnit,
   matchCatalogItem,
 } from '@/lib/domain/inventory';
 import { getIstDateKey, getIstRangeBoundsMs } from '@/lib/domain/ist';
@@ -20,9 +21,13 @@ import {
 } from '@/lib/domain/kitchen';
 import {
   addPurchasedStockForLinesServer,
+  getSkuLinksServer,
+  matchBillLineToKitchenItem,
   matchKitchenNameToMasterCatalog,
   normalizeAndHealRecipeUsagesServer,
   round4,
+  saveSkuLinkServer,
+  syncKitchenCatalogToMasterServer,
   syncKitchenCountToInventoryMasterServer,
 } from '@/lib/domain/stock-sync';
 import {
@@ -125,6 +130,7 @@ export async function GET(request: NextRequest) {
       menuItemsRes,
       archivedMenuNames,
       alertRulesMapRaw,
+      skuLinks,
     ] = await Promise.all([
       loadCatalog(),
       getSyncMetadataJson<string[]>('kitchen_inv_shift_index', []),
@@ -160,6 +166,7 @@ export async function GET(request: NextRequest) {
         .order('name'),
       getSyncMetadataJson<string[]>('menu_archived_items', []),
       getSyncMetadataJson<Record<string, KitchenAlertRule>>('kitchen_alert_rules', {}),
+      getSkuLinksServer(),
     ]);
 
     const masterItems = (invItemsRes.data || []) as InventoryItem[];
@@ -174,8 +181,8 @@ export async function GET(request: NextRequest) {
       const usageByInvId = new Map(usageReport.items.map((u) => [u.inventoryItemId, u]));
       for (const kItem of catalog) {
         const matchedMaster =
-          matchKitchenNameToMasterCatalog(kItem.name, masterItems) ||
-          matchCatalogItem(kItem.name, masterItems);
+          matchKitchenNameToMasterCatalog(kItem.name, masterItems, skuLinks, kItem.id) ||
+          matchCatalogItem(kItem.name, masterItems, skuLinks);
         if (!matchedMaster) continue;
         const used = usageByInvId.get(matchedMaster.id);
         if (!used) continue;
@@ -222,25 +229,30 @@ export async function GET(request: NextRequest) {
         const ts = Number(po.timestamp || 0);
         const evDateKey = getIstDateKey(ts || Date.now());
         for (const line of po.inventory_order_items || []) {
-          const lineNameLower = (line.item_name || '').trim().toLowerCase();
-          const lineMasterId = matchCatalogItem(line.item_name, masterItems)?.id;
-          const matchedKitchen = catalog.find((k) => {
-            if (k.name.trim().toLowerCase() === lineNameLower) return true;
-            if (lineMasterId !== undefined) {
-              return matchKitchenNameToMasterCatalog(k.name, masterItems)?.id === lineMasterId;
-            }
-            return false;
-          });
+          const matchedKitchen = matchBillLineToKitchenItem(
+            line.item_name,
+            catalog,
+            masterItems,
+            skuLinks
+          );
           if (!matchedKitchen) continue;
           const rawQty = Number(line.quantity || 0);
           if (rawQty <= 0) continue;
           const uLower = (line.unit || '').trim().toLowerCase();
           const kUnitLower = (matchedKitchen.unitLabel || '').trim().toLowerCase();
-          const { cartonSize, cartonLabel } = resolveCartonSpec(matchedKitchen);
+          const { cartonSize } = resolveCartonSpec(matchedKitchen);
           const safePack = matchedKitchen.packSize > 0 ? matchedKitchen.packSize : 1;
+          const explicitPack =
+            extractExplicitPackUnit(uLower) || extractExplicitPackUnit(line.item_name || '');
           let addedQty = rawQty;
           let addedPacks = rawQty / safePack;
-          if (cartonUnits.has(uLower) && cartonSize > 1) {
+          if (explicitPack) {
+            addedQty =
+              kUnitLower === 'kg' || kUnitLower === 'l'
+                ? (rawQty * explicitPack.baseQty) / 1000
+                : rawQty * explicitPack.baseQty;
+            addedPacks = safePack > 1 ? addedQty / safePack : rawQty;
+          } else if (cartonUnits.has(uLower) && cartonSize > 1) {
             addedPacks = rawQty * cartonSize;
             addedQty = addedPacks * safePack;
           } else if (packBillUnits.has(uLower) && safePack > 1) {
@@ -252,15 +264,7 @@ export async function GET(request: NextRequest) {
           }
           const roundedPacks = Math.round(addedPacks * 100) / 100;
           const packLabel = matchedKitchen.containerLabel?.trim() || 'packs';
-          let cartonSummary = '';
-          if (cartonSize > 1 && roundedPacks >= cartonSize) {
-            const wholeCartons = Math.floor(roundedPacks / cartonSize);
-            const remPacks = Math.round((roundedPacks - wholeCartons * cartonSize) * 100) / 100;
-            cartonSummary =
-              remPacks > 0.01
-                ? `${wholeCartons} ${cartonLabel} + ${remPacks} ${packLabel}`
-                : `${wholeCartons} ${cartonLabel}`;
-          }
+          const cartonSummary = '';
           if (accumulateForDay) {
             purchasedInCount++;
             const prev = purchasedInByKitchenId.get(matchedKitchen.id) || { qty: 0, packs: 0 };
@@ -376,8 +380,8 @@ export async function GET(request: NextRequest) {
     }
     const relationsSummary = catalog.map((kItem) => {
       const matchedMaster =
-        matchKitchenNameToMasterCatalog(kItem.name, masterItems) ||
-        matchCatalogItem(kItem.name, masterItems);
+        matchKitchenNameToMasterCatalog(kItem.name, masterItems, skuLinks, kItem.id) ||
+        matchCatalogItem(kItem.name, masterItems, skuLinks);
       const linkedRecipesCount = matchedMaster
         ? recipeCountByInvId.get(matchedMaster.id) || 0
         : 0;
@@ -387,6 +391,7 @@ export async function GET(request: NextRequest) {
         : tierStr;
       return {
         kitchenItemId: kItem.id,
+        masterItemId: matchedMaster?.id || null,
         masterName: matchedMaster?.name || null,
         masterUnit: matchedMaster?.unit || null,
         masterPackSize: matchedMaster?.standard_quantity ?? null,
@@ -404,6 +409,8 @@ export async function GET(request: NextRequest) {
       carryoverFromDate: carryover.fromDate,
       purchasedInCount,
       catalog,
+      masterItems: masterItems.filter((i) => i.is_active !== false),
+      skuLinks,
       shiftIndex,
       openingShift,
       closingShift,
@@ -1020,6 +1027,84 @@ export async function POST(request: NextRequest) {
       const nextRules = { ...(existing || {}), [itemId]: rule };
       await setSyncMetadata('kitchen_alert_rules', nextRules);
       return NextResponse.json({ success: true, rule, alertRules: nextRules });
+    }
+
+    if (action === 'linkKitchenToMaster') {
+      const supabase = getSupabaseAdmin();
+      const kitchenItemId = String(body?.kitchenItemId || '').trim();
+      const masterItemId = Number(body?.masterItemId || 0);
+      const catalog = await loadCatalog();
+      const kItem = catalog.find((c) => c.id === kitchenItemId);
+      if (!kItem) {
+        return NextResponse.json({ error: 'Kitchen item not found' }, { status: 404 });
+      }
+      let targetMasterId = masterItemId;
+      let targetMasterName = String(body?.masterItemName || '').trim();
+      if (targetMasterId <= 0) {
+        const [{ data: masterData }, skuLinks] = await Promise.all([
+          supabase.from('inventory_items').select('*'),
+          getSkuLinksServer(),
+        ]);
+        const res = await syncKitchenCatalogToMasterServer(
+          catalog,
+          (masterData || []) as InventoryItem[],
+          skuLinks,
+          [kitchenItemId]
+        );
+        const createdOrExisting =
+          res.created[0] ||
+          matchKitchenNameToMasterCatalog(
+            kItem.name,
+            (masterData || []) as InventoryItem[],
+            skuLinks,
+            kItem.id
+          );
+        if (createdOrExisting) {
+          targetMasterId = createdOrExisting.id;
+          targetMasterName = createdOrExisting.name;
+        }
+      } else if (!targetMasterName) {
+        const { data: found } = await supabase
+          .from('inventory_items')
+          .select('name')
+          .eq('id', targetMasterId)
+          .maybeSingle();
+        targetMasterName = String(found?.name || '');
+      }
+
+      if (targetMasterId > 0) {
+        await saveSkuLinkServer(kItem.name, {
+          masterItemId: targetMasterId,
+          masterItemName: targetMasterName,
+          kitchenItemId,
+        });
+      }
+      return NextResponse.json({
+        success: true,
+        kitchenItemId,
+        masterItemId: targetMasterId,
+        masterItemName: targetMasterName,
+      });
+    }
+
+    if (action === 'syncKitchenToMaster') {
+      const supabase = getSupabaseAdmin();
+      const [{ data: masterData }, catalog, skuLinks] = await Promise.all([
+        supabase.from('inventory_items').select('*'),
+        loadCatalog(),
+        getSkuLinksServer(),
+      ]);
+      const result = await syncKitchenCatalogToMasterServer(
+        catalog,
+        (masterData || []) as InventoryItem[],
+        skuLinks
+      );
+      return NextResponse.json({
+        success: true,
+        createdCount: result.created.length,
+        createdNames: result.created.map((c) => c.name),
+        skipped: result.skipped,
+      });
     }
 
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 });

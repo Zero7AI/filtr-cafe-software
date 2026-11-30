@@ -62,6 +62,8 @@ import com.example.domain.inventory.ParsedRawMaterialReceipt
 import com.example.domain.inventory.PendingReceiptIntake
 import com.example.domain.inventory.PendingReceiptQueueStore
 import com.example.domain.inventory.RawMaterialPriceTracker
+import com.example.domain.inventory.RawMaterialReceiptParser
+import com.example.domain.inventory.SkuLinkTarget
 import com.example.domain.kds.KdsBaristaColorPalette
 import com.example.domain.kds.KdsQueueBuilder
 import com.example.domain.kds.KdsQueueUnitItem
@@ -492,18 +494,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val inventoryOrders: StateFlow<List<InventoryOrderWithItems>> = repository.allInventoryOrders
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    private fun parseSkuLinksJson(raw: String): Map<String, SkuLinkTarget> {
+        return try {
+            val obj = JSONObject(raw)
+            val out = mutableMapOf<String, SkuLinkTarget>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val child = obj.optJSONObject(k) ?: continue
+                val normKey = RawMaterialReceiptParser.normalizeSkuLinkKey(k)
+                if (normKey.isBlank()) continue
+                out[normKey] = SkuLinkTarget(
+                    masterItemId = if (child.has("masterItemId") && !child.isNull("masterItemId")) child.optInt("masterItemId") else null,
+                    masterItemName = child.optString("masterItemName", "").takeIf { it.isNotBlank() },
+                    kitchenItemId = child.optString("kitchenItemId", "").takeIf { it.isNotBlank() },
+                    updatedAt = child.optLong("updatedAt", 0L)
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun loadSkuLinksFromPrefs(): Map<String, SkuLinkTarget> {
+        val raw = prefs.getString("inventory_sku_links_json", null) ?: return emptyMap()
+        return parseSkuLinksJson(raw)
+    }
+
+    private val _inventorySkuLinks = MutableStateFlow(loadSkuLinksFromPrefs())
+    val inventorySkuLinks: StateFlow<Map<String, SkuLinkTarget>> = _inventorySkuLinks.asStateFlow()
+
     val skuPriceHistoryMatrix: StateFlow<SkuPriceHistoryMatrix> = combine(
         inventoryItems,
-        inventoryOrders
-    ) { items, orders ->
-        RawMaterialPriceTracker.buildSkuPriceHistoryMatrix(items, orders)
+        inventoryOrders,
+        _inventorySkuLinks
+    ) { items, orders, links ->
+        RawMaterialPriceTracker.buildSkuPriceHistoryMatrix(items, orders, links)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SkuPriceHistoryMatrix(0, emptyList()))
 
     val ingredientPricingSummaries: StateFlow<List<IngredientPriceSummary>> = combine(
         inventoryItems,
-        inventoryOrders
-    ) { items, orders ->
-        RawMaterialPriceTracker.buildIngredientPricingSummaries(items, orders)
+        inventoryOrders,
+        _inventorySkuLinks
+    ) { items, orders, links ->
+        RawMaterialPriceTracker.buildIngredientPricingSummaries(items, orders, links)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val inventoryUsages: StateFlow<List<InventoryUsageEntity>> = repository.allInventoryUsages
@@ -753,7 +788,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private data class KitchenExtraInputs(
         val internalEntries: List<KitchenInternalUsageEntry>,
         val alertRules: Map<String, KitchenAlertRule>,
-        val staffName: String
+        val staffName: String,
+        val skuLinks: Map<String, SkuLinkTarget>
     )
 
     private fun dayBoundsMs(dateKey: String): Pair<Long, Long> {
@@ -797,9 +833,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         combine(
             _kitchenInternalEntries,
             _kitchenAlertRules,
-            _uiState.map { it.operatorName.ifBlank { it.currentRole } }.distinctUntilChanged()
-        ) { internalEntries, alertRules, staffName ->
-            KitchenExtraInputs(internalEntries, alertRules, staffName)
+            _uiState.map { it.operatorName.ifBlank { it.currentRole } }.distinctUntilChanged(),
+            _inventorySkuLinks
+        ) { internalEntries, alertRules, staffName, skuLinks ->
+            KitchenExtraInputs(internalEntries, alertRules, staffName, skuLinks)
         }
     ) { base, live, extra ->
         val dateKey = base.dateKey
@@ -854,7 +891,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             for (kItem in activeItems) {
                 val matchedMaster = KitchenInventoryCalculator.matchKitchenNameToMasterCatalog(
                     kItem.name,
-                    live.invItems
+                    live.invItems,
+                    extra.skuLinks,
+                    kItem.id
                 ) ?: continue
                 val used = usageByInvId[matchedMaster.id] ?: continue
                 posUsageByKitchenId[kItem.id] = KitchenInventoryCalculator.convertQtyToTargetUnit(
@@ -883,22 +922,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             for ((idx, line) in po.items.withIndex()) {
                 val rawQty = line.quantity
                 if (rawQty <= 0.0) continue
-                val lineMasterId = KitchenInventoryCalculator.matchKitchenNameToMasterCatalog(
-                    line.itemName,
-                    live.invItems
-                )?.id
-                val matchedKitchen = activeItems.firstOrNull { k ->
-                    k.name.trim().equals(line.itemName.trim(), ignoreCase = true) ||
-                        (lineMasterId != null &&
-                            KitchenInventoryCalculator.matchKitchenNameToMasterCatalog(k.name, live.invItems)?.id == lineMasterId)
-                } ?: continue
+                val matchedKitchen = KitchenInventoryCalculator.matchBillLineToKitchenItem(
+                    rawLineName = line.itemName,
+                    catalog = activeItems,
+                    masterItems = live.invItems,
+                    skuLinks = extra.skuLinks
+                ) ?: continue
                 val uLower = line.unit.trim().lowercase(Locale.US)
                 val kUnitLower = matchedKitchen.unitLabel.trim().lowercase(Locale.US)
                 val safePack = if (matchedKitchen.packSize > 0.0) matchedKitchen.packSize else 1.0
+                val explicitPack = RawMaterialReceiptParser.extractExplicitPackUnit(uLower)
+                    ?: RawMaterialReceiptParser.extractExplicitPackUnit(line.itemName)
                 val (cartonSize, _) = KitchenInventoryCalculator.resolveCartonSpec(matchedKitchen)
                 val addedQty: Double
                 val addedPacks: Double
-                if (uLower in cartonBillUnits && cartonSize > 1) {
+                if (explicitPack != null) {
+                    addedQty = if (kUnitLower == "kg" || kUnitLower == "l") {
+                        (rawQty * explicitPack.baseQty) / 1000.0
+                    } else {
+                        rawQty * explicitPack.baseQty
+                    }
+                    addedPacks = if (safePack > 1.0) addedQty / safePack else rawQty
+                } else if (uLower in cartonBillUnits && cartonSize > 1) {
                     addedPacks = rawQty * cartonSize
                     addedQty = addedPacks * safePack
                 } else if (uLower in packBillUnits && safePack > 1.0) {
@@ -5494,8 +5539,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun reconcileKitchenAlertRulesFromCloud() {
         try {
-            val raw = SupabaseService.getInstance().fetchCloudKitchenAlertRules() ?: return
-            if (raw.isNotBlank() && raw.startsWith("{")) {
+            val raw = SupabaseService.getInstance().fetchCloudKitchenAlertRules()
+            if (!raw.isNullOrBlank() && raw.startsWith("{")) {
                 val cloud = repository.parseKitchenAlertRulesJson(raw)
                 val merged = _kitchenAlertRules.value.toMutableMap()
                 for ((id, cr) in cloud) {
@@ -5506,6 +5551,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 saveKitchenAlertRulesToPrefs(merged)
                 _kitchenAlertRules.value = merged
+            }
+            val rawLinks = SupabaseService.getInstance().fetchCloudSkuLinks()
+            if (!rawLinks.isNullOrBlank() && rawLinks.startsWith("{")) {
+                val parsedLinks = parseSkuLinksJson(rawLinks)
+                prefs.edit().putString("inventory_sku_links_json", rawLinks).apply()
+                _inventorySkuLinks.value = parsedLinks
             }
         } catch (e: Exception) {
             Log.w(TAG, "reconcileKitchenAlertRulesFromCloud failed: ${e.message}")
@@ -6205,7 +6256,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val res = repository.syncSkuPriceHistoryToSheets(url, includeDateInCells)
+            val res = repository.syncSkuPriceHistoryToSheets(url, includeDateInCells, _inventorySkuLinks.value)
             val msg = res.getOrElse { "Sheets sync failed: ${it.message}" }
             _uiState.update { it.copy(snackbarMessage = msg) }
         }
@@ -6214,8 +6265,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun buildSkuPriceHistoryXlsxFile(context: Context, includeDateInCells: Boolean = true): File {
         val items = inventoryItems.value
         val orders = inventoryOrders.value
-        val matrix = RawMaterialPriceTracker.buildSkuPriceHistoryMatrix(items, orders)
-        val ledger = RawMaterialPriceTracker.buildBillLedger(items, orders)
+        val links = _inventorySkuLinks.value
+        val matrix = RawMaterialPriceTracker.buildSkuPriceHistoryMatrix(items, orders, links)
+        val ledger = RawMaterialPriceTracker.buildBillLedger(items, orders, links)
         val xlsxBytes = XlsxWorkbookBuilder.buildSkuPriceHistoryXlsx(
             matrix = matrix,
             ledger = ledger,
@@ -6231,7 +6283,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun buildIngredientPricingCsvFile(context: Context): File {
         val matrix = RawMaterialPriceTracker.buildSkuPriceHistoryMatrix(
             inventoryItems = inventoryItems.value,
-            inventoryOrders = inventoryOrders.value
+            inventoryOrders = inventoryOrders.value,
+            skuLinks = _inventorySkuLinks.value
         )
         val csvContent = RawMaterialPriceTracker.buildSkuPriceHistoryCsv(matrix, includeDateInCells = true)
         val dateStr = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())

@@ -285,26 +285,110 @@ object KitchenInventoryCalculator {
         Regex("^ice\\s*cream$", RegexOption.IGNORE_CASE) to "vanilla base ice cream",
         Regex("\\bwhipped\\s*cream\\b", RegexOption.IGNORE_CASE) to "whipping cream",
         Regex("^cranberry\\s*juice$", RegexOption.IGNORE_CASE) to "cranberry juice / drink",
-        Regex("^lemon\\s*ice\\s*tea$", RegexOption.IGNORE_CASE) to "lemon iced tea sachet"
+        Regex("^lemon\\s*ice(d)?\\s*tea$", RegexOption.IGNORE_CASE) to "lemon iced tea sachet",
+        Regex("^peach\\s*ice(d)?\\s*tea$", RegexOption.IGNORE_CASE) to "peach iced tea",
+        Regex("^honey$", RegexOption.IGNORE_CASE) to "honey",
+        Regex("^cinnamon$", RegexOption.IGNORE_CASE) to "cinnamon",
+        Regex("^banana$", RegexOption.IGNORE_CASE) to "banana",
+        Regex("^peanut\\s*butter$", RegexOption.IGNORE_CASE) to "peanut butter",
+        Regex("^nutella(\\s*spread)?$", RegexOption.IGNORE_CASE) to "nutella spread",
+        Regex("^(lotus\\s*)?biscoff(\\s*spread)?$", RegexOption.IGNORE_CASE) to "lotus biscoff spread",
+        Regex("^(black\\s*)?olives$", RegexOption.IGNORE_CASE) to "olives",
+        Regex("^jalapenos?$", RegexOption.IGNORE_CASE) to "jalapeno",
+        Regex("^onion$", RegexOption.IGNORE_CASE) to "onion",
+        Regex("^cucumber$", RegexOption.IGNORE_CASE) to "cucumber",
+        Regex("^shimla\\s*mirch$", RegexOption.IGNORE_CASE) to "shimla mirch",
+        Regex("^chaat\\s*masala$", RegexOption.IGNORE_CASE) to "chaat masala",
+        Regex("\\btomato\\s*sauce\\s*sachets?\\b", RegexOption.IGNORE_CASE) to "tomato ketchup sachet",
+        Regex("\\bsugar\\s*sachets?\\b", RegexOption.IGNORE_CASE) to "sugar sachet"
     )
 
     fun matchKitchenNameToMasterCatalog(
         kitchenItemName: String,
-        masterItems: List<InventoryItemEntity>
+        masterItems: List<InventoryItemEntity>,
+        skuLinks: Map<String, com.example.domain.inventory.SkuLinkTarget> = emptyMap(),
+        kitchenItemId: String? = null
     ): InventoryItemEntity? {
         val clean = kitchenItemName.trim()
-        if (clean.isBlank() || masterItems.isEmpty()) return null
-        masterItems.firstOrNull { it.name.trim().equals(clean, ignoreCase = true) }?.let { return it }
-        masterItems.firstOrNull {
-            val m = it.name.trim()
-            m.contains(clean, ignoreCase = true) || clean.contains(m, ignoreCase = true)
-        }?.let { return it }
+        if ((clean.isBlank() && kitchenItemId.isNullOrBlank()) || masterItems.isEmpty()) return null
+        if (skuLinks.isNotEmpty()) {
+            if (!kitchenItemId.isNullOrBlank()) {
+                val byKitchen = skuLinks.values.firstOrNull {
+                    it.kitchenItemId == kitchenItemId && (it.masterItemId != null || !it.masterItemName.isNullOrBlank())
+                }
+                if (byKitchen != null) {
+                    byKitchen.masterItemId?.let { id ->
+                        masterItems.firstOrNull { it.id == id }?.let { return it }
+                    }
+                    byKitchen.masterItemName?.let { name ->
+                        masterItems.firstOrNull { it.name.trim().equals(name.trim(), ignoreCase = true) }?.let { return it }
+                    }
+                }
+            }
+            val link = skuLinks[com.example.domain.inventory.RawMaterialReceiptParser.normalizeSkuLinkKey(clean)]
+            if (link != null) {
+                link.masterItemId?.let { id ->
+                    masterItems.firstOrNull { it.id == id }?.let { return it }
+                }
+                link.masterItemName?.let { name ->
+                    masterItems.firstOrNull { it.name.trim().equals(name.trim(), ignoreCase = true) }?.let { return it }
+                }
+            }
+        }
+        com.example.domain.inventory.RawMaterialReceiptParser.matchCatalogItem(clean, masterItems, skuLinks)
+            ?.let { return it }
         for ((pattern, targetName) in KITCHEN_TO_MASTER_ALIASES) {
             if (pattern.containsMatchIn(clean)) {
-                masterItems.firstOrNull { it.name.trim().equals(targetName, ignoreCase = true) }
+                com.example.domain.inventory.RawMaterialReceiptParser.matchCatalogItem(targetName, masterItems, skuLinks)
                     ?.let { return it }
             }
         }
+        return null
+    }
+
+    fun matchBillLineToKitchenItem(
+        rawLineName: String,
+        catalog: List<KitchenInventoryItemEntity>,
+        masterItems: List<InventoryItemEntity> = emptyList(),
+        skuLinks: Map<String, com.example.domain.inventory.SkuLinkTarget> = emptyMap()
+    ): KitchenInventoryItemEntity? {
+        val clean = rawLineName.trim()
+        if (clean.isBlank() || catalog.isEmpty()) return null
+        if (skuLinks.isNotEmpty()) {
+            val rawKey = com.example.domain.inventory.RawMaterialReceiptParser.normalizeSkuLinkKey(clean)
+            val normKey = com.example.domain.inventory.RawMaterialReceiptParser.normalizeSkuLinkKey(
+                com.example.domain.inventory.RawMaterialReceiptParser.normalizeSkuMatchText(clean)
+            )
+            val link = skuLinks[rawKey] ?: if (normKey.isNotEmpty()) skuLinks[normKey] else null
+            link?.kitchenItemId?.let { kid ->
+                catalog.firstOrNull { it.id == kid }?.let { return it }
+            }
+        }
+        catalog.firstOrNull { it.name.trim().equals(clean, ignoreCase = true) }?.let { return it }
+        val lineMaster = if (masterItems.isNotEmpty()) {
+            com.example.domain.inventory.RawMaterialReceiptParser.matchCatalogItem(clean, masterItems, skuLinks)
+        } else null
+        if (lineMaster != null) {
+            catalog.firstOrNull { k ->
+                matchKitchenNameToMasterCatalog(k.name, masterItems, skuLinks, k.id)?.id == lineMaster.id
+            }?.let { return it }
+        }
+        val syntheticCatalog = catalog.mapIndexed { idx, k ->
+            InventoryItemEntity(
+                id = -(idx + 1),
+                name = k.name,
+                category = k.sectionId,
+                unit = k.unitLabel.ifBlank { "pcs" },
+                standardQuantity = if (k.packSize > 0.0) k.packSize else 1.0,
+                defaultPrice = 0.0,
+                currentStock = 0.0,
+                isActive = k.isActive
+            )
+        }
+        com.example.domain.inventory.RawMaterialReceiptParser.matchCatalogItem(clean, syntheticCatalog, skuLinks)
+            ?.let { matchedSynth ->
+                catalog.firstOrNull { it.name == matchedSynth.name }?.let { return it }
+            }
         return null
     }
 
@@ -430,19 +514,12 @@ object KitchenInventoryCalculator {
 
     fun formatThreeTierRelation(item: KitchenInventoryItemEntity): String {
         val mode = KitchenCountingMode.fromId(item.countingMode)
-        val (cartonSize, cartonLabel) = resolveCartonSpec(item)
         val packWord = item.containerLabel.trim().removeSuffix("s").ifBlank { "pack" }
-        val cWord = cartonLabel.removeSuffix("s").ifBlank { "carton" }
-        val parts = mutableListOf<String>()
-        if (cartonSize > 1 && mode.usesSealedOpened) {
-            parts.add("1 $cWord = $cartonSize ${item.containerLabel.ifBlank { "packs" }}")
-        }
-        if (mode.usesSealedOpened && item.packSize > 1.0) {
-            parts.add("1 $packWord = ${formatHumanUnitQty(item.packSize, item.unitLabel)}")
+        return if (mode.usesSealedOpened && item.packSize > 1.0) {
+            "1 $packWord = ${formatHumanUnitQty(item.packSize, item.unitLabel)}"
         } else {
-            parts.add("Unit: ${item.unitLabel}")
+            "Unit: ${item.unitLabel}"
         }
-        return parts.joinToString(" • ")
     }
 
     fun formatCartonPackSummary(
@@ -452,23 +529,13 @@ object KitchenInventoryCalculator {
         explicitOpenedQty: Int? = null,
         explicitOpenedRem: Double? = null
     ): String {
-        val base = formatSealedAndOpenedBreakdown(
+        return formatSealedAndOpenedBreakdown(
             item = item,
             totalUsableQty = totalUsableQty,
             explicitSealed = explicitSealed,
             explicitOpenedQty = explicitOpenedQty,
             explicitOpenedRem = explicitOpenedRem
         )
-        val (cartonSize, cartonLabel) = resolveCartonSpec(item)
-        val mode = KitchenCountingMode.fromId(item.countingMode)
-        if (!mode.usesSealedOpened || cartonSize <= 1) return base
-        val sealed = explicitSealed ?: decomposeUsableToSealedOpened(item, totalUsableQty).first
-        if (sealed < cartonSize) return base
-        val cartons = sealed / cartonSize
-        val loose = sealed % cartonSize
-        val packWord = item.containerLabel.trim().ifBlank { "packs" }
-        val cPart = if (loose > 0) "$cartons $cartonLabel + $loose $packWord" else "$cartons $cartonLabel"
-        return "$base ($cPart)"
     }
 
     fun formatStockInDisplay(

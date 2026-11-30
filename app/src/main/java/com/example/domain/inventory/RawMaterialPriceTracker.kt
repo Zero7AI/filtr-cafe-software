@@ -193,6 +193,19 @@ object RawMaterialPriceTracker {
 
     private fun round2(v: Double): Double = kotlin.math.round(v * 100.0) / 100.0
 
+    fun isInternalKitchenStockInOrder(
+        order: com.example.data.entity.InventoryOrderEntity,
+        items: List<InventoryOrderItemEntity> = emptyList()
+    ): Boolean {
+        val sup = order.supplierName.trim().lowercase(Locale.US)
+        if (sup != "kitchen stock in" && sup != "internal stock in") return false
+        if (order.totalAmount > 0.0) return false
+        if (items.isNotEmpty()) {
+            return items.all { it.subtotal <= 0.0 && it.unitPrice <= 0.0 }
+        }
+        return true
+    }
+
     /**
      * Normalizes an ordered line item's cost to a consistent per-SKU pack/unit rate.
      * Prevents false multiplication spikes when bills use container/count units (e.g. "1 pcs" of a 250g pack
@@ -216,11 +229,12 @@ object RawMaterialPriceTracker {
         val mUnit = masterItem.unit.trim().lowercase(Locale.US)
         val packSize = if (masterItem.standardQuantity > 0.0) masterItem.standardQuantity else 1.0
 
-        val bIsWeight = bUnit in WEIGHT_G || bUnit in WEIGHT_KG
+        val explicitUnitPack = RawMaterialReceiptParser.extractExplicitPackUnit(orderItem.unit)
+        val bIsWeight = explicitUnitPack == null && (bUnit in WEIGHT_G || bUnit in WEIGHT_KG)
         val mIsWeight = mUnit in WEIGHT_G || mUnit in WEIGHT_KG
-        val bIsVol = bUnit in VOL_ML || bUnit in VOL_L
+        val bIsVol = explicitUnitPack == null && (bUnit in VOL_ML || bUnit in VOL_L)
         val mIsVol = mUnit in VOL_ML || mUnit in VOL_L
-        val bIsCount = bUnit.isEmpty() || bUnit in COUNT_CONTAINER
+        val bIsCount = explicitUnitPack != null || bUnit.isEmpty() || bUnit in COUNT_CONTAINER
         val mIsPcs = mUnit in setOf("pcs", "pc", "piece", "pieces")
 
         // Case A: Both Weight (g <-> kg)
@@ -255,9 +269,17 @@ object RawMaterialPriceTracker {
             return if (packs > 0.0) round2(effectiveTotal / packs) else round2(rawPerBilledUnit)
         }
 
-        // Case C: Billed in Count/Container ("1 pcs", "2 pkt", "1 btl") for a Weight/Volume pack item
-        // Also normalizes explicit sub-pack bottles (e.g. "Monin Syrup 750ml" vs "1 L" catalog -> price / 0.75)
+        // Case C: Billed in Count/Container ("1 pcs", "2 pkt", "350g") for a Weight/Volume pack item
         if (bIsCount && (mIsWeight || mIsVol)) {
+            if (explicitUnitPack != null) {
+                if (explicitUnitPack.isVolume == mIsVol) {
+                    val masterBase = if (mUnit in VOL_L || mUnit in WEIGHT_KG) packSize * 1000.0 else packSize
+                    val ratio = if (masterBase > 0.0) explicitUnitPack.baseQty / masterBase else 1.0
+                    if (ratio in 0.05..10.0) {
+                        return round2(rawPerBilledUnit / ratio)
+                    }
+                }
+            }
             val sizeMatch = Regex("(\\d+(?:\\.\\d+)?)\\s*(ml|mls|l|lt|ltr|g|gm|gms|kg|kgs)\\b", RegexOption.IGNORE_CASE)
                 .find(orderItem.itemName)
             if (sizeMatch != null) {
@@ -301,6 +323,10 @@ object RawMaterialPriceTracker {
 
     fun formatUnitWeightLabel(masterItem: InventoryItemEntity?, fallbackUnit: String): String {
         if (masterItem == null) {
+            val explicit = RawMaterialReceiptParser.extractExplicitPackUnit(fallbackUnit)
+            if (explicit != null) {
+                return "per ${formatCompactNumber(explicit.qty)}${explicit.unit} pack"
+            }
             val u = RawMaterialReceiptParser.normalizeUnit(fallbackUnit.ifBlank { "pcs" })
             return "per $u"
         }
@@ -326,7 +352,8 @@ object RawMaterialPriceTracker {
      */
     fun buildSkuPriceHistoryMatrix(
         inventoryItems: List<InventoryItemEntity>,
-        inventoryOrders: List<InventoryOrderWithItems>
+        inventoryOrders: List<InventoryOrderWithItems>,
+        skuLinks: Map<String, SkuLinkTarget> = emptyMap()
     ): SkuPriceHistoryMatrix {
         val sortedOrders = inventoryOrders.sortedBy { it.order.timestamp }
         val dayDf = SimpleDateFormat("dd MMM", Locale.US)
@@ -346,16 +373,20 @@ object RawMaterialPriceTracker {
 
         for (orderWithItems in sortedOrders) {
             val order = orderWithItems.order
+            if (isInternalKitchenStockInOrder(order, orderWithItems.items)) continue
             val ts = if (order.timestamp > 0L) order.timestamp else System.currentTimeMillis()
             val dateLabel = dayDf.format(Date(ts))
             for (line in orderWithItems.items) {
                 if (line.itemName.isBlank() || line.quantity <= 0.0) continue
                 if (RawMaterialReceiptParser.isLikelyNonIngredientHardware(line.itemName)) continue
-                val matchedMaster = RawMaterialReceiptParser.matchCatalogItem(line.itemName, inventoryItems)
-                val canonicalName = matchedMaster?.name ?: RawMaterialReceiptParser.normalizeSkuMatchText(line.itemName)
-                    .split(" ")
-                    .joinToString(" ") { w -> w.replaceFirstChar { c -> if (c.isLowerCase()) c.titlecase(Locale.US) else c.toString() } }
-                    .ifBlank { line.itemName.trim() }
+                val matchedMaster = RawMaterialReceiptParser.matchCatalogItem(line.itemName, inventoryItems, skuLinks)
+                val customName = skuLinks[RawMaterialReceiptParser.normalizeSkuLinkKey(line.itemName)]?.masterItemName
+                val canonicalName = matchedMaster?.name
+                    ?: customName?.takeIf { it.isNotBlank() }
+                    ?: RawMaterialReceiptParser.normalizeSkuMatchText(line.itemName)
+                        .split(" ")
+                        .joinToString(" ") { w -> w.replaceFirstChar { c -> if (c.isLowerCase()) c.titlecase(Locale.US) else c.toString() } }
+                        .ifBlank { line.itemName.trim() }
                 val key = canonicalName.trim().lowercase(Locale.US)
                 val rate = resolvePackUnitPrice(line, matchedMaster)
                 if (rate <= 0.0) continue
@@ -468,7 +499,8 @@ object RawMaterialPriceTracker {
      */
     fun buildBillLedger(
         inventoryItems: List<InventoryItemEntity>,
-        inventoryOrders: List<InventoryOrderWithItems>
+        inventoryOrders: List<InventoryOrderWithItems>,
+        skuLinks: Map<String, SkuLinkTarget> = emptyMap()
     ): List<BillLedgerRow> {
         val df = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.US)
         val sortedOrders = inventoryOrders.sortedBy { it.order.timestamp }
@@ -478,12 +510,14 @@ object RawMaterialPriceTracker {
 
         for (orderWithItems in sortedOrders) {
             val order = orderWithItems.order
+            if (isInternalKitchenStockInOrder(order, orderWithItems.items)) continue
             val dateStr = if (order.timestamp > 0L) df.format(Date(order.timestamp)) else ""
             for (line in orderWithItems.items) {
                 if (line.itemName.isBlank() || line.quantity <= 0.0) continue
                 val isHardware = RawMaterialReceiptParser.isLikelyNonIngredientHardware(line.itemName)
-                val matched = if (isHardware) null else RawMaterialReceiptParser.matchCatalogItem(line.itemName, inventoryItems)
-                val matchedName = matched?.name ?: if (isHardware) "Non-Ingredient / Hardware" else line.itemName.trim()
+                val matched = if (isHardware) null else RawMaterialReceiptParser.matchCatalogItem(line.itemName, inventoryItems, skuLinks)
+                val customName = if (matched == null && !isHardware) skuLinks[RawMaterialReceiptParser.normalizeSkuLinkKey(line.itemName)]?.masterItemName else null
+                val matchedName = matched?.name ?: customName?.takeIf { it.isNotBlank() } ?: if (isHardware) "Non-Ingredient / Hardware" else line.itemName.trim()
                 val rate = resolvePackUnitPrice(line, matched)
                 val key = matchedName.lowercase(Locale.US)
                 val prev = lastValidByKey[key]
@@ -557,7 +591,8 @@ object RawMaterialPriceTracker {
 
     fun buildIngredientPricingSummaries(
         inventoryItems: List<InventoryItemEntity>,
-        inventoryOrders: List<InventoryOrderWithItems>
+        inventoryOrders: List<InventoryOrderWithItems>,
+        skuLinks: Map<String, SkuLinkTarget> = emptyMap()
     ): List<IngredientPriceSummary> {
         val sortedOrders = inventoryOrders.sortedBy { it.order.timestamp }
         val masterByLower = inventoryItems.associateBy { it.name.trim().lowercase(Locale.US) }
@@ -573,11 +608,13 @@ object RawMaterialPriceTracker {
 
         for (orderWithItems in sortedOrders) {
             val order = orderWithItems.order
+            if (isInternalKitchenStockInOrder(order, orderWithItems.items)) continue
             for (line in orderWithItems.items) {
                 if (line.itemName.isBlank() || line.quantity <= 0.0) continue
                 if (RawMaterialReceiptParser.isLikelyNonIngredientHardware(line.itemName)) continue
-                val matchedMaster = RawMaterialReceiptParser.matchCatalogItem(line.itemName, inventoryItems)
-                val canonicalName = matchedMaster?.name ?: line.itemName.trim()
+                val matchedMaster = RawMaterialReceiptParser.matchCatalogItem(line.itemName, inventoryItems, skuLinks)
+                val customName = skuLinks[RawMaterialReceiptParser.normalizeSkuLinkKey(line.itemName)]?.masterItemName
+                val canonicalName = matchedMaster?.name ?: customName?.takeIf { it.isNotBlank() } ?: line.itemName.trim()
                 val key = canonicalName.trim().lowercase(Locale.US)
                 val rate = resolvePackUnitPrice(line, matchedMaster)
                 if (rate <= 0.0) continue

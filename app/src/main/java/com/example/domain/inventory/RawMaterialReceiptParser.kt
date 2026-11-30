@@ -6,6 +6,20 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
+data class SkuLinkTarget(
+    val masterItemId: Int? = null,
+    val masterItemName: String? = null,
+    val kitchenItemId: String? = null,
+    val updatedAt: Long = 0L
+)
+
+data class ExplicitPackUnit(
+    val qty: Double,
+    val unit: String,
+    val baseQty: Double,
+    val isVolume: Boolean
+)
+
 data class ParsedRawMaterialReceipt(
     val supplierName: String,
     val notes: String,
@@ -19,8 +33,31 @@ object RawMaterialReceiptParser {
 
     val SUPPORTED_UNITS: List<String> = listOf("kg", "L", "g", "ml", "pcs", "pack")
 
+    fun normalizeSkuLinkKey(rawName: String): String {
+        return rawName.trim().lowercase(Locale.US).replace(Regex("\\s+"), " ")
+    }
+
+    fun extractExplicitPackUnit(rawText: String): ExplicitPackUnit? {
+        val m = Regex(
+            "(\\d+(?:\\.\\d+)?)\\s*(kgs?|kilograms?|gms?|grams?|g|ltrs?|litres?|liters?|lt|l|mls?|ml)\\b",
+            RegexOption.IGNORE_CASE
+        ).find(rawText.trim()) ?: return null
+        val qty = m.groupValues[1].toDoubleOrNull() ?: return null
+        if (qty <= 0.0) return null
+        return when (m.groupValues[2].lowercase(Locale.US)) {
+            "kg", "kgs", "kilogram", "kilograms" -> ExplicitPackUnit(qty, "kg", qty * 1000.0, false)
+            "g", "gm", "gms", "gram", "grams" -> ExplicitPackUnit(qty, "g", qty, false)
+            "l", "lt", "ltr", "ltrs", "liter", "liters", "litre", "litres" -> ExplicitPackUnit(qty, "L", qty * 1000.0, true)
+            else -> ExplicitPackUnit(qty, "ml", qty, true)
+        }
+    }
+
     fun normalizeUnit(rawUnit: String): String {
-        return when (rawUnit.trim().lowercase(Locale.US)) {
+        val u = rawUnit.trim().lowercase(Locale.US)
+        if (Regex("^\\d+(?:\\.\\d+)?\\s*(kgs?|kilograms?|gms?|grams?|g|ltrs?|litres?|liters?|lt|l|mls?|ml|pcs?|pieces?|pkts?|packs?|packets?)$").matches(u)) {
+            return "pack"
+        }
+        return when (u) {
             "kg", "kgs", "kilo", "kilos", "kilogram", "kilograms" -> "kg"
             "l", "lt", "ltr", "ltrs", "liter", "liters", "litre", "litres" -> "L"
             "g", "gm", "gms", "gram", "grams" -> "g"
@@ -46,7 +83,19 @@ object RawMaterialReceiptParser {
         Regex("\\b(pama|pamac)\\b") to "caramel sauce pamac",
         Regex("\\bdoodh\\b") to "milk",
         Regex("\\bcheeni\\b") to "sugar",
-        Regex("\\bmonin\\s+caramel(\\s+syrup)?\\b") to "monin caramel syrup"
+        Regex("\\bmonin\\s+caramel(\\s+syrup)?\\b") to "monin caramel syrup",
+        Regex("\\biced\\s+tea\\b") to "ice tea",
+        Regex("\\bjalapenos\\b") to "jalapeno",
+        Regex("\\bsaffola\\b|\\bsundarbans?\\b") to ""
+    )
+
+    private val CORE_BRAND_FILLER_TOKENS = setOf(
+        "saffola", "sundarban", "sundarbans", "forest", "active", "pure", "natural",
+        "organic", "wild", "raw", "fresh", "premium", "classic", "original", "regular",
+        "instant", "premix", "sachet", "sachets", "pouch", "bottle", "jar", "squeeze",
+        "dabur", "patanjali", "baidyanath", "chaayos", "spicefield", "catch", "everest",
+        "mdh", "mccain", "hyfun", "kissan", "veeba", "funfoods", "farmley", "happilo",
+        "vedaka", "fresho", "amul", "nestle", "hersheys", "hershey"
     )
 
     private val PACK_SUFFIX_REGEX = Regex(
@@ -86,10 +135,25 @@ object RawMaterialReceiptParser {
 
     fun matchCatalogItem(
         rawName: String,
-        catalog: List<InventoryItemEntity>
+        catalog: List<InventoryItemEntity>,
+        skuLinks: Map<String, SkuLinkTarget> = emptyMap()
     ): InventoryItemEntity? {
         val clean = rawName.trim()
         if (clean.isEmpty() || catalog.isEmpty()) return null
+
+        if (skuLinks.isNotEmpty()) {
+            val rawKey = normalizeSkuLinkKey(clean)
+            val normKey = normalizeSkuLinkKey(normalizeSkuMatchText(clean))
+            val link = skuLinks[rawKey] ?: if (normKey.isNotEmpty()) skuLinks[normKey] else null
+            if (link != null) {
+                link.masterItemId?.let { id ->
+                    catalog.firstOrNull { it.id == id }?.let { return it }
+                }
+                link.masterItemName?.let { targetName ->
+                    catalog.firstOrNull { it.name.trim().equals(targetName.trim(), ignoreCase = true) }?.let { return it }
+                }
+            }
+        }
 
         // Exact case-insensitive match always wins
         catalog.firstOrNull { it.name.equals(clean, ignoreCase = true) }?.let { return it }
@@ -102,7 +166,7 @@ object RawMaterialReceiptParser {
 
         val cleanTokens = cleanNorm.split(" ").filter { it.length >= 2 }.toSet()
 
-        return catalog
+        val scored = catalog
             .mapNotNull { candidate ->
                 val candRaw = candidate.name.trim()
                 val candNorm = normalizeSkuMatchText(candRaw)
@@ -149,6 +213,38 @@ object RawMaterialReceiptParser {
             }
             .maxByOrNull { it.second }
             ?.first
+
+        if (scored != null) return scored
+
+        // Brand-stripped core fallback (e.g. "Saffola Sundarbans Forest Honey Active" -> "Honey")
+        val strippedClean = cleanTokens.filter { it.length >= 3 && it !in CORE_BRAND_FILLER_TOKENS }.toSet()
+        if (strippedClean.isNotEmpty() && strippedClean.size < cleanTokens.size) {
+            return catalog
+                .mapNotNull { candidate ->
+                    val candStripped = normalizeSkuMatchText(candidate.name)
+                        .split(" ")
+                        .filter { it.length >= 3 && it !in CORE_BRAND_FILLER_TOKENS }
+                        .toSet()
+                    if (candStripped.isEmpty()) return@mapNotNull null
+                    val overlap = strippedClean.intersect(candStripped)
+                    if (overlap.isEmpty()) return@mapNotNull null
+                    if (overlap.size == 1 && overlap.first() in GENERIC_SINGLE_TOKENS && strippedClean.size >= 2) {
+                        return@mapNotNull null
+                    }
+                    val cleanFlavors = strippedClean.filter { it in DISTINCT_FLAVOR_TOKENS }
+                    val candFlavors = candStripped.filter { it in DISTINCT_FLAVOR_TOKENS }
+                    if (cleanFlavors.isNotEmpty() && candFlavors.isNotEmpty() && cleanFlavors.none { it in candFlavors }) {
+                        return@mapNotNull null
+                    }
+                    val cov = overlap.size.toDouble() / minOf(strippedClean.size, candStripped.size).coerceAtLeast(1)
+                    val jaccard = overlap.size.toDouble() / (strippedClean.size + candStripped.size - overlap.size).coerceAtLeast(1)
+                    if (cov >= 0.8 && jaccard >= 0.5) candidate to ((50 + cov * 25 + jaccard * 25).toInt()) else null
+                }
+                .maxByOrNull { it.second }
+                ?.first
+        }
+
+        return null
     }
 
     fun parseGeminiReceiptJson(

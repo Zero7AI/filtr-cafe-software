@@ -115,4 +115,30 @@ class RawMaterialReceiptParserTest {
         assertEquals(65.0, parsed.items[0].unitPrice, 0.01)
         assertEquals(230.0, parsed.items[1].unitPrice, 0.01)
     }
+
+    @Test
+    fun `matchCatalogItem strips retail brand descriptors like Saffola Sundarbans Forest Honey Active and parses 350g unit`() {
+        val honeyMaster = InventoryItemEntity(
+            id = 99,
+            name = "Honey",
+            category = "Syrups & Sauces",
+            unit = "g",
+            standardQuantity = 500.0,
+            defaultPrice = 150.0,
+            currentStock = 2.0,
+            isActive = true
+        )
+        val matched = RawMaterialReceiptParser.matchCatalogItem(
+            rawName = "Saffola Sundarbans Forest Honey Active",
+            catalog = catalog + honeyMaster
+        )
+        assertNotNull(matched)
+        assertEquals("Honey", matched!!.name)
+
+        val pack = RawMaterialReceiptParser.extractExplicitPackUnit("350g")
+        assertNotNull(pack)
+        assertEquals(350.0, pack!!.qty, 0.01)
+        assertEquals("g", pack.unit)
+        assertEquals("pack", RawMaterialReceiptParser.normalizeUnit("350g"))
+    }
 }

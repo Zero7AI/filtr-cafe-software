@@ -1690,6 +1690,14 @@ class SupabaseService private constructor() {
         saveSyncMetadata("kitchen_alert_rules", json)
     }
 
+    suspend fun fetchCloudSkuLinks(): String? = withContext(Dispatchers.IO) {
+        fetchSyncMetadata("inventory_sku_links")
+    }
+
+    suspend fun saveCloudSkuLinks(json: String): Result<String> = withContext(Dispatchers.IO) {
+        saveSyncMetadata("inventory_sku_links", json)
+    }
+
     suspend fun fetchCloudStaffProfiles(): String? = withContext(Dispatchers.IO) {
         fetchSyncMetadata("attendance_staff_profiles")
     }

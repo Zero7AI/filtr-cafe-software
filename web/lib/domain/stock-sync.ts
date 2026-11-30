@@ -1,15 +1,27 @@
 import {
   applyLatestPurchasePrices,
   calculatePacksAndCost,
+  extractExplicitPackUnit,
+  isLikelyNonIngredientHardware,
   isSafeAutomaticRateUpdate,
   LatestPriceUpdate,
   ManualRateOverrideMap,
   matchCatalogItem,
+  normalizeCatalogItemUnit,
+  normalizeSkuLinkKey,
+  normalizeSkuMatchText,
+  normalizeUnit,
   resolveCompatibleRecipeUnit,
   resolvePackUnitPrice,
+  SkuInterRelationMap,
+  SkuLinkTarget,
   SkuPriceHistoryMatrix,
 } from './inventory';
-import { calculateTotalUsableQty, usesSealedOpenedMode } from './kitchen';
+import {
+  calculateTotalUsableQty,
+  KITCHEN_SEED_CATALOG,
+  usesSealedOpenedMode,
+} from './kitchen';
 import {
   InventoryItem,
   InventoryOrder,
@@ -147,7 +159,8 @@ export async function addPurchasedStockForLinesServer(
     unit_price?: number;
     subtotal?: number;
   }>,
-  providedCatalog?: InventoryItem[]
+  providedCatalog?: InventoryItem[],
+  providedSkuLinks?: SkuInterRelationMap
 ): Promise<StockDeltaResult[]> {
   if (!lines || lines.length === 0) return [];
 
@@ -163,6 +176,8 @@ export async function addPurchasedStockForLinesServer(
   }
   if (catalog.length === 0) return [];
 
+  const skuLinks = providedSkuLinks ?? (await getSkuLinksServer());
+
   const runningStock = new Map<number, number>(
     catalog.map((c) => [c.id, Number(c.current_stock || 0)])
   );
@@ -175,7 +190,7 @@ export async function addPurchasedStockForLinesServer(
   for (const line of lines) {
     const qty = Number(line.quantity || 0);
     if (qty <= 0 || !String(line.item_name || '').trim()) continue;
-    const matched = matchCatalogItem(line.item_name, catalog);
+    const matched = matchCatalogItem(line.item_name, catalog, skuLinks);
     if (!matched) continue;
 
     matchedById.set(matched.id, matched);
@@ -289,7 +304,7 @@ export async function fetchEffectiveInventoryItemsServer(options?: {
   priceUpdates: LatestPriceUpdate[];
 }> {
   const supabase = getSupabaseAdmin();
-  const [itemsRes, ordersRes, manualOverrides] = await Promise.all([
+  const [itemsRes, ordersRes, manualOverrides, skuLinks] = await Promise.all([
     supabase.from('inventory_items').select('*').order('name'),
     supabase
       .from('inventory_orders')
@@ -300,6 +315,7 @@ export async function fetchEffectiveInventoryItemsServer(options?: {
       'inventory_manual_rate_overrides',
       {}
     ),
+    getSkuLinksServer(),
   ]);
 
   const rawItems = (itemsRes.data || []) as InventoryItem[];
@@ -323,7 +339,8 @@ export async function fetchEffectiveInventoryItemsServer(options?: {
     rawItems,
     orders,
     undefined,
-    manualOverrides
+    manualOverrides,
+    skuLinks
   );
   if (options?.persistUpdates !== false && updates.length > 0) {
     await persistLatestItemPricesServer(updates).catch(() => {});
@@ -370,6 +387,31 @@ export async function normalizeAndHealRecipeUsagesServer(
   return normalized;
 }
 
+export const SKU_LINKS_META_KEY = 'inventory_sku_links';
+
+export async function getSkuLinksServer(): Promise<SkuInterRelationMap> {
+  const raw = await getSyncMetadataJson<SkuInterRelationMap>(SKU_LINKS_META_KEY, {});
+  return raw && typeof raw === 'object' ? raw : {};
+}
+
+export async function saveSkuLinkServer(
+  rawSkuName: string,
+  target: SkuLinkTarget
+): Promise<SkuInterRelationMap> {
+  const key = normalizeSkuLinkKey(rawSkuName);
+  const existing = await getSkuLinksServer();
+  if (!key) return existing;
+  const next: SkuInterRelationMap = {
+    ...existing,
+    [key]: {
+      ...target,
+      updatedAt: Date.now(),
+    },
+  };
+  await setSyncMetadata(SKU_LINKS_META_KEY, next);
+  return next;
+}
+
 const KITCHEN_TO_MASTER_ALIASES: Array<[RegExp, string]> = [
   [/\buht\s*milk(\s*tetrapak)?\b/i, 'milk (nandini gold)'],
   [/\bcoffee\s*packets?\b/i, 'roasted coffee beans'],
@@ -391,37 +433,378 @@ const KITCHEN_TO_MASTER_ALIASES: Array<[RegExp, string]> = [
   [/^ice\s*cream$/i, 'vanilla base ice cream'],
   [/\bwhipped\s*cream\b/i, 'whipping cream'],
   [/^cranberry\s*juice$/i, 'cranberry juice / drink'],
-  [/^lemon\s*ice\s*tea$/i, 'lemon iced tea sachet'],
+  [/^lemon\s*ice(d)?\s*tea$/i, 'lemon iced tea sachet'],
+  [/^peach\s*ice(d)?\s*tea$/i, 'peach iced tea'],
+  [/^honey$/i, 'honey'],
+  [/^cinnamon$/i, 'cinnamon'],
+  [/^banana$/i, 'banana'],
+  [/^peanut\s*butter$/i, 'peanut butter'],
+  [/^nutella(\s*spread)?$/i, 'nutella spread'],
+  [/^(lotus\s*)?biscoff(\s*spread)?$/i, 'lotus biscoff spread'],
+  [/^(black\s*)?olives$/i, 'olives'],
+  [/^jalapenos?$/i, 'jalapeno'],
+  [/^onion$/i, 'onion'],
+  [/^cucumber$/i, 'cucumber'],
+  [/^shimla\s*mirch$/i, 'shimla mirch'],
+  [/^chaat\s*masala$/i, 'chaat masala'],
+  [/\btomato\s*sauce\s*sachets?\b/i, 'tomato ketchup sachet'],
+  [/\bsugar\s*sachets?\b/i, 'sugar sachet'],
 ];
 
 export function matchKitchenNameToMasterCatalog(
   kitchenItemName: string,
-  masterItems: InventoryItem[]
+  masterItems: InventoryItem[],
+  skuLinks?: SkuInterRelationMap,
+  kitchenItemId?: string
 ): InventoryItem | undefined {
   const clean = (kitchenItemName || '').trim();
-  if (!clean || masterItems.length === 0) return undefined;
-  const direct = matchCatalogItem(clean, masterItems);
+  if ((!clean && !kitchenItemId) || masterItems.length === 0) return undefined;
+
+  if (skuLinks) {
+    if (kitchenItemId) {
+      const byKitchenId = Object.values(skuLinks).find(
+        (l) => l.kitchenItemId === kitchenItemId && (l.masterItemId || l.masterItemName)
+      );
+      if (byKitchenId) {
+        const hit =
+          (byKitchenId.masterItemId
+            ? masterItems.find((i) => i.id === byKitchenId.masterItemId)
+            : undefined) ||
+          (byKitchenId.masterItemName
+            ? masterItems.find(
+                (i) => i.name.trim().toLowerCase() === byKitchenId.masterItemName!.trim().toLowerCase()
+              )
+            : undefined);
+        if (hit) return hit;
+      }
+    }
+    const directLink = skuLinks[normalizeSkuLinkKey(clean)];
+    if (directLink) {
+      const hit =
+        (directLink.masterItemId
+          ? masterItems.find((i) => i.id === directLink.masterItemId)
+          : undefined) ||
+        (directLink.masterItemName
+          ? masterItems.find(
+              (i) => i.name.trim().toLowerCase() === directLink.masterItemName!.trim().toLowerCase()
+            )
+          : undefined);
+      if (hit) return hit;
+    }
+  }
+
+  const direct = matchCatalogItem(clean, masterItems, skuLinks);
   if (direct) return direct;
   for (const [pattern, targetName] of KITCHEN_TO_MASTER_ALIASES) {
     if (pattern.test(clean)) {
-      const aliased = matchCatalogItem(targetName, masterItems);
+      const aliased = matchCatalogItem(targetName, masterItems, skuLinks);
       if (aliased) return aliased;
     }
   }
   return undefined;
 }
 
-/**
- * Syncs physical Kitchen Inventory counts (`entries`) directly back into `inventory_items.current_stock`
- * (measured in packs per item) so physical stock and master catalog stock share one source of truth.
- */
+export function matchBillLineToKitchenItem(
+  rawLineName: string,
+  catalog: KitchenInventoryItem[],
+  masterItems: InventoryItem[] = [],
+  skuLinks?: SkuInterRelationMap
+): KitchenInventoryItem | undefined {
+  const clean = (rawLineName || '').trim();
+  if (!clean || catalog.length === 0) return undefined;
+
+  if (skuLinks) {
+    const rawKey = normalizeSkuLinkKey(clean);
+    const normKey = normalizeSkuLinkKey(normalizeSkuMatchText(clean));
+    const link = skuLinks[rawKey] || (normKey ? skuLinks[normKey] : undefined);
+    if (link?.kitchenItemId) {
+      const byId = catalog.find((k) => k.id === link.kitchenItemId);
+      if (byId) return byId;
+    }
+  }
+
+  const lower = clean.toLowerCase();
+  const exact = catalog.find((k) => k.name.trim().toLowerCase() === lower);
+  if (exact) return exact;
+
+  const lineMaster =
+    masterItems.length > 0 ? matchCatalogItem(clean, masterItems, skuLinks) : undefined;
+  if (lineMaster) {
+    const linked = catalog.find(
+      (k) => matchKitchenNameToMasterCatalog(k.name, masterItems, skuLinks, k.id)?.id === lineMaster.id
+    );
+    if (linked) return linked;
+  }
+
+  const syntheticCatalog: InventoryItem[] = catalog.map((k, idx) => ({
+    id: -(idx + 1),
+    name: k.name,
+    category: k.sectionId,
+    unit: k.unitLabel || 'pcs',
+    standard_quantity: k.packSize > 0 ? k.packSize : 1,
+    default_price: 0,
+    current_stock: 0,
+    is_active: k.isActive,
+  }));
+  const directFuzzy = matchCatalogItem(clean, syntheticCatalog, skuLinks);
+  if (directFuzzy) {
+    return catalog.find((k) => k.name === directFuzzy.name);
+  }
+
+  const cleanNorm = normalizeSkuMatchText(clean);
+  if (cleanNorm) {
+    for (const k of catalog) {
+      for (const [pattern, targetName] of KITCHEN_TO_MASTER_ALIASES) {
+        if (pattern.test(k.name)) {
+          const tNorm = normalizeSkuMatchText(targetName);
+          if (tNorm && (cleanNorm === tNorm || cleanNorm.includes(tNorm) || tNorm.includes(cleanNorm))) {
+            return k;
+          }
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function inferIngredientCategoryFromName(name: string): string {
+  const n = name.toLowerCase();
+  if (/banana|onion|tomato|lemon|lime|mint|potato|corn|cucumber|shimla|capsicum|fruit|veg|chilli|ginger/.test(n)) {
+    return 'Produce & Fresh';
+  }
+  if (/milk|cream|butter|cheese|paneer|curd|yogurt/.test(n)) {
+    return 'Dairy & Liquids';
+  }
+  if (/syrup|honey|cinnamon|sauce|monin|caramel|hazelnut|vanilla|chocolate|nutella|biscoff|peanut|masala/.test(n)) {
+    return 'Syrups & Sauces';
+  }
+  if (/coffee|bean|tea|matcha|espresso/.test(n)) {
+    return 'Coffee & Tea';
+  }
+  if (/cup|lid|straw|tissue|box|pouch|fork|pack|glove|cap|bag/.test(n)) {
+    return 'Packaging';
+  }
+  return 'General';
+}
+
+const NON_RECIPE_KITCHEN_IDS = new Set([
+  'nt_dustbin_bags',
+  'nt_tissue_paper',
+  'nt_hand_wash',
+  'nt_hand_sanitizer',
+  'nt_gloves',
+  'nt_shower_caps',
+  'nt_spoons',
+]);
+
+export async function insertInventoryItemSafeServer(payload: {
+  name: string;
+  category: string;
+  unit: string;
+  standard_quantity: number;
+  default_price: number;
+  current_stock: number;
+  is_active: boolean;
+}): Promise<{ data: InventoryItem | null; error: string | null }> {
+  const supabase = getSupabaseAdmin();
+  const { data: maxRow } = await supabase
+    .from('inventory_items')
+    .select('id')
+    .order('id', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  const nextId = Number(maxRow?.id || 0) + 1;
+  const { data, error } = await supabase
+    .from('inventory_items')
+    .insert({ id: nextId, ...payload })
+    .select('*')
+    .maybeSingle();
+  if (!error && data) return { data: data as InventoryItem, error: null };
+
+  const { data: retryMax } = await supabase
+    .from('inventory_items')
+    .select('id')
+    .order('id', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  const retryId = Number(retryMax?.id || nextId) + 1;
+  const retryRes = await supabase
+    .from('inventory_items')
+    .insert({ id: retryId, ...payload })
+    .select('*')
+    .maybeSingle();
+  return {
+    data: (retryRes.data as InventoryItem | null) ?? null,
+    error: retryRes.error?.message ?? error?.message ?? null,
+  };
+}
+
+export async function ensureBillLinesMasterCatalogServer(
+  linePayloads: Array<{
+    item_name: string;
+    quantity: number;
+    unit: string;
+    unit_price?: number;
+    subtotal?: number;
+  }>,
+  catalog: InventoryItem[],
+  providedKitchenCatalog?: KitchenInventoryItem[],
+  providedSkuLinks?: SkuInterRelationMap
+): Promise<string[]> {
+  const skuLinks = providedSkuLinks ?? (await getSkuLinksServer());
+  const kitchenCatalog =
+    providedKitchenCatalog && providedKitchenCatalog.length > 0
+      ? providedKitchenCatalog
+      : await getSyncMetadataJson<KitchenInventoryItem[]>(
+          'kitchen_inv_catalog',
+          KITCHEN_SEED_CATALOG
+        );
+
+  const createdNames: string[] = [];
+  for (const line of linePayloads) {
+    const rawName = (line.item_name || '').trim();
+    if (!rawName || isLikelyNonIngredientHardware(rawName)) continue;
+
+    const existing = matchCatalogItem(rawName, catalog, skuLinks);
+    if (existing) continue;
+
+    const customLink =
+      skuLinks[normalizeSkuLinkKey(rawName)] ||
+      skuLinks[normalizeSkuLinkKey(normalizeSkuMatchText(rawName))];
+    const matchedKitchen = matchBillLineToKitchenItem(rawName, kitchenCatalog, catalog, skuLinks);
+    const canonicalName =
+      customLink?.masterItemName?.trim() || matchedKitchen?.name?.trim() || rawName;
+
+    // Re-check canonical name against catalog in case another line just created it
+    const existingByCanonical = matchCatalogItem(canonicalName, catalog, skuLinks);
+    if (existingByCanonical) {
+      if (rawName.toLowerCase() !== existingByCanonical.name.toLowerCase()) {
+        await saveSkuLinkServer(rawName, {
+          masterItemId: existingByCanonical.id,
+          masterItemName: existingByCanonical.name,
+          kitchenItemId: matchedKitchen?.id,
+        }).catch(() => {});
+      }
+      continue;
+    }
+
+    const explicitPack = extractExplicitPackUnit(line.unit || '') || extractExplicitPackUnit(rawName);
+    let unit = 'kg';
+    let standardQuantity = 1;
+    if (explicitPack) {
+      unit = explicitPack.unit;
+      standardQuantity = explicitPack.qty;
+    } else if (matchedKitchen) {
+      const kUnit = (matchedKitchen.unitLabel || 'pcs').trim();
+      unit = normalizeCatalogItemUnit(kUnit, matchedKitchen.packSize || 1, canonicalName);
+      standardQuantity = matchedKitchen.packSize > 0 ? matchedKitchen.packSize : 1;
+    } else {
+      unit = normalizeCatalogItemUnit(normalizeUnit(line.unit || 'kg'), 1, canonicalName);
+    }
+
+    const qty = Math.max(0.01, Number(line.quantity || 1));
+    const total = Number(line.subtotal || 0);
+    const unitPrice = Number(line.unit_price || 0);
+    const perLinePrice = unitPrice > 0 ? unitPrice : total > 0 ? Math.round((total / qty) * 100) / 100 : 0;
+
+    const { data: inserted } = await insertInventoryItemSafeServer({
+      name: canonicalName,
+      category: inferIngredientCategoryFromName(canonicalName),
+      unit,
+      standard_quantity: standardQuantity,
+      default_price: Math.max(0, perLinePrice),
+      current_stock: 0,
+      is_active: true,
+    });
+
+    if (inserted) {
+      const createdItem = inserted as InventoryItem;
+      catalog.push(createdItem);
+      createdNames.push(createdItem.name);
+      if (
+        rawName.toLowerCase() !== createdItem.name.toLowerCase() ||
+        matchedKitchen
+      ) {
+        await saveSkuLinkServer(rawName, {
+          masterItemId: createdItem.id,
+          masterItemName: createdItem.name,
+          kitchenItemId: matchedKitchen?.id,
+        }).catch(() => {});
+      }
+    }
+  }
+
+  return createdNames;
+}
+
+export async function syncKitchenCatalogToMasterServer(
+  kitchenCatalog: KitchenInventoryItem[],
+  existingMasterItems: InventoryItem[],
+  skuLinks?: SkuInterRelationMap,
+  targetKitchenIds?: string[]
+): Promise<{ created: InventoryItem[]; skipped: number }> {
+  const created: InventoryItem[] = [];
+  let skipped = 0;
+
+  for (const kItem of kitchenCatalog) {
+    if (!kItem.isActive) continue;
+    if (targetKitchenIds && targetKitchenIds.length > 0) {
+      if (!targetKitchenIds.includes(kItem.id)) continue;
+    } else if (NON_RECIPE_KITCHEN_IDS.has(kItem.id)) {
+      skipped++;
+      continue;
+    }
+
+    const already = matchKitchenNameToMasterCatalog(
+      kItem.name,
+      existingMasterItems,
+      skuLinks,
+      kItem.id
+    );
+    if (already) {
+      skipped++;
+      continue;
+    }
+
+    const packSize = kItem.packSize > 0 ? kItem.packSize : 1;
+    const rawUnit = (kItem.unitLabel || 'pcs').trim().toLowerCase();
+    let unit = normalizeCatalogItemUnit(rawUnit, packSize, kItem.name);
+    let stdQty = packSize;
+    if (rawUnit === 'tubs' || kItem.countingMode === 'SEALED_AND_PERCENTAGE') {
+      unit = 'pack';
+      stdQty = 1;
+    }
+
+    const { data: inserted } = await insertInventoryItemSafeServer({
+      name: kItem.name,
+      category: inferIngredientCategoryFromName(kItem.name),
+      unit,
+      standard_quantity: stdQty,
+      default_price: 0,
+      current_stock: 0,
+      is_active: true,
+    });
+
+    if (inserted) {
+      const item = inserted as InventoryItem;
+      existingMasterItems.push(item);
+      created.push(item);
+    }
+  }
+
+  return { created, skipped };
+}
+
 export async function syncKitchenCountToInventoryMasterServer(
   entries: KitchenInventoryEntry[],
   catalog: KitchenInventoryItem[]
 ): Promise<number> {
   if (!entries || entries.length === 0) return 0;
   const supabase = getSupabaseAdmin();
-  const { data } = await supabase.from('inventory_items').select('*');
+  const [{ data }, skuLinks] = await Promise.all([
+    supabase.from('inventory_items').select('*'),
+    getSkuLinksServer(),
+  ]);
   const masterItems = (data || []) as InventoryItem[];
   if (masterItems.length === 0) return 0;
 
@@ -432,7 +815,12 @@ export async function syncKitchenCountToInventoryMasterServer(
     if (!entry.isChecked) continue;
     const kItem = catalogById.get(entry.itemId);
     const searchName = kItem?.name || entry.itemNameSnapshot || entry.itemId;
-    const master = matchKitchenNameToMasterCatalog(searchName, masterItems);
+    const master = matchKitchenNameToMasterCatalog(
+      searchName,
+      masterItems,
+      skuLinks,
+      kItem?.id || entry.itemId
+    );
     if (!master) continue;
 
     const mode = (kItem?.countingMode || entry.countingModeSnapshot || '').trim();

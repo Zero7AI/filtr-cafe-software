@@ -21,9 +21,9 @@ import {
   Coffee,
   Download,
   Edit2,
+  Link2,
   Plus,
   RefreshCw,
-  Refrigerator,
   Trash2,
 } from 'lucide-react';
 import AdminModal from '@/components/admin/AdminModal';
@@ -44,10 +44,10 @@ import {
   KITCHEN_SECTIONS,
   KitchenReorderRecommendation,
   KitchenVarianceRow,
-  resolveCartonSpec,
   usesSealedOpenedMode,
 } from '@/lib/domain/kitchen';
 import {
+  InventoryItem,
   KitchenAlertRule,
   KitchenInternalCategory,
   KitchenInternalUsageEntry,
@@ -81,6 +81,7 @@ interface MenuQuickItem {
 
 interface RelationSummaryRow {
   kitchenItemId: string;
+  masterItemId: number | null;
   masterName: string | null;
   masterUnit: string | null;
   masterPackSize: number | null;
@@ -93,9 +94,16 @@ export default function AdminKitchenPage() {
   const { pushToast } = useToast();
 
   const [dateKey, setDateKey] = useState(getIstDateKey());
-  const [tab, setTab] = useState<'VARIANCE' | 'MOVEMENTS' | 'REORDER' | 'CATALOG'>('VARIANCE');
+  const [tab, setTab] = useState<'OVERVIEW' | 'VARIANCE' | 'MOVEMENTS' | 'REORDER' | 'CATALOG'>('OVERVIEW');
+  const [overviewFilter, setOverviewFilter] = useState<'ALL' | 'HAS_SEALED' | 'NO_SEALED' | 'LOW_OUT'>('ALL');
+  const [overviewSearch, setOverviewSearch] = useState('');
   const [sectionFilter, setSectionFilter] = useState<'ALL' | KitchenSectionId>('ALL');
   const [catalog, setCatalog] = useState<KitchenInventoryItem[]>([]);
+  const [masterItems, setMasterItems] = useState<InventoryItem[]>([]);
+  const [linkModalItem, setLinkModalItem] = useState<KitchenInventoryItem | null>(null);
+  const [linkMasterId, setLinkMasterId] = useState<number>(0);
+  const [savingLink, setSavingLink] = useState(false);
+  const [syncingRelations, setSyncingRelations] = useState(false);
   const [openingShift, setOpeningShift] = useState<KitchenInventoryShift | null>(null);
   const [closingShift, setClosingShift] = useState<KitchenInventoryShift | null>(null);
   const [carryoverFromDate, setCarryoverFromDate] = useState<string | null>(null);
@@ -161,6 +169,7 @@ export default function AdminKitchenPage() {
       if (res.ok) {
         const d = await res.json();
         setCatalog(d.catalog || []);
+        setMasterItems(d.masterItems || []);
         setOpeningShift(d.openingShift || null);
         setClosingShift(d.closingShift || null);
         setCarryoverFromDate(d.carryoverFromDate || null);
@@ -492,6 +501,131 @@ export default function AdminKitchenPage() {
     });
   }, [varianceRows, sectionFilter, majorFirstSort]);
 
+  const syncAllKitchenToMaster = async () => {
+    setSyncingRelations(true);
+    try {
+      const res = await fetch('/api/admin/kitchen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'syncKitchenToMaster' }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const msg =
+          Number(d.createdCount || 0) > 0
+            ? `Added ${d.createdCount} ingredients to Menu Master (${(d.createdNames || []).slice(0, 4).join(', ')})`
+            : 'All recipe ingredients are already linked to Master';
+        pushToast(msg, 'success');
+        loadKitchen();
+      } else {
+        pushToast(d.error || 'Sync failed', 'error');
+      }
+    } finally {
+      setSyncingRelations(false);
+    }
+  };
+
+  const saveKitchenMasterLink = async (createIfEmpty: boolean) => {
+    if (!linkModalItem) return;
+    setSavingLink(true);
+    try {
+      const res = await fetch('/api/admin/kitchen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'linkKitchenToMaster',
+          kitchenItemId: linkModalItem.id,
+          masterItemId: createIfEmpty ? 0 : linkMasterId,
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) {
+        pushToast(
+          `Linked ${linkModalItem.name} -> ${d.masterItemName || 'Ingredient Master'}`,
+          'success'
+        );
+        setLinkModalItem(null);
+        loadKitchen();
+      } else {
+        pushToast(d.error || 'Failed to link item', 'error');
+      }
+    } finally {
+      setSavingLink(false);
+    }
+  };
+
+  const overviewRows = useMemo(() => {
+    const q = overviewSearch.trim().toLowerCase();
+    return filteredVariance
+      .map((r) => {
+        const usesPacks = usesSealedOpenedMode(r.item.countingMode);
+        const qty = r.presentStockQty ?? r.openingQty ?? 0;
+        const sealedCount = usesPacks
+          ? r.closingQty !== null && r.closingSealedQty !== null && r.closingSealedQty !== undefined
+            ? Math.max(0, Math.round(r.closingSealedQty * 100) / 100)
+            : r.item.packSize > 0
+              ? Math.max(0, Math.floor((qty + 1e-6) / r.item.packSize))
+              : 0
+          : 0;
+        const openedCount = usesPacks
+          ? r.closingQty !== null
+            ? r.closingOpenedQty ?? 0
+            : Math.max(0, qty - sealedCount * (r.item.packSize || 1)) > 0.01
+              ? 1
+              : 0
+          : 0;
+        const openedRem = usesPacks
+          ? r.closingQty !== null
+            ? r.closingOpenedRemainingQty ?? 0
+            : Math.max(0, Math.round((qty - sealedCount * (r.item.packSize || 1)) * 100) / 100)
+          : qty;
+        return {
+          row: r,
+          usesPacks,
+          qty,
+          sealedCount,
+          openedCount,
+          openedRem,
+          isLowOrOut: r.latestStatus === 'RED' || r.latestStatus === 'ORANGE' || qty <= 0.01,
+        };
+      })
+      .filter((x) => {
+        if (q && !x.row.item.name.toLowerCase().includes(q)) return false;
+        if (overviewFilter === 'HAS_SEALED') return x.usesPacks && x.sealedCount > 0;
+        if (overviewFilter === 'NO_SEALED') return x.usesPacks && x.sealedCount <= 0;
+        if (overviewFilter === 'LOW_OUT') return x.isLowOrOut;
+        return true;
+      });
+  }, [filteredVariance, overviewFilter, overviewSearch]);
+
+  const overviewCounts = useMemo(() => {
+    const packRows = filteredVariance.filter((r) => usesSealedOpenedMode(r.item.countingMode));
+    let sealedAvailable = 0;
+    let noSealed = 0;
+    let lowOut = 0;
+    for (const r of filteredVariance) {
+      const qty = r.presentStockQty ?? r.openingQty ?? 0;
+      if (r.latestStatus === 'RED' || r.latestStatus === 'ORANGE' || qty <= 0.01) lowOut++;
+      if (usesSealedOpenedMode(r.item.countingMode)) {
+        const sealed =
+          r.closingQty !== null && r.closingSealedQty !== null && r.closingSealedQty !== undefined
+            ? r.closingSealedQty
+            : r.item.packSize > 0
+              ? Math.floor((qty + 1e-6) / r.item.packSize)
+              : 0;
+        if (sealed > 0) sealedAvailable++;
+        else noSealed++;
+      }
+    }
+    return {
+      total: filteredVariance.length,
+      packTracked: packRows.length,
+      sealedAvailable,
+      noSealed,
+      lowOut,
+    };
+  }, [filteredVariance]);
+
   const filteredCatalog = useMemo(() => {
     if (sectionFilter === 'ALL') return catalog;
     return catalog.filter((c) => c.sectionId === sectionFilter);
@@ -599,8 +733,12 @@ export default function AdminKitchenPage() {
         >
           <Tabs.ListContainer>
             <Tabs.List aria-label="Kitchen inventory tabs">
+              <Tabs.Tab id="OVERVIEW" className="text-xs px-3.5 font-semibold">
+                Stock Overview (Simple)
+                <Tabs.Indicator />
+              </Tabs.Tab>
               <Tabs.Tab id="VARIANCE" className="text-xs px-3.5">
-                Column Stock Ledger
+                Detailed Ledger
                 <Tabs.Indicator />
               </Tabs.Tab>
               <Tabs.Tab id="MOVEMENTS" className="text-xs px-3.5">
@@ -754,6 +892,184 @@ export default function AdminKitchenPage() {
             <Skeleton key={i} className="h-16 rounded-2xl" />
           ))}
         </div>
+      ) : tab === 'OVERVIEW' ? (
+        <Card className="border border-border/80">
+          <Card.Content className="p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-1.5">
+                <Button
+                  size="sm"
+                  variant={overviewFilter === 'ALL' ? 'primary' : 'outline'}
+                  onPress={() => setOverviewFilter('ALL')}
+                >
+                  All ({overviewCounts.total})
+                </Button>
+                <Button
+                  size="sm"
+                  variant={overviewFilter === 'HAS_SEALED' ? 'primary' : 'outline'}
+                  onPress={() => setOverviewFilter('HAS_SEALED')}
+                >
+                  Sealed Available ({overviewCounts.sealedAvailable})
+                </Button>
+                <Button
+                  size="sm"
+                  variant={overviewFilter === 'NO_SEALED' ? 'danger-soft' : 'outline'}
+                  className={overviewFilter === 'NO_SEALED' ? '' : 'text-danger border-danger/30'}
+                  onPress={() => setOverviewFilter('NO_SEALED')}
+                >
+                  0 Sealed Left ({overviewCounts.noSealed})
+                </Button>
+                <Button
+                  size="sm"
+                  variant={overviewFilter === 'LOW_OUT' ? 'danger-soft' : 'outline'}
+                  onPress={() => setOverviewFilter('LOW_OUT')}
+                >
+                  Low / Out ({overviewCounts.lowOut})
+                </Button>
+              </div>
+              <Input
+                type="search"
+                variant="secondary"
+                value={overviewSearch}
+                onChange={(e) => setOverviewSearch(e.target.value)}
+                placeholder="Search item..."
+                className="text-xs h-8 w-52"
+                aria-label="Search kitchen stock"
+              />
+            </div>
+
+            <Table variant="secondary">
+              <Table.ScrollContainer>
+                <Table.Content aria-label="Simple admin kitchen stock overview">
+                  <Table.Header>
+                    <Table.Column isRowHeader>Item</Table.Column>
+                    <Table.Column>Sealed Packets Left</Table.Column>
+                    <Table.Column>Opened / Loose</Table.Column>
+                    <Table.Column>Total Remaining</Table.Column>
+                    <Table.Column className="text-right">Quick Action</Table.Column>
+                  </Table.Header>
+                  <Table.Body>
+                    {overviewRows.map(({ row: r, usesPacks, qty, sealedCount, openedCount, openedRem }) => {
+                      const packWord = (r.item.containerLabel || 'packets').trim() || 'packets';
+                      const bd =
+                        r.presentStockQty !== null || r.openingQty !== null
+                          ? formatSealedAndOpenedBreakdown(
+                              r.item,
+                              qty,
+                              r.closingQty !== null ? r.closingSealedQty : undefined,
+                              r.closingQty !== null ? r.closingOpenedQty : undefined,
+                              r.closingQty !== null ? r.closingOpenedRemainingQty : undefined
+                            )
+                          : null;
+
+                      return (
+                        <Table.Row key={r.item.id} id={`ov-${r.item.id}`}>
+                          <Table.Cell>
+                            <p className="font-semibold whitespace-nowrap">
+                              {r.item.iconEmoji} {r.item.name}
+                            </p>
+                            <p className="text-[11px] text-muted">
+                              {formatThreeTierRelation(r.item)}
+                            </p>
+                          </Table.Cell>
+
+                          <Table.Cell className="whitespace-nowrap">
+                            {usesPacks ? (
+                              sealedCount > 0 ? (
+                                <Chip size="sm" variant="soft" color="success" className="font-bold tabular-nums">
+                                  {formatCompactQty(sealedCount)} sealed {packWord}
+                                </Chip>
+                              ) : (
+                                <Chip size="sm" variant="soft" color="danger" className="font-bold">
+                                  0 SEALED LEFT
+                                </Chip>
+                              )
+                            ) : (
+                              <Chip
+                                size="sm"
+                                variant="soft"
+                                color={qty <= 0 ? 'danger' : r.latestStatus === 'RED' ? 'danger' : 'default'}
+                              >
+                                {qty <= 0 ? 'OUT' : 'Loose / Direct'}
+                              </Chip>
+                            )}
+                          </Table.Cell>
+
+                          <Table.Cell className="text-xs whitespace-nowrap tabular-nums">
+                            {usesPacks ? (
+                              openedCount > 0 && openedRem > 0.01 ? (
+                                <span className="font-medium text-foreground">
+                                  {openedCount} open ({r.item.countingMode === 'SEALED_AND_PERCENTAGE' ? `${formatCompactQty(openedRem)}%` : formatHumanUnitQty(openedRem, r.item.unitLabel)})
+                                </span>
+                              ) : (
+                                <span className="text-muted">None open</span>
+                              )
+                            ) : (
+                              <span className="font-medium text-foreground">
+                                {formatHumanUnitQty(qty, r.item.unitLabel)}
+                              </span>
+                            )}
+                          </Table.Cell>
+
+                          <Table.Cell className="whitespace-nowrap">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-bold tabular-nums">
+                                {bd
+                                  ? r.item.countingMode === 'SEALED_AND_PERCENTAGE'
+                                    ? bd.primaryLabel
+                                    : formatHumanUnitQty(qty, r.item.unitLabel)
+                                  : '—'}
+                              </span>
+                              <Chip
+                                size="sm"
+                                variant="soft"
+                                color={
+                                  r.presentStockSource === 'VERIFIED'
+                                    ? 'success'
+                                    : r.presentStockSource === 'LIVE_ALGO'
+                                      ? 'accent'
+                                      : 'default'
+                                }
+                              >
+                                {r.presentStockSource === 'VERIFIED'
+                                  ? 'VERIFIED'
+                                  : r.presentStockSource === 'LIVE_ALGO'
+                                    ? 'LIVE'
+                                    : 'OPENING'}
+                              </Chip>
+                            </div>
+                          </Table.Cell>
+
+                          <Table.Cell className="text-right whitespace-nowrap">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 px-2.5 text-[11px] text-success border-success/40"
+                                onPress={() => openStockInModal(r)}
+                              >
+                                + IN
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 px-2.5 text-[11px]"
+                                onPress={() => openPhysicalCountModal(r)}
+                              >
+                                <Edit2 className="h-3 w-3" />
+                                <span>Update</span>
+                              </Button>
+                            </div>
+                          </Table.Cell>
+                        </Table.Row>
+                      );
+                    })}
+                  </Table.Body>
+                </Table.Content>
+              </Table.ScrollContainer>
+            </Table>
+          </Card.Content>
+        </Card>
       ) : tab === 'VARIANCE' ? (
         <Card className="border border-border/80">
           <Card.Content className="p-3">
@@ -761,7 +1077,7 @@ export default function AdminKitchenPage() {
               <Table.ScrollContainer>
                 <Table.Content aria-label="Kitchen shift variance">
                   <Table.Header>
-                    <Table.Column isRowHeader>Item & 3-Tier Relation</Table.Column>
+                    <Table.Column isRowHeader>Item & Pack Relation</Table.Column>
                     <Table.Column>Opening (Carry)</Table.Column>
                     <Table.Column>Stock IN (+)</Table.Column>
                     <Table.Column>POS Consumed (−)</Table.Column>
@@ -845,9 +1161,6 @@ export default function AdminKitchenPage() {
                                     </p>
                                     <p className="text-[10px] text-muted tabular-nums">
                                       +{formatHumanUnitQty(r.purchasedInQty, r.item.unitLabel)}
-                                      {r.cartonSize > 1 && r.purchasedInPacks >= r.cartonSize
-                                        ? ` • ${Math.floor(r.purchasedInPacks / r.cartonSize)} ${r.cartonLabel}`
-                                        : ''}
                                     </p>
                                   </>
                                 ) : (
@@ -1219,14 +1532,33 @@ export default function AdminKitchenPage() {
         )
       ) : (
         <Card className="border border-border/80">
-          <Card.Content className="p-3">
+          <Card.Content className="p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-separator bg-surface-secondary/40 p-3">
+              <div>
+                <p className="text-xs font-bold text-foreground">
+                  4-Way Ingredient Interlinking (Bills ↔ Purchase Tracking ↔ Menu Recipes ↔ Kitchen)
+                </p>
+                <p className="text-[11px] text-muted">
+                  Sync missing Kitchen ingredients (e.g. Honey, Cinnamon, Banana, Peach Ice Tea) into Menu Master so recipes & WhatsApp bills link automatically.
+                </p>
+              </div>
+              <Button
+                size="sm"
+                variant="primary"
+                isDisabled={syncingRelations}
+                onPress={syncAllKitchenToMaster}
+              >
+                <Link2 className="h-3.5 w-3.5" />
+                <span>{syncingRelations ? 'Syncing...' : 'Sync Missing to Menu Master'}</span>
+              </Button>
+            </div>
             <Table variant="secondary">
               <Table.ScrollContainer>
                 <Table.Content aria-label="Kitchen zone catalog & relations">
                   <Table.Header>
                     <Table.Column isRowHeader>Item</Table.Column>
                     <Table.Column>Zone</Table.Column>
-                    <Table.Column>3-Tier Relation (Carton → Pack → Unit)</Table.Column>
+                    <Table.Column>Pack Relation</Table.Column>
                     <Table.Column>Linked Master & Recipes</Table.Column>
                     <Table.Column className="text-right">Min / Target</Table.Column>
                     <Table.Column className="text-right">Actions</Table.Column>
@@ -1243,13 +1575,22 @@ export default function AdminKitchenPage() {
                           <Table.Cell className="text-xs font-medium text-foreground">
                             {formatThreeTierRelation(item)}
                           </Table.Cell>
-                          <Table.Cell className="text-xs text-muted">
+                          <Table.Cell className="text-xs">
                             {rel?.masterName ? (
-                              <span>
+                              <span className="text-success font-medium">
                                 {rel.masterName} • {rel.linkedRecipesCount} recipes
                               </span>
                             ) : (
-                              'Unlinked'
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setLinkModalItem(item);
+                                  setLinkMasterId(masterItems[0]?.id || 0);
+                                }}
+                                className="text-warning font-semibold underline hover:opacity-80"
+                              >
+                                Unlinked — Link / Create Master
+                              </button>
                             )}
                           </Table.Cell>
                           <Table.Cell className="text-right text-xs tabular-nums">
@@ -1262,12 +1603,19 @@ export default function AdminKitchenPage() {
                                 size="sm"
                                 variant="ghost"
                                 onPress={() => {
-                                  const spec = resolveCartonSpec(item);
-                                  setEditItem({
-                                    ...item,
-                                    cartonSize: spec.cartonSize,
-                                    cartonLabel: spec.cartonLabel,
-                                  });
+                                  setLinkModalItem(item);
+                                  setLinkMasterId(rel?.masterItemId || masterItems[0]?.id || 0);
+                                }}
+                                aria-label={`Link ${item.name} to Master`}
+                              >
+                                <Link2 className="h-3.5 w-3.5" />
+                              </Button>
+                              <Button
+                                isIconOnly
+                                size="sm"
+                                variant="ghost"
+                                onPress={() => {
+                                  setEditItem({ ...item });
                                   setItemModal(true);
                                 }}
                                 aria-label={`Edit ${item.name}`}
@@ -1401,42 +1749,58 @@ export default function AdminKitchenPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <Label className="text-xs font-medium">Carton Size (packs / carton)</Label>
-              <Input
-                type="number"
-                step="1"
-                min="0"
-                variant="secondary"
-                value={String(editItem.cartonSize ?? 0)}
-                onChange={(e) =>
-                  setEditItem({ ...editItem, cartonSize: Number(e.target.value) })
-                }
-                placeholder="0 if no carton"
-              />
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs font-medium">Carton Label</Label>
-              <Input
-                type="text"
-                variant="secondary"
-                value={editItem.cartonLabel || 'cartons'}
-                onChange={(e) =>
-                  setEditItem({ ...editItem, cartonLabel: e.target.value })
-                }
-                placeholder="cartons / cases"
-              />
-            </div>
-          </div>
-
           <Button type="submit" variant="primary" fullWidth>
             Save Kitchen Item
           </Button>
         </form>
       </AdminModal>
 
-      {/* Update Physical Count Modal (Cartons + Sealed Packs + Open Pack + Live Diff) */}
+      <AdminModal
+        isOpen={!!linkModalItem}
+        onClose={() => setLinkModalItem(null)}
+        title={linkModalItem ? `Link "${linkModalItem.name}" to Ingredient Master` : 'Link Ingredient'}
+        subtitle="Connects this Kitchen item to Menu Recipes, COGS, Purchase Tracking & WhatsApp Bills"
+      >
+        {linkModalItem ? (
+          <div className="space-y-4">
+            <div className="space-y-1.5">
+              <Label className="text-xs font-medium">Select Existing Ingredient Master SKU</Label>
+              <select
+                value={linkMasterId}
+                onChange={(e) => setLinkMasterId(Number(e.target.value))}
+                className="w-full rounded-xl border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+              >
+                <option value={0}>— Select Master Ingredient —</option>
+                {masterItems.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} ({m.standard_quantity} {m.unit})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex flex-col gap-2">
+              <Button
+                variant="primary"
+                fullWidth
+                isDisabled={savingLink || linkMasterId <= 0}
+                onPress={() => saveKitchenMasterLink(false)}
+              >
+                {savingLink ? 'Linking...' : 'Link Selected Master SKU'}
+              </Button>
+              <Button
+                variant="outline"
+                fullWidth
+                isDisabled={savingLink}
+                onPress={() => saveKitchenMasterLink(true)}
+              >
+                {`Create "${linkModalItem.name}" in Menu Master & Auto-Link`}
+              </Button>
+            </div>
+          </div>
+        ) : null}
+      </AdminModal>
+
+      {/* Update Physical Count Modal */}
       <AdminModal
         isOpen={!!countRow}
         onClose={() => setCountRow(null)}

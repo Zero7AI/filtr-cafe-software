@@ -4298,13 +4298,14 @@ class FiltrRepository(
 
     suspend fun syncSkuPriceHistoryToSheets(
         webhookUrl: String,
-        includeDateInCells: Boolean = true
+        includeDateInCells: Boolean = true,
+        skuLinks: Map<String, com.example.domain.inventory.SkuLinkTarget> = emptyMap()
     ): Result<String> {
         if (webhookUrl.isBlank()) return Result.failure(IllegalArgumentException("Webhook URL not configured"))
         val masterItems = try { allInventoryItems.first() } catch (_: Exception) { emptyList() }
         val allOrders = try { allInventoryOrders.first() } catch (_: Exception) { emptyList() }
-        val matrix = RawMaterialPriceTracker.buildSkuPriceHistoryMatrix(masterItems, allOrders)
-        val ledger = RawMaterialPriceTracker.buildBillLedger(masterItems, allOrders)
+        val matrix = RawMaterialPriceTracker.buildSkuPriceHistoryMatrix(masterItems, allOrders, skuLinks)
+        val ledger = RawMaterialPriceTracker.buildBillLedger(masterItems, allOrders, skuLinks)
         return sheetsSyncService.syncSkuPriceHistoryToGoogleSheets(
             webhookUrl = webhookUrl,
             matrix = matrix,

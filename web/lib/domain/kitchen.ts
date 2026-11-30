@@ -48,19 +48,11 @@ export function resolveCartonSpec(item: KitchenInventoryItem): {
 
 export function formatThreeTierRelation(item: KitchenInventoryItem): string {
   const usesPacks = usesSealedOpenedMode(item.countingMode);
-  const { cartonSize, cartonLabel } = resolveCartonSpec(item);
   const packWord = (item.containerLabel || 'packs').trim().replace(/s$/, '') || 'pack';
-  const cWord = cartonLabel.replace(/s$/, '') || 'carton';
-  const parts: string[] = [];
-  if (cartonSize > 1 && usesPacks) {
-    parts.push(`1 ${cWord} = ${cartonSize} ${item.containerLabel || 'packs'}`);
-  }
   if (usesPacks && item.packSize > 1) {
-    parts.push(`1 ${packWord} = ${formatHumanUnitQty(item.packSize, item.unitLabel)}`);
-  } else {
-    parts.push(`Unit: ${item.unitLabel}`);
+    return `1 ${packWord} = ${formatHumanUnitQty(item.packSize, item.unitLabel)}`;
   }
-  return parts.join(' • ');
+  return `Unit: ${item.unitLabel}`;
 }
 
 export interface KitchenSectionMeta {
@@ -376,7 +368,7 @@ export function formatSealedAndOpenedBreakdown(
   const safeTotal = Math.max(0, round2(totalUsableQty));
   const safePack = item.packSize > 0 ? item.packSize : 1;
   const packWord = (item.containerLabel || 'packs').trim() || 'packs';
-  const { cartonSize, cartonLabel } = resolveCartonSpec(item);
+  const { cartonSize } = resolveCartonSpec(item);
 
   if (usesSealedOpenedMode(item.countingMode) && safePack > 0) {
     let sealed: number;
@@ -395,12 +387,7 @@ export function formatSealedAndOpenedBreakdown(
     const cartons =
       cartonSize > 1 && sealed >= cartonSize ? Math.floor(sealed / cartonSize) : 0;
     const loosePacks = cartons > 0 ? round2(sealed - cartons * cartonSize) : sealed;
-    const cartonSummary =
-      cartons > 0
-        ? loosePacks > 0.01
-          ? `${cartons} ${cartonLabel} + ${formatCompactQty(loosePacks)} ${packWord}`
-          : `${cartons} ${cartonLabel}`
-        : '';
+    const cartonSummary = '';
 
     const openPart =
       openedCount > 0 && openedRemaining > 0.01
@@ -414,7 +401,7 @@ export function formatSealedAndOpenedBreakdown(
       item.countingMode !== 'SEALED_AND_PERCENTAGE' && safePack > 1
         ? `Total: ${formatHumanUnitQty(safeTotal, item.unitLabel)}`
         : '';
-    const secondaryLabel = [cartonSummary, totalPart].filter(Boolean).join(' • ');
+    const secondaryLabel = totalPart;
 
     return {
       sealed,

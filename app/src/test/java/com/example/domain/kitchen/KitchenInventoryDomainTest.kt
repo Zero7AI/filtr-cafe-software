@@ -227,4 +227,16 @@ class KitchenInventoryDomainTest {
         assertFalse(FiltrTab.PROFIT_LOSS in STAFF_ALLOWED_TABS)
         assertFalse(FiltrTab.DASHBOARD in STAFF_ALLOWED_TABS)
     }
+
+    @Test
+    fun `matchBillLineToKitchenItem bridges branded Blinkit Honey line to nt_honey without carton labels`() {
+        val honeyKitchen = KitchenInventorySeedCatalog.defaultItems().first { it.id == "nt_honey" }
+        val matched = KitchenInventoryCalculator.matchBillLineToKitchenItem(
+            rawLineName = "Saffola Sundarbans Forest Honey Active",
+            catalog = listOf(honeyKitchen)
+        )
+        assertNotNull(matched)
+        assertEquals("nt_honey", matched!!.id)
+        assertEquals("1 bottle = 500 ml", KitchenInventoryCalculator.formatThreeTierRelation(honeyKitchen))
+    }
 }

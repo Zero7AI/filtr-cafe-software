@@ -1,5 +1,6 @@
 import {
   InventoryItem,
+  InventoryOrder,
   InventoryOrderItem,
   InventoryOrderWithItems,
   InventoryUsage,
@@ -34,6 +35,37 @@ const DISTINCT_FLAVOR_TOKENS = new Set([
   'peach', 'lemon', 'cranberry', 'strawberry', 'mango', 'mint', 'irish', 'mocha', 'toffee', 'cinnamon',
 ]);
 
+export interface SkuLinkTarget {
+  masterItemId?: number;
+  masterItemName?: string;
+  kitchenItemId?: string;
+  updatedAt?: number;
+}
+
+export type SkuInterRelationMap = Record<string, SkuLinkTarget>;
+
+export function normalizeSkuLinkKey(rawName: string): string {
+  return (rawName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function isInternalKitchenStockInOrder(
+  order: Pick<InventoryOrder, 'supplier_name' | 'total_amount'>,
+  items?: ReadonlyArray<Pick<InventoryOrderItem, 'unit_price' | 'subtotal'>>
+): boolean {
+  const supplier = (order.supplier_name || '').trim().toLowerCase();
+  if (supplier !== 'kitchen stock in' && supplier !== 'internal stock in') {
+    return false;
+  }
+  const total = Number(order.total_amount || 0);
+  if (total > 0) return false;
+  if (items && items.length > 0) {
+    return items.every(
+      (line) => Number(line.subtotal || 0) <= 0 && Number(line.unit_price || 0) <= 0
+    );
+  }
+  return true;
+}
+
 const SKU_ALIASES: Array<[RegExp, string]> = [
   [/\b(tht|tnt|tkt)\s*(vanilla|vancia)\b/gi, 'vanilla base ice cream'],
   [/\bgallon\s+vanilla\b/gi, 'vanilla base ice cream'],
@@ -43,7 +75,57 @@ const SKU_ALIASES: Array<[RegExp, string]> = [
   [/\bdoodh\b/gi, 'milk'],
   [/\bcheeni\b/gi, 'sugar'],
   [/\bmonin\s+caramel(\s+syrup)?\b/gi, 'monin caramel syrup'],
+  [/\biced\s+tea\b/gi, 'ice tea'],
+  [/\bjalapenos\b/gi, 'jalapeno'],
+  [/\bsaffola\b|\bsundarbans?\b/gi, ''],
 ];
+
+const CORE_BRAND_FILLER_TOKENS = new Set([
+  'saffola',
+  'sundarban',
+  'sundarbans',
+  'forest',
+  'active',
+  'pure',
+  'natural',
+  'organic',
+  'wild',
+  'raw',
+  'fresh',
+  'premium',
+  'classic',
+  'original',
+  'regular',
+  'instant',
+  'premix',
+  'sachet',
+  'sachets',
+  'pouch',
+  'bottle',
+  'jar',
+  'squeeze',
+  'dabur',
+  'patanjali',
+  'baidyanath',
+  'chaayos',
+  'spicefield',
+  'catch',
+  'everest',
+  'mdh',
+  'mccain',
+  'hyfun',
+  'kissan',
+  'veeba',
+  'funfoods',
+  'farmley',
+  'happilo',
+  'vedaka',
+  'fresho',
+  'amul',
+  'nestle',
+  'hersheys',
+  'hershey',
+]);
 
 const PACK_SUFFIX_REGEX =
   /\b\d+(?:\.\d+)?\s*(?:kgs?|kilograms?|gms?|grams?|g|ltrs?|litres?|liters?|lt|l|mls?|ml|pcs?|pieces?|nos?|pkts?|packs?|packets?|btls?|bottles?|tins?|cans?|jars?|boxes?)\b/gi;
@@ -78,12 +160,51 @@ export function normalizeSkuMatchText(raw: string): string {
     .trim();
 }
 
+export interface ExplicitPackUnit {
+  qty: number;
+  unit: 'kg' | 'g' | 'L' | 'ml';
+  baseQty: number;
+  kind: 'WEIGHT' | 'VOLUME';
+}
+
+export function extractExplicitPackUnit(rawText: string): ExplicitPackUnit | null {
+  const m = (rawText || '')
+    .trim()
+    .match(
+      /(\d+(?:\.\d+)?)\s*(kgs?|kilograms?|gms?|grams?|g|ltrs?|litres?|liters?|lt|l|mls?|ml)\b/i
+    );
+  if (!m) return null;
+  const qty = Number(m[1]);
+  if (!Number.isFinite(qty) || qty <= 0) return null;
+  const u = m[2].toLowerCase();
+  if (KG_UNITS.has(u)) {
+    return { qty, unit: 'kg', baseQty: qty * 1000, kind: 'WEIGHT' };
+  }
+  if (G_UNITS.has(u)) {
+    return { qty, unit: 'g', baseQty: qty, kind: 'WEIGHT' };
+  }
+  if (LITER_UNITS.has(u)) {
+    return { qty, unit: 'L', baseQty: qty * 1000, kind: 'VOLUME' };
+  }
+  if (ML_UNITS.has(u)) {
+    return { qty, unit: 'ml', baseQty: qty, kind: 'VOLUME' };
+  }
+  return null;
+}
+
 export function normalizeUnit(rawUnit: string): string {
   const u = (rawUnit || '').trim().toLowerCase();
   if (KG_UNITS.has(u)) return 'kg';
   if (LITER_UNITS.has(u)) return 'L';
   if (G_UNITS.has(u)) return 'g';
   if (ML_UNITS.has(u)) return 'ml';
+  if (
+    /^\d+(?:\.\d+)?\s*(kgs?|kilograms?|gms?|grams?|g|ltrs?|litres?|liters?|lt|l|mls?|ml|pcs?|pieces?|pkts?|packs?|packets?)$/i.test(
+      u
+    )
+  ) {
+    return 'pack';
+  }
   if (['pack', 'packs', 'pkt', 'pkts', 'packet', 'packets', 'pouch', 'pouches', 'box', 'boxes', 'bag', 'bags', 'tin', 'tins', 'can', 'cans', 'case', 'carton', 'crate'].includes(u)) return 'pack';
   return 'pcs';
 }
@@ -98,6 +219,25 @@ export function calculatePacksAndCost(
   const rawU1 = (consumedUnit || '').trim().toLowerCase();
   const u2 = (item.unit || '').trim().toLowerCase();
   const packUnits = ['packet', 'packets', 'pack', 'packs', 'can', 'cans', 'tin', 'tins', 'box', 'boxes', 'bottle', 'bottles', 'btl', 'btls', 'jar', 'jars', 'pouch', 'pouches', 'bag', 'bags', 'case', 'cases', 'carton', 'cartons'];
+  const explicitPackUnit = extractExplicitPackUnit(rawU1);
+  const packSize = item.standard_quantity > 0 ? item.standard_quantity : 1.0;
+  const isPackItem = packUnits.includes(u2);
+
+  if (explicitPackUnit) {
+    let packs = quantity;
+    if (isPackItem && Math.abs(packSize - 1) < 0.01) {
+      packs = quantity;
+    } else if (G_UNITS.has(u2) || ML_UNITS.has(u2)) {
+      packs = (quantity * explicitPackUnit.baseQty) / packSize;
+    } else if (KG_UNITS.has(u2) || LITER_UNITS.has(u2)) {
+      packs = (quantity * explicitPackUnit.baseQty) / 1000 / packSize;
+    } else if (isPackItem) {
+      const masterBase = packSize > 10.0 ? packSize : packSize * 1000;
+      packs = (quantity * explicitPackUnit.baseQty) / masterBase;
+    }
+    return { packs, cost: packs * (item.default_price || 0) };
+  }
+
   const isExplicitContainer = packUnits.includes(rawU1);
   const isMetricFamily1 = KG_UNITS.has(rawU1) || G_UNITS.has(rawU1) || LITER_UNITS.has(rawU1) || ML_UNITS.has(rawU1);
   const isMetricOrPack2 = KG_UNITS.has(u2) || G_UNITS.has(u2) || LITER_UNITS.has(u2) || ML_UNITS.has(u2) || packUnits.includes(u2);
@@ -105,8 +245,6 @@ export function calculatePacksAndCost(
     !isExplicitContainer && (rawU1 !== u2) && !(isMetricFamily1 && isMetricOrPack2)
       ? resolveCompatibleRecipeUnit(rawU1, u2).toLowerCase()
       : rawU1;
-  const packSize = item.standard_quantity > 0 ? item.standard_quantity : 1.0;
-  const isPackItem = packUnits.includes(u2);
 
   let packs: number;
   if (packUnits.includes(u1)) {
@@ -199,10 +337,28 @@ export function normalizeCatalogItemUnit(
 
 export function matchCatalogItem(
   rawName: string,
-  items: InventoryItem[]
+  items: InventoryItem[],
+  skuLinks?: SkuInterRelationMap
 ): InventoryItem | undefined {
   const clean = (rawName || '').trim();
   if (!clean || items.length === 0) return undefined;
+
+  if (skuLinks) {
+    const rawKey = normalizeSkuLinkKey(clean);
+    const normKey = normalizeSkuLinkKey(normalizeSkuMatchText(clean));
+    const link = skuLinks[rawKey] || (normKey ? skuLinks[normKey] : undefined);
+    if (link) {
+      if (link.masterItemId && link.masterItemId > 0) {
+        const byId = items.find((i) => i.id === link.masterItemId);
+        if (byId) return byId;
+      }
+      if (link.masterItemName) {
+        const targetLower = link.masterItemName.trim().toLowerCase();
+        const byName = items.find((i) => i.name.trim().toLowerCase() === targetLower);
+        if (byName) return byName;
+      }
+    }
+  }
 
   const exact = items.find((i) => i.name.trim().toLowerCase() === clean.toLowerCase());
   if (exact) return exact;
@@ -269,7 +425,52 @@ export function matchCatalogItem(
     }
   }
 
-  return best?.item;
+  if (best) return best.item;
+
+  // Fallback pass: strip retail/brand filler words (e.g. "Saffola Sundarbans Forest Honey Active" -> "Honey")
+  const strippedClean = cleanTokens.filter(
+    (t) => t.length >= 3 && !CORE_BRAND_FILLER_TOKENS.has(t)
+  );
+  if (strippedClean.length > 0 && strippedClean.length < cleanTokens.length) {
+    const coreSet = new Set(strippedClean);
+    let coreBest: { item: InventoryItem; score: number } | undefined;
+    for (const candidate of items) {
+      const candTokens = normalizeSkuMatchText(candidate.name)
+        .split(' ')
+        .filter((t) => t.length >= 3 && !CORE_BRAND_FILLER_TOKENS.has(t));
+      if (candTokens.length === 0) continue;
+      const candSet = new Set(candTokens);
+      const overlap = strippedClean.filter((t) => candSet.has(t));
+      if (overlap.length === 0) continue;
+      if (
+        overlap.length === 1 &&
+        GENERIC_SINGLE_TOKENS.has(overlap[0]) &&
+        strippedClean.length >= 2
+      ) {
+        continue;
+      }
+      const cleanFlavors = strippedClean.filter((t) => DISTINCT_FLAVOR_TOKENS.has(t));
+      const candFlavors = candTokens.filter((t) => DISTINCT_FLAVOR_TOKENS.has(t));
+      if (
+        cleanFlavors.length > 0 &&
+        candFlavors.length > 0 &&
+        !cleanFlavors.some((f) => candFlavors.includes(f))
+      ) {
+        continue;
+      }
+      const coverage = overlap.length / Math.max(1, Math.min(coreSet.size, candSet.size));
+      const jaccard = overlap.length / Math.max(1, coreSet.size + candSet.size - overlap.length);
+      if (coverage >= 0.8 && jaccard >= 0.5) {
+        const s = 50 + coverage * 25 + jaccard * 25;
+        if (!coreBest || s > coreBest.score) {
+          coreBest = { item: candidate, score: s };
+        }
+      }
+    }
+    if (coreBest) return coreBest.item;
+  }
+
+  return undefined;
 }
 
 function extractExplicitContainerSizeBase(
@@ -311,11 +512,12 @@ export function resolvePackUnitPrice(
   const mUnit = (masterItem.unit || '').trim().toLowerCase();
   const packSize = masterItem.standard_quantity > 0 ? masterItem.standard_quantity : 1.0;
 
-  const bIsWeight = G_UNITS.has(bUnit) || KG_UNITS.has(bUnit);
+  const explicitUnitPack = extractExplicitPackUnit(orderItem.unit || '');
+  const bIsWeight = !explicitUnitPack && (G_UNITS.has(bUnit) || KG_UNITS.has(bUnit));
   const mIsWeight = G_UNITS.has(mUnit) || KG_UNITS.has(mUnit);
-  const bIsVol = ML_UNITS.has(bUnit) || LITER_UNITS.has(bUnit);
+  const bIsVol = !explicitUnitPack && (ML_UNITS.has(bUnit) || LITER_UNITS.has(bUnit));
   const mIsVol = ML_UNITS.has(mUnit) || LITER_UNITS.has(mUnit);
-  const bIsCount = bUnit === '' || CONTAINER_UNITS.has(bUnit);
+  const bIsCount = Boolean(explicitUnitPack) || bUnit === '' || CONTAINER_UNITS.has(bUnit);
   const mIsPcs = PCS_UNITS.has(mUnit);
 
   if (bIsWeight && mIsWeight) {
@@ -353,17 +555,19 @@ export function resolvePackUnitPrice(
     return packs > 0 ? round2(effectiveTotal / packs) : round2(rawPerBilledUnit);
   }
 
-  // Case C: Container/bottle/pcs bill unit mapped to weight/volume pack.
-  // If line name explicitly states a smaller bottle/pack (e.g. "750ml" vs "1 L" catalog), scale cleanly to per-L/kg!
+  // Case C: Container/bottle/pcs (or explicit pack like "350g") bill unit mapped to weight/volume pack.
+  // If unit or line name explicitly states a bottle/pack size (e.g. "350g" vs "1 kg" or "750ml" vs "1 L"), scale cleanly!
   if (bIsCount && (mIsWeight || mIsVol)) {
-    const explicit = extractExplicitContainerSizeBase(orderItem.item_name);
+    const explicit = explicitUnitPack
+      ? { kind: explicitUnitPack.kind, baseQty: explicitUnitPack.baseQty }
+      : extractExplicitContainerSizeBase(orderItem.item_name);
     if (explicit) {
       const mKind = mIsVol ? 'VOLUME' : 'WEIGHT';
       if (explicit.kind === mKind) {
         const masterBase =
           LITER_UNITS.has(mUnit) || KG_UNITS.has(mUnit) ? packSize * 1000 : packSize;
         const ratio = masterBase > 0 ? explicit.baseQty / masterBase : 1;
-        if (ratio >= 0.15 && ratio <= 0.92) {
+        if (explicitUnitPack ? ratio >= 0.05 && ratio <= 10 : ratio >= 0.15 && ratio <= 0.92) {
           return round2(rawPerBilledUnit / ratio);
         }
       }
@@ -388,6 +592,10 @@ export function resolvePackUnitPrice(
 
 export function formatUnitWeightLabel(masterItem: InventoryItem | undefined, fallbackUnit: string): string {
   if (!masterItem) {
+    const explicit = extractExplicitPackUnit(fallbackUnit || '');
+    if (explicit) {
+      return `per ${formatCompactNumber(explicit.qty)}${explicit.unit} pack`;
+    }
     return `per ${normalizeUnit(fallbackUnit || 'pcs')}`;
   }
   const mUnit = (masterItem.unit || '').trim().toLowerCase();
@@ -483,7 +691,8 @@ function titleCaseClean(s: string): string {
 
 export function buildSkuPriceHistoryMatrix(
   inventoryItems: InventoryItem[],
-  inventoryOrders: InventoryOrderWithItems[]
+  inventoryOrders: InventoryOrderWithItems[],
+  skuLinks?: SkuInterRelationMap
 ): SkuPriceHistoryMatrix {
   const sortedOrders = [...inventoryOrders].sort(
     (a, b) => a.order.timestamp - b.order.timestamp
@@ -503,16 +712,20 @@ export function buildSkuPriceHistoryMatrix(
   const entriesByKey = new Map<string, RawEntry[]>();
 
   for (const owi of sortedOrders) {
+    if (isInternalKitchenStockInOrder(owi.order, owi.items)) continue;
     const ts = owi.order.timestamp > 0 ? owi.order.timestamp : Date.now();
     const dateLabel = formatShortIstDate(ts);
     for (const line of owi.items) {
       if (!line.item_name.trim() || line.quantity <= 0) continue;
       if (isLikelyNonIngredientHardware(line.item_name)) continue;
 
-      const matched = matchCatalogItem(line.item_name, inventoryItems);
+      const matched = matchCatalogItem(line.item_name, inventoryItems, skuLinks);
+      const customLink = skuLinks?.[normalizeSkuLinkKey(line.item_name)];
       const canonicalName = matched
         ? matched.name
-        : titleCaseClean(normalizeSkuMatchText(line.item_name)) || line.item_name.trim();
+        : customLink?.masterItemName?.trim() ||
+          titleCaseClean(normalizeSkuMatchText(line.item_name)) ||
+          line.item_name.trim();
       const key = canonicalName.trim().toLowerCase();
       const rate = resolvePackUnitPrice(line, matched);
       if (rate <= 0) continue;
@@ -605,7 +818,8 @@ export function buildSkuPriceHistoryMatrix(
 
 export function buildBillLedger(
   inventoryItems: InventoryItem[],
-  inventoryOrders: InventoryOrderWithItems[]
+  inventoryOrders: InventoryOrderWithItems[],
+  skuLinks?: SkuInterRelationMap
 ): BillLedgerRow[] {
   const sortedOrders = [...inventoryOrders].sort(
     (a, b) => a.order.timestamp - b.order.timestamp
@@ -614,17 +828,22 @@ export function buildBillLedger(
   const lastValidByKey = new Map<string, number>();
 
   for (const owi of sortedOrders) {
+    if (isInternalKitchenStockInOrder(owi.order, owi.items)) continue;
     const ts = owi.order.timestamp > 0 ? owi.order.timestamp : Date.now();
     const dateFormatted = formatFullIstDate(ts);
     for (const line of owi.items) {
       if (!line.item_name.trim() || line.quantity <= 0) continue;
       const isHardware = isLikelyNonIngredientHardware(line.item_name);
-      const matched = isHardware ? undefined : matchCatalogItem(line.item_name, inventoryItems);
+      const matched = isHardware
+        ? undefined
+        : matchCatalogItem(line.item_name, inventoryItems, skuLinks);
+      const customLink = !matched && !isHardware
+        ? skuLinks?.[normalizeSkuLinkKey(line.item_name)]
+        : undefined;
       const matchedName = matched
         ? matched.name
-        : isHardware
-          ? 'Non-Ingredient / Hardware'
-          : line.item_name.trim();
+        : customLink?.masterItemName?.trim() ||
+          (isHardware ? 'Non-Ingredient / Hardware' : line.item_name.trim());
       const rate = resolvePackUnitPrice(line, matched);
       const key = matchedName.toLowerCase();
       const prev = lastValidByKey.get(key);
@@ -977,14 +1196,15 @@ export function applyLatestPurchasePrices(
   inventoryItems: InventoryItem[],
   inventoryOrders: InventoryOrderWithItems[],
   precomputedMatrix?: SkuPriceHistoryMatrix,
-  manualOverrides?: ManualRateOverrideMap
+  manualOverrides?: ManualRateOverrideMap,
+  skuLinks?: SkuInterRelationMap
 ): {
   items: InventoryItem[];
   updates: LatestPriceUpdate[];
   matrix: SkuPriceHistoryMatrix;
 } {
   const matrix =
-    precomputedMatrix || buildSkuPriceHistoryMatrix(inventoryItems, inventoryOrders);
+    precomputedMatrix || buildSkuPriceHistoryMatrix(inventoryItems, inventoryOrders, skuLinks);
   const rowByKey = new Map(matrix.rows.map((r) => [r.skuName.trim().toLowerCase(), r]));
   const updates: LatestPriceUpdate[] = [];
 

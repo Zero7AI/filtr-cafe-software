@@ -1011,30 +1011,134 @@ async function createInventoryOrder(
     await supabase.from("inventory_order_items").insert(orderItems);
   }
 
-  // Update stock for matched inventory items
+  // Ensure/update stock & master items for matched or newly bridged ingredients
+  const [{ data: linkMeta }, { data: kitchenMeta }] = await Promise.all([
+    supabase.from("sync_metadata").select("value").eq("key", "inventory_sku_links").maybeSingle(),
+    supabase.from("sync_metadata").select("value").eq("key", "kitchen_inv_catalog").maybeSingle(),
+  ]);
+  let skuLinks: Record<string, any> = {};
+  try {
+    if (linkMeta?.value) {
+      skuLinks = typeof linkMeta.value === "string" ? JSON.parse(linkMeta.value) : linkMeta.value;
+    }
+  } catch {}
+  let kitchenCatalog: any[] = [];
+  try {
+    if (kitchenMeta?.value) {
+      kitchenCatalog = typeof kitchenMeta.value === "string" ? JSON.parse(kitchenMeta.value) : kitchenMeta.value;
+    }
+  } catch {}
+
   for (const parsedItem of parsedResult.items) {
+    const rawName = String(parsedItem.item_name || "").trim();
+    if (!rawName) continue;
+    let masterItem: any = null;
     if (parsedItem.catalog_item_id) {
-      const masterItem = inventoryItems.find((i: any) => i.id === parsedItem.catalog_item_id);
-      if (masterItem) {
-        const newStock = (masterItem.current_stock || 0) + (parsedItem.quantity || 0);
-        await supabase
-          .from("inventory_items")
-          .update({ current_stock: newStock })
-          .eq("id", masterItem.id);
+      masterItem = inventoryItems.find((i: any) => i.id === parsedItem.catalog_item_id);
+    }
+    if (!masterItem) {
+      masterItem = matchMasterSkuForSheet(rawName, inventoryItems, skuLinks);
+    }
+
+    const qty = Number(parsedItem.quantity || 0);
+    if (qty <= 0) continue;
+    const explicitPack = extractExplicitPackForSheet(parsedItem.unit || "") || extractExplicitPackForSheet(rawName);
+    const lineUnitPrice = Number(parsedItem.unit_price || 0);
+    const lineSub = Number(parsedItem.subtotal || qty * lineUnitPrice);
+
+    if (!masterItem) {
+      const rawTokens = rawName.toLowerCase().split(/[^a-z0-9-]+/).filter(Boolean);
+      const isHw = rawTokens.some((t: string) => HARDWARE_TERMS.has(t));
+      if (!isHw) {
+        const kitchenSynth = kitchenCatalog.map((k: any, idx: number) => ({
+          id: -(idx + 1),
+          name: k.name,
+          unit: k.unitLabel || "pcs",
+          standard_quantity: Number(k.packSize || 1) || 1,
+        }));
+        const matchedKitchenSynth = matchMasterSkuForSheet(rawName, kitchenSynth, skuLinks);
+        const matchedKitchen = matchedKitchenSynth
+          ? kitchenCatalog.find((k: any) => k.name === matchedKitchenSynth.name)
+          : null;
+        const canonicalName = matchedKitchen?.name?.trim() || rawName;
+        const already = matchMasterSkuForSheet(canonicalName, inventoryItems, skuLinks);
+        if (already) {
+          masterItem = already;
+        } else {
+          const newUnit = explicitPack
+            ? explicitPack.unit
+            : matchedKitchen?.unitLabel || "pcs";
+          const newStdQty = explicitPack
+            ? explicitPack.qty
+            : Math.max(1, Number(matchedKitchen?.packSize || 1));
+          const defPrice = lineUnitPrice > 0 ? lineUnitPrice : qty > 0 ? Math.round((lineSub / qty) * 100) / 100 : 0;
+          const nextId = inventoryItems.reduce((m: number, i: any) => Math.max(m, Number(i.id || 0)), 0) + 1;
+          const { data: created } = await supabase
+            .from("inventory_items")
+            .insert({
+              id: nextId,
+              name: canonicalName,
+              category: "General",
+              unit: newUnit,
+              standard_quantity: newStdQty,
+              default_price: Math.max(0, defPrice),
+              current_stock: qty,
+              is_active: true,
+            })
+            .select("*")
+            .maybeSingle();
+          if (created) {
+            inventoryItems.push(created);
+            masterItem = created;
+            const linkKey = rawName.toLowerCase().replace(/\s+/g, " ");
+            skuLinks[linkKey] = {
+              masterItemId: created.id,
+              masterItemName: created.name,
+              kitchenItemId: matchedKitchen?.id || undefined,
+              updatedAt: Date.now(),
+            };
+            await supabase.from("sync_metadata").upsert(
+              { key: "inventory_sku_links", value: JSON.stringify(skuLinks), updated_at: new Date().toISOString() },
+              { onConflict: "key" }
+            );
+            continue;
+          }
+        }
       }
-    } else {
-      const matchedItem = inventoryItems.find(
-        (i: any) => i.name.toLowerCase() === parsedItem.item_name.toLowerCase()
+    }
+
+    if (masterItem) {
+      const mUnit = String(masterItem.unit || "").trim().toLowerCase();
+      const packSize = Number(masterItem.standard_quantity || 1) > 0 ? Number(masterItem.standard_quantity) : 1;
+      let packsToAdd = qty;
+      if (explicitPack) {
+        if (["g", "gm", "gms", "gram", "grams", "ml", "mls", "milliliter", "milliliters"].includes(mUnit)) {
+          packsToAdd = (qty * explicitPack.baseQty) / packSize;
+        } else if (["kg", "kgs", "kilo", "kilos", "kilogram", "kilograms", "l", "lt", "ltr", "ltrs", "liter", "liters", "litre", "litres"].includes(mUnit)) {
+          packsToAdd = (qty * explicitPack.baseQty) / 1000 / packSize;
+        } else {
+          packsToAdd = qty;
+        }
+      } else {
+        const bUnit = String(parsedItem.unit || "").trim().toLowerCase();
+        if (["g", "gm", "gms", "gram", "grams", "ml", "mls", "milliliter", "milliliters"].includes(bUnit) && ["kg", "kgs", "l", "lt", "ltr", "ltrs", "liter", "liters", "litre", "litres"].includes(mUnit)) {
+          packsToAdd = qty / 1000 / packSize;
+        } else if (["kg", "kgs", "l", "lt", "ltr", "ltrs", "liter", "liters", "litre", "litres"].includes(bUnit) && ["g", "gm", "gms", "gram", "grams", "ml", "mls"].includes(mUnit)) {
+          packsToAdd = (qty * 1000) / packSize;
+        } else if (["g", "gm", "gms", "ml", "mls", "kg", "l", "lt", "ltr"].includes(bUnit)) {
+          packsToAdd = qty / packSize;
+        }
+      }
+      const newStock = Math.round(((Number(masterItem.current_stock || 0) + packsToAdd)) * 10000) / 10000;
+      const upd: Record<string, number> = { current_stock: newStock };
+      const normalizedPrice = normalizeUnitPriceForSheet(
+        { item_name: rawName, quantity: qty, unit: parsedItem.unit || "pcs", unit_price: lineUnitPrice, subtotal: lineSub },
+        masterItem
       );
-      if (matchedItem) {
-        const packQty = matchedItem.standard_quantity > 0 ? matchedItem.standard_quantity : 1;
-        const packsToAdd = parsedItem.quantity / packQty;
-        const newStock = (matchedItem.current_stock || 0) + packsToAdd;
-        await supabase
-          .from("inventory_items")
-          .update({ current_stock: newStock })
-          .eq("id", matchedItem.id);
+      if (normalizedPrice > 0 && (Number(masterItem.default_price || 0) <= 0 || (normalizedPrice >= masterItem.default_price * 0.55 && normalizedPrice <= masterItem.default_price * 1.85))) {
+        upd.default_price = normalizedPrice;
       }
+      await supabase.from("inventory_items").update(upd).eq("id", masterItem.id);
     }
   }
 
@@ -1055,6 +1159,27 @@ const HARDWARE_TERMS = new Set([
   "delivery", "transport", "freight",
 ]);
 
+const BRAND_FILLER_TOKENS = new Set([
+  "saffola", "sundarban", "sundarbans", "forest", "active", "pure", "natural",
+  "organic", "wild", "raw", "fresh", "premium", "classic", "original", "regular",
+  "instant", "premix", "sachet", "sachets", "pouch", "bottle", "jar", "squeeze",
+  "dabur", "patanjali", "baidyanath", "chaayos", "spicefield", "catch", "everest",
+  "mdh", "mccain", "hyfun", "kissan", "veeba", "funfoods", "farmley", "happilo",
+  "vedaka", "fresho", "amul", "nestle", "hersheys", "hershey",
+]);
+
+function extractExplicitPackForSheet(rawText: string): { qty: number; unit: string; baseQty: number; kind: "WEIGHT" | "VOLUME" } | null {
+  const m = String(rawText || "").trim().match(/(\d+(?:\.\d+)?)\s*(kgs?|kilograms?|gms?|grams?|g|ltrs?|litres?|liters?|lt|l|mls?|ml)\b/i);
+  if (!m) return null;
+  const val = parseFloat(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const u = m[2].toLowerCase();
+  if (["kg", "kgs", "kilogram", "kilograms"].includes(u)) return { qty: val, unit: "kg", baseQty: val * 1000, kind: "WEIGHT" };
+  if (["g", "gm", "gms", "gram", "grams"].includes(u)) return { qty: val, unit: "g", baseQty: val, kind: "WEIGHT" };
+  if (["l", "lt", "ltr", "ltrs", "liter", "liters", "litre", "litres"].includes(u)) return { qty: val, unit: "L", baseQty: val * 1000, kind: "VOLUME" };
+  return { qty: val, unit: "ml", baseQty: val, kind: "VOLUME" };
+}
+
 function normalizeSkuForSheet(raw: string): string {
   let s = (raw || "").trim().toLowerCase();
   s = s
@@ -1066,6 +1191,9 @@ function normalizeSkuForSheet(raw: string): string {
     .replace(/\bdoodh\b/gi, "milk")
     .replace(/\bcheeni\b/gi, "sugar")
     .replace(/\bmonin\s+caramel(\s+syrup)?\b/gi, "monin caramel syrup")
+    .replace(/\biced\s+tea\b/gi, "ice tea")
+    .replace(/\bjalapenos\b/gi, "jalapeno")
+    .replace(/\bsaffola\b|\bsundarbans?\b/gi, " ")
     .replace(/\b\d+(?:\.\d+)?\s*(?:kgs?|kilograms?|gms?|grams?|g|ltrs?|litres?|liters?|lt|l|mls?|ml|pcs?|pieces?|nos?|pkts?|packs?|packets?|btls?|bottles?|tins?|cans?|jars?|boxes?)\b/gi, " ")
     .replace(/[^a-z0-9\s]+/g, " ")
     .replace(/\s+/g, " ")
@@ -1073,9 +1201,25 @@ function normalizeSkuForSheet(raw: string): string {
   return s;
 }
 
-function matchMasterSkuForSheet(rawName: string, catalog: any[]): any | null {
+function matchMasterSkuForSheet(rawName: string, catalog: any[], skuLinks?: Record<string, any>): any | null {
   const clean = (rawName || "").trim();
   if (!clean || !catalog?.length) return null;
+  if (skuLinks) {
+    const key = clean.toLowerCase().replace(/\s+/g, " ");
+    const normKey = normalizeSkuForSheet(clean);
+    const link = skuLinks[key] || (normKey ? skuLinks[normKey] : null);
+    if (link) {
+      if (link.masterItemId) {
+        const byId = catalog.find((i: any) => i.id === link.masterItemId);
+        if (byId) return byId;
+      }
+      if (link.masterItemName) {
+        const targetLower = String(link.masterItemName).trim().toLowerCase();
+        const byName = catalog.find((i: any) => i.name.trim().toLowerCase() === targetLower);
+        if (byName) return byName;
+      }
+    }
+  }
   const exact = catalog.find((i: any) => i.name.trim().toLowerCase() === clean.toLowerCase());
   if (exact) return exact;
   const rawTokens = clean.toLowerCase().split(/[^a-z0-9-]+/).filter(Boolean);
@@ -1107,7 +1251,30 @@ function matchMasterSkuForSheet(rawName: string, catalog: any[]): any | null {
       best = cand;
     }
   }
-  return bestScore > 0 ? best : null;
+  if (bestScore > 0 && best) return best;
+
+  const strippedClean = cleanWords.filter((w) => !BRAND_FILLER_TOKENS.has(w));
+  if (strippedClean.length > 0 && strippedClean.length < cleanWords.length) {
+    let coreBest: any = null;
+    let coreScore = 0;
+    for (const cand of catalog) {
+      const candStripped = normalizeSkuForSheet(cand.name).split(" ").filter((w) => w.length >= 3 && !BRAND_FILLER_TOKENS.has(w));
+      if (!candStripped.length) continue;
+      const overlap = strippedClean.filter((w) => candStripped.includes(w));
+      if (!overlap.length) continue;
+      const cov = overlap.length / Math.max(1, Math.min(strippedClean.length, candStripped.length));
+      const jaccard = overlap.length / Math.max(1, new Set([...strippedClean, ...candStripped]).size);
+      if (cov >= 0.8 && jaccard >= 0.5) {
+        const s = 50 + cov * 25 + jaccard * 25;
+        if (s > coreScore) {
+          coreScore = s;
+          coreBest = cand;
+        }
+      }
+    }
+    if (coreBest) return coreBest;
+  }
+  return null;
 }
 
 function normalizeUnitPriceForSheet(line: any, master: any): number {
@@ -1134,6 +1301,18 @@ function normalizeUnitPriceForSheet(line: any, master: any): number {
   const mIsMl = ["ml", "mls", "milliliter", "milliliters"].includes(mUnit);
   const mIsL = ["l", "lt", "ltr", "ltrs", "liter", "liters", "litre", "litres"].includes(mUnit);
 
+  const explicitPack = extractExplicitPackForSheet(bUnit) || extractExplicitPackForSheet(line.item_name || "");
+  if (explicitPack && (mIsG || mIsKg || mIsMl || mIsL)) {
+    const mKind = (mIsMl || mIsL) ? "VOLUME" : "WEIGHT";
+    if (explicitPack.kind === mKind) {
+      const masterBase = (mIsKg || mIsL) ? packSize * 1000 : packSize;
+      const ratio = masterBase > 0 ? explicitPack.baseQty / masterBase : 1;
+      if (ratio >= 0.05 && ratio <= 10) {
+        return Math.round((rawPerUnit / ratio) * 100) / 100;
+      }
+    }
+  }
+
   if ((isG || isKg) && (mIsG || mIsKg)) {
     const conv = isG && mIsKg ? qty / 1000 : isKg && mIsG ? qty * 1000 : qty;
     const packs = conv / packSize;
@@ -1148,11 +1327,25 @@ function normalizeUnitPriceForSheet(line: any, master: any): number {
 }
 
 async function syncSkuPriceHistoryToGoogleSheet(supabase: any): Promise<{ synced: boolean; count?: number; error?: string }> {
-  const { data: metaRow } = await supabase
-    .from("sync_metadata")
-    .select("value")
-    .eq("key", "google_sheets_webhook_url")
-    .maybeSingle();
+  const [{ data: metaRow }, { data: linksMeta }] = await Promise.all([
+    supabase
+      .from("sync_metadata")
+      .select("value")
+      .eq("key", "google_sheets_webhook_url")
+      .maybeSingle(),
+    supabase
+      .from("sync_metadata")
+      .select("value")
+      .eq("key", "inventory_sku_links")
+      .maybeSingle(),
+  ]);
+
+  let skuLinks: Record<string, any> = {};
+  try {
+    if (linksMeta?.value) {
+      skuLinks = typeof linksMeta.value === "string" ? JSON.parse(linksMeta.value) : linksMeta.value;
+    }
+  } catch {}
 
   const webhookUrl = String(metaRow?.value || "").trim();
   if (!webhookUrl) {
@@ -1171,6 +1364,10 @@ async function syncSkuPriceHistoryToGoogleSheet(supabase: any): Promise<{ synced
   const lastValidLedger = new Map<string, number>();
 
   for (const ord of orders || []) {
+    const supLower = String(ord.supplier_name || "").trim().toLowerCase();
+    if ((supLower === "kitchen stock in" || supLower === "internal stock in") && Number(ord.total_amount || 0) <= 0) {
+      continue;
+    }
     const ts = Number(ord.timestamp || Date.now());
     const dIst = new Date(ts + 5.5 * 60 * 60 * 1000);
     const shortDate = `${String(dIst.getUTCDate()).padStart(2, "0")} ${shortMonths[dIst.getUTCMonth()]}`;
@@ -1179,7 +1376,7 @@ async function syncSkuPriceHistoryToGoogleSheet(supabase: any): Promise<{ synced
     for (const line of ord.inventory_order_items || []) {
       if (!line.item_name || line.quantity <= 0) continue;
       const isHw = String(line.item_name).toLowerCase().split(/[^a-z0-9-]+/).some((t: string) => HARDWARE_TERMS.has(t));
-      const matched = isHw ? null : matchMasterSkuForSheet(line.item_name, catalog);
+      const matched = isHw ? null : matchMasterSkuForSheet(line.item_name, catalog, skuLinks);
       const skuName = matched ? matched.name : (isHw ? "Non-Ingredient / Hardware" : line.item_name.trim());
       const rate = normalizeUnitPriceForSheet(line, matched);
       const key = skuName.toLowerCase();

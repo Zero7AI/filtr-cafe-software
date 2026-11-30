@@ -268,4 +268,70 @@ class RawMaterialPriceTrackerTest {
         assertEquals(65.0, row.ratesByDate[matrix.dates[0]]!!, 0.01)
         assertEquals(75.0, row.ratesByDate[matrix.dates[1]]!!, 0.01)
     }
+
+    @Test
+    fun `buildSkuPriceHistoryMatrix and buildBillLedger exclude internal Kitchen Stock IN and normalize 350g Blinkit Honey`() {
+        val honeyMaster = InventoryItemEntity(
+            id = 55,
+            name = "Honey",
+            category = "Syrups & Sauces",
+            unit = "g",
+            standardQuantity = 500.0,
+            defaultPrice = 150.0,
+            currentStock = 1.0
+        )
+        val blinkitBill = InventoryOrderWithItems(
+            order = InventoryOrderEntity(
+                orderId = "INV-20261130-001",
+                timestamp = 1_764_490_000_000L,
+                supplierName = "Blinkit",
+                totalAmount = 297.0,
+                syncStatus = "SYNCED"
+            ),
+            items = listOf(
+                InventoryOrderItemEntity(
+                    id = 10,
+                    orderId = "INV-20261130-001",
+                    itemName = "Saffola Sundarbans Forest Honey Active",
+                    quantity = 3.0,
+                    unit = "350g",
+                    unitPrice = 99.0,
+                    subtotal = 297.0
+                )
+            )
+        )
+        val internalStockIn = InventoryOrderWithItems(
+            order = InventoryOrderEntity(
+                orderId = "INV-20261130-002",
+                timestamp = 1_764_491_000_000L,
+                supplierName = "Kitchen Stock IN",
+                totalAmount = 0.0,
+                syncStatus = "SYNCED"
+            ),
+            items = listOf(
+                InventoryOrderItemEntity(
+                    id = 11,
+                    orderId = "INV-20261130-002",
+                    itemName = "French Fries (Frozen 9mm)",
+                    quantity = 25.0,
+                    unit = "packets",
+                    unitPrice = 0.0,
+                    subtotal = 0.0
+                )
+            )
+        )
+
+        val orders = listOf(blinkitBill, internalStockIn)
+        val matrix = RawMaterialPriceTracker.buildSkuPriceHistoryMatrix(listOf(honeyMaster), orders)
+        val ledger = RawMaterialPriceTracker.buildBillLedger(listOf(honeyMaster), orders)
+
+        assertEquals(1, ledger.size)
+        assertEquals("INV-20261130-001", ledger.first().orderId)
+        assertEquals("Honey", ledger.first().matchedSkuName)
+
+        assertEquals(1, matrix.rows.size)
+        assertEquals("Honey", matrix.rows.first().skuName)
+        // 99 per 350g pack scaled to 500g master pack = 141.43
+        assertEquals(141.43, matrix.rows.first().latestPrice, 0.05)
+    }
 }

@@ -2,10 +2,12 @@ import {
   buildBillLedger,
   buildSkuPriceHistoryMatrix,
   formatBillCell,
-  matchCatalogItem,
-  resolvePackUnitPrice,
 } from './inventory';
-import { addPurchasedStockForLinesServer } from './stock-sync';
+import {
+  addPurchasedStockForLinesServer,
+  ensureBillLinesMasterCatalogServer,
+  getSkuLinksServer,
+} from './stock-sync';
 import { getIstCompactDate, IST_OFFSET_MS } from './ist';
 import {
   InventoryItem,
@@ -81,9 +83,12 @@ export async function pushSkuPriceHistoryToWebhook(
     return { synced: false, reason: 'Google Sheets webhook URL is not configured yet.' };
   }
 
-  const { items, orders } = await fetchAllInventoryStateServer();
-  const matrix = buildSkuPriceHistoryMatrix(items, orders);
-  const ledger = buildBillLedger(items, orders);
+  const [{ items, orders }, skuLinks] = await Promise.all([
+    fetchAllInventoryStateServer(),
+    getSkuLinksServer(),
+  ]);
+  const matrix = buildSkuPriceHistoryMatrix(items, orders, skuLinks);
+  const ledger = buildBillLedger(items, orders, skuLinks);
 
   const payload = {
     action: 'syncSkuPriceHistory',
@@ -421,7 +426,9 @@ export async function createDatedInventoryOrderServer(
 
   if (linePayloads.length > 0) {
     await supabase.from('inventory_order_items').insert(linePayloads);
-    await addPurchasedStockForLinesServer(linePayloads, catalog).catch(() => []);
+    const skuLinks = await getSkuLinksServer().catch(() => ({}));
+    await ensureBillLinesMasterCatalogServer(linePayloads, catalog, undefined, skuLinks).catch(() => []);
+    await addPurchasedStockForLinesServer(linePayloads, catalog, skuLinks).catch(() => []);
   }
 
   return { orderId, isDuplicate: false, totalAmount, dateKey: dateCompact };

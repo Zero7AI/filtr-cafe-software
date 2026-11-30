@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -67,10 +68,18 @@ import com.example.ui.KitchenInventoryDashboardSummary
 import com.example.ui.KitchenStockInEvent
 
 private enum class ManagerKitchenTab(val title: String) {
-    COMPARISON("Comparison"),
+    OVERVIEW("Stock"),
+    COMPARISON("Ledger"),
     REORDER("Reorder"),
     HISTORY("History"),
     CONFIGURE("Configure")
+}
+
+private enum class AdminStockQuickFilter(val title: String) {
+    ALL("All"),
+    HAS_SEALED("Sealed Left"),
+    NO_SEALED("0 Sealed"),
+    LOW_OUT("Low / Out")
 }
 
 @Composable
@@ -105,9 +114,10 @@ fun KitchenInventoryManagerView(
         priorityTier: Int
     ) -> Unit = { _, _, _, _, _, _ -> }
 ) {
-    var selectedTab by remember { mutableStateOf(ManagerKitchenTab.COMPARISON) }
+    var selectedTab by remember { mutableStateOf(ManagerKitchenTab.OVERVIEW) }
     var searchQuery by remember { mutableStateOf("") }
     var sectionFilter by remember { mutableStateOf("ALL") }
+    var stockQuickFilter by remember { mutableStateOf(AdminStockQuickFilter.ALL) }
     var editingItem by remember { mutableStateOf<KitchenInventoryItemEntity?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     var inspectingShift by remember { mutableStateOf<KitchenInventoryShiftEntity?>(null) }
@@ -119,6 +129,7 @@ fun KitchenInventoryManagerView(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color.White)
+                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -130,21 +141,18 @@ fun KitchenInventoryManagerView(
                 Surface(
                     color = if (selected) KitchenInk else Color(0xFFF1F5F9),
                     shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { selectedTab = tab }
+                    modifier = Modifier.clickable { selectedTab = tab }
                 ) {
                     Box(
                         contentAlignment = Alignment.Center,
-                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)
+                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 12.dp)
                     ) {
                         Text(
                             text = "${tab.title}$badge",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = if (selected) Color.White else KitchenInk,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            maxLines = 1
                         )
                     }
                 }
@@ -153,6 +161,20 @@ fun KitchenInventoryManagerView(
         HorizontalDivider(color = KitchenBorder)
 
         when (selectedTab) {
+            ManagerKitchenTab.OVERVIEW -> {
+                ManagerSimpleStockContent(
+                    summary = summary,
+                    searchQuery = searchQuery,
+                    onSearchChanged = { searchQuery = it },
+                    sectionFilter = sectionFilter,
+                    onSectionFilterChanged = { sectionFilter = it },
+                    quickFilter = stockQuickFilter,
+                    onQuickFilterChanged = { stockQuickFilter = it },
+                    onOpenStockIn = onOpenStockIn,
+                    onOpenLedger = { selectedTab = ManagerKitchenTab.COMPARISON }
+                )
+            }
+
             ManagerKitchenTab.COMPARISON -> {
                 ManagerComparisonContent(
                     summary = summary,
@@ -296,6 +318,296 @@ fun KitchenInventoryManagerView(
                 alertRuleItem = null
             }
         )
+    }
+}
+
+@Composable
+private fun ManagerSimpleStockContent(
+    summary: KitchenInventoryDashboardSummary,
+    searchQuery: String,
+    onSearchChanged: (String) -> Unit,
+    sectionFilter: String,
+    onSectionFilterChanged: (String) -> Unit,
+    quickFilter: AdminStockQuickFilter,
+    onQuickFilterChanged: (AdminStockQuickFilter) -> Unit,
+    onOpenStockIn: (preselectItemId: String?) -> Unit = {},
+    onOpenLedger: () -> Unit = {}
+) {
+    data class AdminSimpleRow(
+        val row: com.example.domain.kitchen.KitchenVarianceRow,
+        val usesPacks: Boolean,
+        val totalQty: Double,
+        val sealedCount: Int,
+        val openedCount: Int,
+        val openedRemaining: Double,
+        val isLowOrOut: Boolean
+    )
+
+    val zoneRows = remember(summary.varianceRows, sectionFilter) {
+        summary.varianceRows
+            .filter { sectionFilter == "ALL" || it.item.sectionId == sectionFilter }
+            .map { r ->
+                val mode = KitchenCountingMode.fromId(r.item.countingMode)
+                val qty = r.presentStockQty ?: r.openingQty ?: 0.0
+                val sealed: Int
+                val openedCnt: Int
+                val openedRem: Double
+                if (mode.usesSealedOpened && r.closingQty != null && r.closingSealedQty != null) {
+                    sealed = r.closingSealedQty.coerceAtLeast(0)
+                    openedCnt = r.closingOpenedQty ?: 0
+                    openedRem = (r.closingOpenedRemainingQty ?: 0.0).coerceAtLeast(0.0)
+                } else {
+                    val dec = KitchenInventoryCalculator.decomposeUsableToSealedOpened(r.item, qty)
+                    sealed = dec.first
+                    openedCnt = dec.second
+                    openedRem = dec.third
+                }
+                val isLow = r.latestStatus == KitchenStockStatus.RED ||
+                    r.latestStatus == KitchenStockStatus.ORANGE ||
+                    qty <= 0.01
+                AdminSimpleRow(
+                    row = r,
+                    usesPacks = mode.usesSealedOpened,
+                    totalQty = qty,
+                    sealedCount = sealed,
+                    openedCount = openedCnt,
+                    openedRemaining = openedRem,
+                    isLowOrOut = isLow
+                )
+            }
+            .sortedWith(
+                compareBy<AdminSimpleRow>(
+                    { if (it.usesPacks && it.sealedCount == 0) 0 else if (it.isLowOrOut) 1 else 2 },
+                    { it.row.priorityTier },
+                    { it.row.item.orderIndex }
+                )
+            )
+    }
+
+    val hasSealedTotal = zoneRows.count { it.usesPacks && it.sealedCount > 0 }
+    val noSealedTotal = zoneRows.count { it.usesPacks && it.sealedCount == 0 }
+    val lowTotal = zoneRows.count { it.isLowOrOut }
+
+    val filtered = remember(zoneRows, searchQuery, quickFilter) {
+        zoneRows.filter { item ->
+            val qOk = searchQuery.isBlank() || item.row.item.name.contains(searchQuery, ignoreCase = true)
+            if (!qOk) return@filter false
+            when (quickFilter) {
+                AdminStockQuickFilter.ALL -> true
+                AdminStockQuickFilter.HAS_SEALED -> item.usesPacks && item.sealedCount > 0
+                AdminStockQuickFilter.NO_SEALED -> item.usesPacks && item.sealedCount == 0
+                AdminStockQuickFilter.LOW_OUT -> item.isLowOrOut
+            }
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    color = Color(0xFFF0FDF4),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, KitchenGreen.copy(alpha = 0.35f)),
+                    modifier = Modifier.weight(1f).clickable { onQuickFilterChanged(AdminStockQuickFilter.HAS_SEALED) }
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text("Sealed Left", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KitchenGreen)
+                        Text("$hasSealedTotal items", fontSize = 16.sp, fontWeight = FontWeight.Black, color = KitchenInk)
+                    }
+                }
+                Surface(
+                    color = if (noSealedTotal > 0) Color(0xFFFEF2F2) else Color.White,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, (if (noSealedTotal > 0) KitchenRed else KitchenBorder).copy(alpha = 0.5f)),
+                    modifier = Modifier.weight(1f).clickable { onQuickFilterChanged(AdminStockQuickFilter.NO_SEALED) }
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text("0 Sealed", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (noSealedTotal > 0) KitchenRed else KitchenMuted)
+                        Text("$noSealedTotal items", fontSize = 16.sp, fontWeight = FontWeight.Black, color = KitchenInk)
+                    }
+                }
+                Surface(
+                    color = Color(0xFFFFF7ED),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, KitchenOrange.copy(alpha = 0.4f)),
+                    modifier = Modifier.weight(1f).clickable { onQuickFilterChanged(AdminStockQuickFilter.LOW_OUT) }
+                ) {
+                    Column(modifier = Modifier.padding(10.dp)) {
+                        Text("Low / Out", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KitchenOrange)
+                        Text("$lowTotal items", fontSize = 16.sp, fontWeight = FontWeight.Black, color = KitchenInk)
+                    }
+                }
+            }
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = { onOpenStockIn(null) },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = KitchenGreen),
+                    modifier = Modifier.weight(1f).height(42.dp)
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("+ Stock IN", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = onOpenLedger,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.height(42.dp)
+                ) {
+                    Text("Detailed Ledger", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = KitchenInk)
+                }
+            }
+        }
+
+        item {
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = onSearchChanged,
+                label = { Text("Search ingredient") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(AdminStockQuickFilter.entries) { filter ->
+                    val selected = filter == quickFilter
+                    val label = when (filter) {
+                        AdminStockQuickFilter.ALL -> "All (${zoneRows.size})"
+                        AdminStockQuickFilter.HAS_SEALED -> "Sealed ($hasSealedTotal)"
+                        AdminStockQuickFilter.NO_SEALED -> "0 Sealed ($noSealedTotal)"
+                        AdminStockQuickFilter.LOW_OUT -> "Low/Out ($lowTotal)"
+                    }
+                    Surface(
+                        color = if (selected) KitchenInk else Color(0xFFF1F5F9),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.clickable { onQuickFilterChanged(filter) }
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (selected) Color.White else KitchenInk,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            SectionFilterChipsRow(sectionFilter = sectionFilter, onSelect = onSectionFilterChanged)
+        }
+
+        items(filtered, key = { it.row.item.id }) { entry ->
+            val item = entry.row.item
+            val packWord = item.containerLabel.trim().ifBlank { "packets" }
+            val mode = KitchenCountingMode.fromId(item.countingMode)
+            val openText = if (entry.usesPacks) {
+                if (entry.openedCount > 0 && entry.openedRemaining > 0.01) {
+                    val remStr = if (mode == KitchenCountingMode.SEALED_AND_PERCENTAGE) {
+                        "${KitchenInventoryCalculator.formatQty(entry.openedRemaining, "%")} left"
+                    } else {
+                        KitchenInventoryCalculator.formatHumanUnitQty(entry.openedRemaining, item.unitLabel)
+                    }
+                    "Open: ${entry.openedCount} ($remStr) • Total: ${KitchenInventoryCalculator.formatHumanUnitQty(entry.totalQty, item.unitLabel)}"
+                } else {
+                    "No open pack • Total: ${KitchenInventoryCalculator.formatHumanUnitQty(entry.totalQty, item.unitLabel)}"
+                }
+            } else {
+                "Remaining: ${KitchenInventoryCalculator.formatHumanUnitQty(entry.totalQty, item.unitLabel)}"
+            }
+
+            Surface(
+                color = Color.White,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(
+                    width = 1.dp,
+                    color = if (entry.usesPacks && entry.sealedCount == 0) KitchenRed.copy(alpha = 0.45f) else KitchenBorder
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${item.iconEmoji} ${item.name}",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KitchenInk
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = openText,
+                            fontSize = 12.sp,
+                            color = KitchenMuted
+                        )
+                    }
+
+                    Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (entry.usesPacks) {
+                            val hasSealed = entry.sealedCount > 0
+                            Surface(
+                                color = if (hasSealed) Color(0xFFDCFCE7) else Color(0xFFFEE2E2),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(
+                                    text = if (hasSealed) "${entry.sealedCount} sealed $packWord" else "0 SEALED",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Black,
+                                    color = if (hasSealed) KitchenGreen else KitchenRed,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        } else {
+                            val hasStock = entry.totalQty > 0.01
+                            Surface(
+                                color = if (hasStock) Color(0xFFF1F5F9) else Color(0xFFFEE2E2),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text(
+                                    text = if (hasStock) KitchenInventoryCalculator.formatHumanUnitQty(entry.totalQty, item.unitLabel) else "OUT",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Black,
+                                    color = if (hasStock) KitchenInk else KitchenRed,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = Color(0xFFF0FDF4),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, KitchenGreen.copy(alpha = 0.4f)),
+                            modifier = Modifier.clickable { onOpenStockIn(item.id) }
+                        ) {
+                            Text(
+                                text = "+ IN",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = KitchenGreen,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -4,21 +4,28 @@ import {
   applyLatestPurchasePrices,
   buildBillLedger,
   buildSkuPriceHistoryMatrix,
-  isLikelyNonIngredientHardware,
-  matchCatalogItem,
+  extractExplicitPackUnit,
+  isInternalKitchenStockInOrder,
   normalizeCatalogItemUnit,
+  normalizeSkuLinkKey,
   normalizeUnit,
   resolvePackUnitPrice,
 } from '@/lib/domain/inventory';
 import {
   addPurchasedStockForLinesServer,
+  ensureBillLinesMasterCatalogServer,
+  getSkuLinksServer,
+  insertInventoryItemSafeServer,
   matchKitchenNameToMasterCatalog,
   normalizeAndHealRecipeUsagesServer,
   persistLatestItemPricesServer,
   recordManualRateOverrideServer,
+  saveSkuLinkServer,
+  syncKitchenCatalogToMasterServer,
 } from '@/lib/domain/stock-sync';
 import {
   convertQtyToTargetUnit,
+  KITCHEN_SEED_CATALOG,
   usesSealedOpenedMode,
 } from '@/lib/domain/kitchen';
 import { getIstCompactDate } from '@/lib/domain/ist';
@@ -86,47 +93,13 @@ function inferItemCategory(name: string): string {
   return 'General';
 }
 
-async function ensureMissingCatalogSkus(
-  supabase: ReturnType<typeof getSupabaseAdmin>,
-  linePayloads: InventoryOrderItem[],
-  catalog: InventoryItem[]
-): Promise<string[]> {
-  const createdNames: string[] = [];
-  for (const line of linePayloads) {
-    const cleanName = (line.item_name || '').trim();
-    if (!cleanName || isLikelyNonIngredientHardware(cleanName)) continue;
-    if (matchCatalogItem(cleanName, catalog)) continue;
-
-    const unit = normalizeCatalogItemUnit(normalizeUnit(line.unit || 'kg'), 1, cleanName);
-    const { data: inserted } = await supabase
-      .from('inventory_items')
-      .insert({
-        name: cleanName,
-        category: inferItemCategory(cleanName),
-        unit,
-        standard_quantity: 1,
-        default_price: Math.max(0, Number(line.unit_price || 0)),
-        current_stock: 0,
-        is_active: true,
-      })
-      .select('*')
-      .maybeSingle();
-
-    if (inserted) {
-      catalog.push(inserted as InventoryItem);
-      createdNames.push(cleanName);
-    }
-  }
-  return createdNames;
-}
-
 export async function GET() {
   const auth = await requireAdmin();
   if (!auth.ok) return auth.response;
 
   try {
     const supabase = getSupabaseAdmin();
-    const [invState, waRes, sheetUrlRaw, webhookUrlRaw, manualOverrides] = await Promise.all([
+    const [invState, waRes, sheetUrlRaw, webhookUrlRaw, manualOverrides, skuLinks, kitchenCatalogRaw] = await Promise.all([
       fetchAllInventoryStateServer(),
       supabase
         .from('whatsapp_messages')
@@ -139,43 +112,59 @@ export async function GET() {
         'inventory_manual_rate_overrides',
         {}
       ),
+      getSkuLinksServer(),
+      getSyncMetadataJson<KitchenInventoryItem[]>(
+        'kitchen_inv_catalog',
+        KITCHEN_SEED_CATALOG
+      ),
     ]);
 
-    const { items: rawItems, orders } = invState;
-    const rawMatrix = buildSkuPriceHistoryMatrix(rawItems, orders);
+    const { items: rawItems, orders: allOrders } = invState;
+    const purchaseOrders = allOrders.filter(
+      (o) => !isInternalKitchenStockInOrder(o.order, o.items)
+    );
+    const rawMatrix = buildSkuPriceHistoryMatrix(rawItems, purchaseOrders, skuLinks);
     const { items, updates, matrix: skuMatrix } = applyLatestPurchasePrices(
       rawItems,
-      orders,
+      purchaseOrders,
       rawMatrix,
-      manualOverrides
+      manualOverrides,
+      skuLinks
     );
     if (updates.length > 0) {
       persistLatestItemPricesServer(updates).catch(() => {});
     }
-    const billLedger = buildBillLedger(items, orders).reverse(); // newest first for UI ledger
+    const billLedger = buildBillLedger(items, purchaseOrders, skuLinks).reverse(); // newest first for UI ledger
     const whatsappMessages = waRes.data || [];
     const pendingWhatsappCount = whatsappMessages.filter(
       (m: { status?: string }) => m.status === 'retry_pending' || m.status === 'config_error'
     ).length;
 
     const totalBillSpend = Math.round(
-      orders.reduce((s, o) => s + Number(o.order.total_amount || 0), 0) * 100
+      purchaseOrders.reduce((s, o) => s + Number(o.order.total_amount || 0), 0) * 100
     ) / 100;
     const uniqueSuppliersCount = new Set(
-      orders.map((o) => (o.order.supplier_name || '').trim().toLowerCase()).filter(Boolean)
+      purchaseOrders.map((o) => (o.order.supplier_name || '').trim().toLowerCase()).filter(Boolean)
     ).size;
+
+    const kitchenCatalog =
+      Array.isArray(kitchenCatalogRaw) && kitchenCatalogRaw.length > 0
+        ? kitchenCatalogRaw
+        : KITCHEN_SEED_CATALOG;
 
     return NextResponse.json({
       items,
       skuMatrix,
       billLedger,
       totalBillSpend,
-      billsCount: orders.length,
+      billsCount: purchaseOrders.length,
       uniqueSuppliersCount,
       googleSheetsUrl: (sheetUrlRaw || '').trim() || DEFAULT_SHEET_URL,
       googleSheetsWebhookConfigured: Boolean((webhookUrlRaw || '').trim()),
       whatsappMessages,
       pendingWhatsappCount,
+      skuLinks,
+      kitchenCatalog,
     });
   } catch (err) {
     return NextResponse.json(
@@ -263,13 +252,138 @@ export async function POST(request: NextRequest) {
         .insert(linePayloads);
       if (linesErr) return NextResponse.json({ error: linesErr.message }, { status: 500 });
 
-      const { data: catalogData } = await supabase.from('inventory_items').select('*');
+      const [{ data: catalogData }, skuLinks, kitchenCatalog] = await Promise.all([
+        supabase.from('inventory_items').select('*'),
+        getSkuLinksServer(),
+        getSyncMetadataJson<KitchenInventoryItem[]>('kitchen_inv_catalog', KITCHEN_SEED_CATALOG),
+      ]);
       const catalog = (catalogData || []) as InventoryItem[];
-      const autoCreatedSkus = await ensureMissingCatalogSkus(supabase, linePayloads, catalog);
-      await addPurchasedStockForLinesServer(linePayloads, catalog).catch(() => []);
+      const autoCreatedSkus = await ensureBillLinesMasterCatalogServer(
+        linePayloads,
+        catalog,
+        kitchenCatalog,
+        skuLinks
+      );
+      await addPurchasedStockForLinesServer(linePayloads, catalog, skuLinks).catch(() => []);
 
       pushSkuPriceHistoryToWebhook(true).catch(() => {});
       return NextResponse.json({ success: true, orderId, autoCreatedSkus });
+    }
+
+    if (action === 'linkSkuRelation') {
+      const rawSkuName = String(body?.rawSkuName || '').trim();
+      if (!rawSkuName) {
+        return NextResponse.json({ error: 'rawSkuName required' }, { status: 400 });
+      }
+      let masterItemId = Number(body?.masterItemId || 0);
+      let masterItemName = String(body?.masterItemName || '').trim();
+      const kitchenItemId = String(body?.kitchenItemId || '').trim() || undefined;
+      const createNewMasterName = String(body?.createNewMasterName || '').trim();
+
+      if (masterItemId <= 0 && createNewMasterName) {
+        const { data: existingMaster } = await supabase
+          .from('inventory_items')
+          .select('*')
+          .ilike('name', createNewMasterName)
+          .limit(1)
+          .maybeSingle();
+        if (existingMaster) {
+          masterItemId = Number(existingMaster.id);
+          masterItemName = String(existingMaster.name);
+        } else {
+          const explicitPack =
+            extractExplicitPackUnit(String(body?.sampleUnit || '')) ||
+            extractExplicitPackUnit(rawSkuName);
+          const rawUnit = explicitPack?.unit || String(body?.masterUnit || 'kg').trim() || 'kg';
+          const stdQty = Math.max(
+            0.01,
+            explicitPack?.qty || Number(body?.masterStandardQuantity || 1)
+          );
+          const unit = normalizeCatalogItemUnit(
+            explicitPack ? rawUnit : normalizeUnit(rawUnit),
+            stdQty,
+            createNewMasterName
+          );
+          const defaultPrice = Math.max(0, Number(body?.samplePrice || body?.masterDefaultPrice || 0));
+          const currentStock = Math.max(0, Number(body?.initialStock || 0));
+          const { data: inserted, error: insErr } = await insertInventoryItemSafeServer({
+            name: createNewMasterName,
+            category: inferItemCategory(createNewMasterName),
+            unit,
+            standard_quantity: stdQty,
+            default_price: defaultPrice,
+            current_stock: currentStock,
+            is_active: true,
+          });
+          if (insErr || !inserted) {
+            return NextResponse.json(
+              { error: insErr || 'Failed to create Ingredient Master SKU' },
+              { status: 500 }
+            );
+          }
+          masterItemId = Number(inserted.id);
+          masterItemName = String(inserted.name);
+        }
+      }
+
+      if (masterItemId > 0 && !masterItemName) {
+        const { data: found } = await supabase
+          .from('inventory_items')
+          .select('name')
+          .eq('id', masterItemId)
+          .maybeSingle();
+        masterItemName = String(found?.name || '');
+      }
+
+      const nextLinks = await saveSkuLinkServer(rawSkuName, {
+        masterItemId: masterItemId > 0 ? masterItemId : undefined,
+        masterItemName: masterItemName || undefined,
+        kitchenItemId,
+      });
+
+      if (masterItemName && normalizeSkuLinkKey(rawSkuName) !== normalizeSkuLinkKey(masterItemName)) {
+        await saveSkuLinkServer(masterItemName, {
+          masterItemId: masterItemId > 0 ? masterItemId : undefined,
+          masterItemName,
+          kitchenItemId,
+        });
+      }
+
+      pushSkuPriceHistoryToWebhook(true).catch(() => {});
+      return NextResponse.json({
+        success: true,
+        skuLinks: nextLinks,
+        masterItemId,
+        masterItemName,
+        kitchenItemId,
+      });
+    }
+
+    if (action === 'syncKitchenToMaster') {
+      const [{ data: masterData }, kitchenCatalogRaw, skuLinks] = await Promise.all([
+        supabase.from('inventory_items').select('*'),
+        getSyncMetadataJson<KitchenInventoryItem[]>('kitchen_inv_catalog', KITCHEN_SEED_CATALOG),
+        getSkuLinksServer(),
+      ]);
+      const kitchenCatalog =
+        Array.isArray(kitchenCatalogRaw) && kitchenCatalogRaw.length > 0
+          ? kitchenCatalogRaw
+          : KITCHEN_SEED_CATALOG;
+      const targetIds = Array.isArray(body?.kitchenItemIds)
+        ? body.kitchenItemIds.map((x: unknown) => String(x))
+        : undefined;
+      const result = await syncKitchenCatalogToMasterServer(
+        kitchenCatalog,
+        (masterData || []) as InventoryItem[],
+        skuLinks,
+        targetIds
+      );
+      return NextResponse.json({
+        success: true,
+        createdCount: result.created.length,
+        createdNames: result.created.map((c) => c.name),
+        skipped: result.skipped,
+      });
     }
 
     if (action === 'deletePurchaseBill') {
@@ -357,13 +471,14 @@ export async function POST(request: NextRequest) {
         if (error) return NextResponse.json({ error: error.message }, { status: 500 });
         savedItem = data as InventoryItem;
       } else {
-        const { data, error } = await supabase
-          .from('inventory_items')
-          .insert(payload)
-          .select('*')
-          .single();
-        if (error) return NextResponse.json({ error: error.message }, { status: 500 });
-        savedItem = data as InventoryItem;
+        const { data, error } = await insertInventoryItemSafeServer(payload);
+        if (error || !data) {
+          return NextResponse.json(
+            { error: error || 'Failed to insert Ingredient Master item' },
+            { status: 500 }
+          );
+        }
+        savedItem = data;
       }
 
       if (savedItem && prevItem) {
