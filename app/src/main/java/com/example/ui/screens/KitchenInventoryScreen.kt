@@ -81,9 +81,11 @@ import com.example.domain.kitchen.KitchenInventoryCalculator
 import com.example.domain.kitchen.KitchenInventoryLedger
 import com.example.domain.kitchen.KitchenSection
 import com.example.domain.kitchen.KitchenShiftType
+import com.example.domain.kitchen.KitchenStockInTxV2
 import com.example.domain.kitchen.KitchenStockStatus
 import com.example.domain.kitchen.KitchenTrackingType
 import com.example.domain.kitchen.KitchenVarianceRow
+import com.example.domain.kitchen.StockInBatchItemV2
 import kotlin.math.abs
 import com.example.ui.KitchenInventoryDashboardSummary
 import com.example.ui.KitchenInventoryViewRoute
@@ -170,7 +172,13 @@ fun KitchenInventoryScreen(
     ) -> Unit = { _, _, _, _, _, _ -> },
     v2Balances: Map<String, KitchenBalanceV2> = emptyMap(),
     v2Closings: List<KitchenClosingRecordV2> = emptyList(),
+    v2StockIns: List<KitchenStockInTxV2> = emptyList(),
     v2AuditLog: List<KitchenAuditEntryV2> = emptyList(),
+    onRecordStockInBatchV2: (
+        items: List<StockInBatchItemV2>,
+        supplierName: String,
+        idempotencyKey: String
+    ) -> Unit = { _, _, _ -> },
     onRecordStockInV2: (
         item: KitchenInventoryItemEntity,
         sealedReceived: Int,
@@ -269,11 +277,11 @@ fun KitchenInventoryScreen(
                             )
                             Text(
                                 text = when (route) {
-                                    KitchenInventoryViewRoute.Dashboard -> "Daily Kitchen Inventory"
+                                    KitchenInventoryViewRoute.Dashboard -> "Staff Kitchen"
                                     is KitchenInventoryViewRoute.ShiftOverview -> route.shiftType.label
                                     is KitchenInventoryViewRoute.SectionCounting -> route.shiftType.label
                                     is KitchenInventoryViewRoute.ShiftSubmittedConfirmation -> "${route.shiftType.label} Saved"
-                                    KitchenInventoryViewRoute.ManagerHub -> "Manager Inventory Hub"
+                                    KitchenInventoryViewRoute.ManagerHub -> "Admin Kitchen Stock"
                                 },
                                 fontSize = 17.sp,
                                 fontWeight = FontWeight.Black,
@@ -337,17 +345,11 @@ fun KitchenInventoryScreen(
                 KitchenEmployeeDashboard(
                     summary = summary,
                     activeItems = activeItems,
-                    entriesToday = entriesToday,
-                    onStartOrResumeShift = onStartOrResumeShift,
-                    onOpenSection = { shiftType, secId ->
-                        onOpenFirstUnchecked(shiftType, secId)
-                    },
+                    v2Balances = v2Balances,
+                    v2Closings = v2Closings,
                     onOpenStockIn = { itemId ->
                         stockInPreselectId = itemId
                         showStockInDialog = true
-                    },
-                    onOpenInternalUsage = {
-                        showInternalUsageDialog = true
                     },
                     onOpenDailyClosingV2 = {
                         showDailyClosingV2Dialog = true
@@ -424,6 +426,7 @@ fun KitchenInventoryScreen(
                     onSaveAlertRule = onSaveAlertRule,
                     v2Balances = v2Balances,
                     v2Closings = v2Closings,
+                    v2StockIns = v2StockIns,
                     v2AuditLog = v2AuditLog,
                     onRecordAdminCorrectionV2 = onRecordAdminCorrectionV2
                 )
@@ -434,15 +437,12 @@ fun KitchenInventoryScreen(
     if (showStockInDialog) {
         KitchenStockInDialog(
             activeItems = activeItems,
-            varianceRows = summary.varianceRows,
+            v2Balances = v2Balances,
             preselectedItemId = stockInPreselectId,
             onDismiss = { showStockInDialog = false },
-            onSubmit = { item, sealedIn, looseIn, rate, supplier ->
-                onRecordStockIn(item, sealedIn, looseIn, rate, supplier)
+            onSubmitBatch = { batchItems, supplier, idemKey ->
+                onRecordStockInBatchV2(batchItems, supplier, idemKey)
                 showStockInDialog = false
-            },
-            onSubmitV2 = { item, sealedIn, unsealedIn, weightIn, unit, supplier, idem ->
-                onRecordStockInV2(item, sealedIn, unsealedIn, weightIn, unit, supplier, idem)
             }
         )
     }
@@ -478,40 +478,20 @@ fun KitchenInventoryScreen(
 private fun KitchenEmployeeDashboard(
     summary: KitchenInventoryDashboardSummary,
     activeItems: List<KitchenInventoryItemEntity>,
-    entriesToday: List<KitchenInventoryEntryEntity>,
-    onStartOrResumeShift: (KitchenShiftType) -> Unit,
-    onOpenSection: (KitchenShiftType, String) -> Unit,
+    v2Balances: Map<String, KitchenBalanceV2>,
+    v2Closings: List<KitchenClosingRecordV2>,
     onOpenStockIn: (preselectItemId: String?) -> Unit = {},
-    onOpenInternalUsage: () -> Unit = {},
     onOpenDailyClosingV2: () -> Unit = {}
 ) {
-    val activeShiftType = remember(summary.openingShift, summary.closingShift) {
-        if (summary.openingShift?.status == "IN_PROGRESS" && summary.closingShift == null) {
-            KitchenShiftType.OPENING
-        } else {
-            KitchenShiftType.CLOSING
-        }
-    }
-    val activeChecked = if (activeShiftType == KitchenShiftType.OPENING) {
-        summary.openingCheckedCount
-    } else {
-        summary.closingCheckedCount
-    }
-    val pendingSections = if (activeShiftType == KitchenShiftType.OPENING) {
-        summary.openingPendingSections
-    } else {
-        summary.closingPendingSections
-    }
-    val progressFloat = if (summary.totalActiveItems > 0) {
-        (activeChecked.toFloat() / summary.totalActiveItems.toFloat()).coerceIn(0f, 1f)
-    } else 0f
+    val closedFinalCount = v2Closings.count { it.status == KitchenClosingStatus.FINAL }
+    val draftCount = v2Closings.count { it.status == KitchenClosingStatus.DRAFT }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // Automatic Date + Running Carryover Status Card
+        // Minimal Staff Context Card (No costs, no POS numbers, no purchase clutter)
         item {
             Surface(
                 color = Color.White,
@@ -519,334 +499,75 @@ private fun KitchenEmployeeDashboard(
                 border = BorderStroke(1.dp, KitchenBorder),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = summary.formattedDate,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = KitchenInk
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Text(
-                                text = summary.carryoverFromDate?.let {
-                                    "Staff: ${summary.staffName} • Baseline carried from $it"
-                                } ?: "Staff: ${summary.staffName} • Ready for Stock IN / Closing",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = KitchenMuted
-                            )
-                        }
-                        Surface(
-                            color = KitchenSky.copy(alpha = 0.12f),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text(
-                                text = "${summary.closingCheckedCount} / ${summary.totalActiveItems} Closed",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = KitchenSky,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-                    LinearProgressIndicator(
-                        progress = { progressFloat },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(10.dp)
-                            .clip(RoundedCornerShape(6.dp)),
-                        color = KitchenGreen,
-                        trackColor = Color(0xFFE2E8F0)
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Stock IN Today: ${summary.stockInCountToday} deliveries • Last Closing carries forward automatically",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = KitchenMuted
-                    )
-                }
-            }
-        }
-
-        // 4 Quick Summary Pills
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                KitchenStatBox(
-                    label = "Stock IN",
-                    value = "${summary.stockInCountToday}",
-                    accent = KitchenGreen,
-                    modifier = Modifier.weight(1f)
-                )
-                KitchenStatBox(
-                    label = "Closed",
-                    value = "${summary.closingCheckedCount}/${summary.totalActiveItems}",
-                    accent = KitchenSky,
-                    modifier = Modifier.weight(1f)
-                )
-                KitchenStatBox(
-                    label = "Low Stock",
-                    value = "${summary.lowStockCount}",
-                    accent = KitchenOrange,
-                    modifier = Modifier.weight(1f)
-                )
-                KitchenStatBox(
-                    label = "Out of Stock",
-                    value = "${summary.outOfStockCount}",
-                    accent = KitchenRed,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-
-        // Primary Workflow: + Stock IN (When Goods Arrive) + Closing Physical Check
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                ShiftActionButtonCard(
-                    title = "+ Stock IN (Add Received Stock)",
-                    subtitle = if (summary.stockInCountToday > 0) {
-                        "${summary.stockInCountToday} delivery entries logged today • Sealed packets, kg, L or pcs"
-                    } else {
-                        "Whenever stock arrives (sealed packets, kg, L or pcs), add IN directly here"
-                    },
-                    isSubmitted = false,
-                    isInProgress = summary.stockInCountToday > 0,
-                    accentColor = KitchenGreen,
-                    icon = Icons.Default.Add,
-                    onClick = { onOpenStockIn(null) }
-                )
-
-                ShiftActionButtonCard(
-                    title = "DAILY CLOSING (Quick Count V2)",
-                    subtitle = "Enter remaining sealed + unsealed packets or remaining weight with Draft & Final submit",
-                    isSubmitted = false,
-                    isInProgress = false,
-                    accentColor = KitchenSky,
-                    icon = Icons.Default.CheckCircle,
-                    onClick = onOpenDailyClosingV2
-                )
-
-                ShiftActionButtonCard(
-                    title = "+ Self / Testing / Sample",
-                    subtitle = if (summary.internalUsageCountToday > 0) {
-                        "${summary.internalUsageCountToday} internal logs today • Deducts cleanly from Closing"
-                    } else {
-                        "Staff coffees, dial-in shots & samples outside POS orders"
-                    },
-                    isSubmitted = false,
-                    isInProgress = summary.internalUsageCountToday > 0,
-                    accentColor = KitchenOrange,
-                    icon = Icons.Default.Restaurant,
-                    onClick = onOpenInternalUsage
-                )
-
-                ShiftActionButtonCard(
-                    title = "Closing Inventory Update",
-                    subtitle = when {
-                        summary.closingShift?.status == "SUBMITTED" ->
-                            "Submitted by ${summary.closingShift.staffName} at ${formatKitchenTime(summary.closingShift.submittedAt)} • Tap to view"
-                        summary.closingShift != null ->
-                            "In progress: ${summary.closingCheckedCount}/${summary.totalActiveItems} items • Pre-filled from expected stock"
-                        else -> "End-of-day physical count vs POS algorithmic deduction (auto-carried, never starts at 0)"
-                    },
-                    isSubmitted = summary.closingShift?.status == "SUBMITTED",
-                    isInProgress = summary.closingShift?.status == "IN_PROGRESS",
-                    accentColor = Color(0xFF7C3AED),
-                    icon = Icons.Default.NightsStay,
-                    onClick = { onStartOrResumeShift(KitchenShiftType.CLOSING) }
-                )
-
-                Surface(
-                    color = Color.White,
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, KitchenBorder),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onStartOrResumeShift(KitchenShiftType.OPENING) }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.WbSunny,
-                                contentDescription = null,
-                                tint = KitchenSky,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Optional Morning Baseline Check (Opening)",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = KitchenMuted
-                            )
-                        }
-                        Text(
-                            text = if (summary.openingShift?.status == "SUBMITTED") "VIEW" else "${summary.openingCheckedCount}/${summary.totalActiveItems}",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = KitchenSky
-                        )
-                    }
-                }
-            }
-        }
-
-        // Recent Stock IN Logs with Date & Time
-        if (summary.recentStockInEvents.isNotEmpty()) {
-            item {
-                Surface(
-                    color = Color.White,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, KitchenGreen.copy(alpha = 0.3f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "Recent Stock IN Logs (Date & Time)",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = KitchenInk
-                        )
-                        summary.recentStockInEvents.take(5).forEach { ev ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "${ev.iconEmoji} ${ev.itemName}",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = KitchenInk
-                                    )
-                                    Text(
-                                        text = ev.dateTimeLabel,
-                                        fontSize = 10.sp,
-                                        color = KitchenMuted
-                                    )
-                                }
-                                Text(
-                                    text = ev.displaySummary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    color = KitchenGreen
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4 Storage Sections Preview
-        item {
-            Text(
-                text = "Storage Sections (${activeShiftType.label})",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.ExtraBold,
-                color = KitchenInk,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-        }
-
-        val shiftEntriesMap = entriesToday
-            .filter { it.shiftType == activeShiftType.id && it.isChecked }
-            .associateBy { it.itemId }
-
-        items(KitchenSection.entries) { section ->
-            val secItems = activeItems.filter { it.sectionId == section.id }
-            val checkedCount = secItems.count { it.id in shiftEntriesMap }
-            val isSubmitted = (if (activeShiftType == KitchenShiftType.OPENING) summary.openingShift else summary.closingShift)?.status == "SUBMITTED"
-
-            Surface(
-                color = Color.White,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, KitchenBorder),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = secItems.isNotEmpty() && !isSubmitted) {
-                        onStartOrResumeShift(activeShiftType)
-                        onOpenSection(activeShiftType, section.id)
-                    }
-            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        Text(section.iconEmoji, fontSize = 24.sp)
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column {
-                            Text(
-                                text = section.title,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = KitchenInk
-                            )
-                            Text(
-                                text = if (secItems.isEmpty()) {
-                                    "0 items configured (Configurable by Manager)"
-                                } else {
-                                    "$checkedCount of ${secItems.size} items checked"
-                                },
-                                fontSize = 12.sp,
-                                color = KitchenMuted
-                            )
-                        }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = summary.formattedDate,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = KitchenInk
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Staff: ${summary.staffName} • ${activeItems.size} Active SKUs",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = KitchenMuted
+                        )
                     }
-
-                    if (secItems.isNotEmpty()) {
-                        val done = checkedCount >= secItems.size
-                        Surface(
-                            color = if (done) KitchenGreen.copy(alpha = 0.14f) else KitchenOrange.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text(
-                                text = if (done) "DONE" else "PENDING",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = if (done) KitchenGreen else KitchenOrange,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
-                    } else {
-                        Surface(
-                            color = Color(0xFFF1F5F9),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text(
-                                text = "EMPTY",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = KitchenMuted,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
-                        }
+                    Surface(
+                        color = KitchenSky.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = "$closedFinalCount / ${activeItems.size} Closed",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KitchenSky,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
                     }
                 }
             }
+        }
+
+        // Giant Card 1: STOCK IN (POS-style + / - SKU Grid)
+        item {
+            ShiftActionButtonCard(
+                title = "STOCK IN",
+                subtitle = "Tap + / − on delivered full packets or enter weight (g/kg/ml/L) and submit once.",
+                isSubmitted = false,
+                isInProgress = false,
+                accentColor = KitchenGreen,
+                icon = Icons.Default.Add,
+                onClick = { onOpenStockIn(null) }
+            )
+        }
+
+        // Giant Card 2: DAILY CLOSING (Carried-forward Available -> Adjust Remaining & Unsealed)
+        item {
+            ShiftActionButtonCard(
+                title = "DAILY CLOSING",
+                subtitle = when {
+                    closedFinalCount >= activeItems.size && activeItems.isNotEmpty() ->
+                        "All items finalized for today • Carried forward automatically"
+                    draftCount > 0 ->
+                        "$draftCount Draft saved • Tap to complete remaining sealed/unsealed or weight counts"
+                    else ->
+                        "Adjust remaining sealed packets, open packet (YES/NO), or weight remaining."
+                },
+                isSubmitted = closedFinalCount > 0 && closedFinalCount == activeItems.size,
+                isInProgress = draftCount > 0,
+                accentColor = KitchenSky,
+                icon = Icons.Default.CheckCircle,
+                onClick = onOpenDailyClosingV2
+            )
         }
     }
 }
@@ -2200,205 +1921,235 @@ private fun KitchenShiftSubmittedView(
 @Composable
 private fun KitchenStockInDialog(
     activeItems: List<KitchenInventoryItemEntity>,
-    varianceRows: List<KitchenVarianceRow>,
+    v2Balances: Map<String, KitchenBalanceV2>,
     preselectedItemId: String?,
     onDismiss: () -> Unit,
-    onSubmit: (
-        item: KitchenInventoryItemEntity,
-        sealedInQty: Int,
-        looseInQty: Double,
-        ratePerPack: Double,
-        supplierName: String
-    ) -> Unit,
-    onSubmitV2: (
-        item: KitchenInventoryItemEntity,
-        sealedReceived: Int,
-        unsealedReceived: Int,
-        weightReceived: Double,
-        inputUnit: String,
+    onSubmitBatch: (
+        items: List<StockInBatchItemV2>,
         supplierName: String,
         idempotencyKey: String
-    ) -> Unit = { _, _, _, _, _, _, _ -> }
+    ) -> Unit
 ) {
     var search by remember { mutableStateOf("") }
-    val filteredItems = remember(activeItems, search) {
-        if (search.isBlank()) activeItems
-        else activeItems.filter { it.name.contains(search, ignoreCase = true) }
-    }
-    var selectedId by remember(preselectedItemId, activeItems) {
-        mutableStateOf(
-            preselectedItemId?.takeIf { id -> activeItems.any { it.id == id } }
-                ?: activeItems.firstOrNull()?.id.orEmpty()
+    var sealedDrafts by remember {
+        mutableStateOf<Map<String, Int>>(
+            if (preselectedItemId != null) mapOf(preselectedItemId to 1) else emptyMap()
         )
     }
-    val selectedItem = remember(selectedId, activeItems) {
-        activeItems.firstOrNull { it.id == selectedId } ?: activeItems.firstOrNull()
+    var weightDrafts by remember { mutableStateOf(mapOf<String, String>()) }
+    var unitDrafts by remember { mutableStateOf(mapOf<String, String>()) }
+    var supplierText by remember { mutableStateOf("") }
+    var idemKey by remember { mutableStateOf("si_batch_${System.currentTimeMillis()}") }
+
+    val orderedItems = remember(activeItems, preselectedItemId, search) {
+        val base = if (search.isBlank()) activeItems
+        else activeItems.filter { it.name.contains(search, ignoreCase = true) }
+        if (preselectedItemId.isNullOrBlank()) base
+        else base.sortedBy { if (it.id == preselectedItemId) 0 else 1 }
     }
-    val mode = selectedItem?.let { KitchenCountingMode.fromId(it.countingMode) }
-    val usesPacks = mode?.usesSealedOpened == true
 
-    var sealedIn by remember(selectedId) { mutableIntStateOf(if (usesPacks) 1 else 0) }
-    var addUnsealed by remember(selectedId) { mutableStateOf(false) }
-    var looseText by remember(selectedId) { mutableStateOf(if (usesPacks) "0" else "1") }
-    var rateText by remember(selectedId) { mutableStateOf("") }
-    var supplierText by remember { mutableStateOf("Kitchen Stock IN") }
-    var idemKey by remember(selectedId) { mutableStateOf("si_and_${System.currentTimeMillis()}") }
-
-    val safePack = if ((selectedItem?.packSize ?: 1.0) > 0.0) (selectedItem?.packSize ?: 1.0) else 1.0
-    val totalSealedIn = sealedIn
-
-    val looseVal = looseText.toDoubleOrNull() ?: 0.0
-    val addedTotal = if (selectedItem == null) 0.0 else if (usesPacks) {
-        (totalSealedIn * safePack) + looseVal + (if (addUnsealed) safePack else 0.0)
-    } else if (looseVal > 0.0) {
-        looseVal
-    } else {
-        totalSealedIn * safePack
+    val batchItems = remember(activeItems, sealedDrafts, weightDrafts, unitDrafts) {
+        activeItems.mapNotNull { item ->
+            val tType = KitchenInventoryLedger.getTrackingType(item.countingMode)
+            if (tType == KitchenTrackingType.PACKET) {
+                val qty = sealedDrafts[item.id] ?: 0
+                if (qty > 0) StockInBatchItemV2(item = item, sealedReceived = qty) else null
+            } else {
+                val raw = weightDrafts[item.id].orEmpty().toDoubleOrNull() ?: 0.0
+                if (raw > 0.0) {
+                    StockInBatchItemV2(
+                        item = item,
+                        weightReceived = raw,
+                        inputUnit = unitDrafts[item.id] ?: item.unitLabel
+                    )
+                } else null
+            }
+        }
     }
-    val currentRow = varianceRows.firstOrNull { it.item.id == selectedItem?.id }
-    val curAvail = currentRow?.presentStockQty ?: currentRow?.availableQty ?: currentRow?.openingQty ?: 0.0
-    val nextAvail = curAvail + addedTotal
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text("+ Stock IN (Received Delivery)", fontWeight = FontWeight.Black, fontSize = 16.sp)
+            Text("Stock In (POS SKU Grid)", fontWeight = FontWeight.Black, fontSize = 16.sp)
         },
         text = {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 460.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .heightIn(max = 470.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedTextField(
                     value = search,
                     onValueChange = { search = it },
-                    label = { Text("Search ingredient") },
+                    label = { Text("Search SKU (Milk, French Fries, Matcha...)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(filteredItems.take(25)) { item ->
-                        val sel = item.id == selectedItem?.id
+                OutlinedTextField(
+                    value = supplierText,
+                    onValueChange = { supplierText = it },
+                    label = { Text("Supplier / Note (Optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                LazyColumn(
+                    modifier = Modifier.weight(1f, fill = false),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(orderedItems, key = { it.id }) { item ->
+                        val tType = KitchenInventoryLedger.getTrackingType(item.countingMode)
+                        val curBal = v2Balances[item.id] ?: KitchenInventoryLedger.createEmptyBalance(item)
+                        val sealedAdd = sealedDrafts[item.id] ?: 0
+                        val weightAddStr = weightDrafts[item.id].orEmpty()
+                        val weightUnit = unitDrafts[item.id] ?: item.unitLabel
+                        val weightAddVal = weightAddStr.toDoubleOrNull() ?: 0.0
+                        val selected = if (tType == KitchenTrackingType.PACKET) sealedAdd > 0 else weightAddVal > 0.0
+
                         Surface(
-                            color = if (sel) KitchenGreen else Color(0xFFF1F5F9),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.clickable { selectedId = item.id }
-                        ) {
-                            Text(
-                                text = "${item.iconEmoji} ${item.name}",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (sel) Color.White else KitchenInk,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-                }
-
-                selectedItem?.let { item ->
-                    val packLabel = item.containerLabel.ifBlank { "packs" }
-                    val singlePackWord = packLabel.removeSuffix("s").ifBlank { "pack" }
-                    Text(
-                        text = if (usesPacks && item.packSize > 1.0) {
-                            "1 $singlePackWord = ${KitchenInventoryCalculator.formatHumanUnitQty(item.packSize, item.unitLabel)}"
-                        } else {
-                            "Unit: ${item.unitLabel}"
-                        },
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = KitchenSky
-                    )
-                    if (usesPacks) {
-                        LargeTouchStepperRow(
-                            label = "Sealed $packLabel",
-                            value = sealedIn,
-                            onChange = { sealedIn = it.coerceAtLeast(0) }
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = { addUnsealed = false },
-                                border = BorderStroke(1.dp, if (!addUnsealed) KitchenGreen else KitchenBorder),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("Unsealed: NO", fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
-                            Button(
-                                onClick = { addUnsealed = true },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = if (addUnsealed) KitchenGreen else Color(0xFFE2E8F0)
-                                ),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text(
-                                    "Unsealed: +1",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (addUnsealed) Color.White else KitchenInk
-                                )
-                            }
-                        }
-                    } else {
-                        OutlinedTextField(
-                            value = looseText,
-                            onValueChange = { raw -> looseText = raw.filter { ch -> ch.isDigit() || ch == '.' } },
-                            label = { Text("Quantity Received (${item.unitLabel})") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            singleLine = true,
+                            color = if (selected) Color(0xFFF0FDF4) else Color.White,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) KitchenGreen else KitchenBorder
+                            ),
                             modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = rateText,
-                            onValueChange = { raw -> rateText = raw.filter { ch -> ch.isDigit() || ch == '.' } },
-                            label = { Text("Rate ₹ (opt)") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                        OutlinedTextField(
-                            value = supplierText,
-                            onValueChange = { supplierText = it },
-                            label = { Text("Supplier") },
-                            singleLine = true,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-
-                    Surface(
-                        color = Color(0xFFF0FDF4),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, KitchenGreen.copy(alpha = 0.4f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
-                            Text(
-                                text = "Current Stock: ${KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(item, curAvail)}",
-                                fontSize = 11.sp,
-                                color = KitchenMuted
-                            )
-                            Text(
-                                text = "Adding: ${KitchenInventoryCalculator.formatStockInDisplay(item, addedTotal, if (usesPacks && totalSealedIn > 0 && looseVal == 0.0) totalSealedIn.toDouble() else 0.0)}",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = KitchenGreen
-                            )
-                            Text(
-                                text = "New Stock: ${KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(item, nextAvail)}",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Black,
-                                color = KitchenGreen
-                            )
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${item.iconEmoji} ${item.name}",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = KitchenInk
+                                        )
+                                        Text(
+                                            text = "Current: ${KitchenInventoryLedger.formatBalanceSummary(curBal)}",
+                                            fontSize = 11.sp,
+                                            color = KitchenMuted
+                                        )
+                                    }
+                                    Surface(
+                                        color = Color(0xFFF1F5F9),
+                                        shape = RoundedCornerShape(6.dp)
+                                    ) {
+                                        Text(
+                                            text = tType.label,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = KitchenMuted,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+
+                                if (tType == KitchenTrackingType.PACKET) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                idemKey = "si_batch_${System.currentTimeMillis()}"
+                                                sealedDrafts = sealedDrafts + (item.id to (sealedAdd - 1).coerceAtLeast(0))
+                                            },
+                                            enabled = sealedAdd > 0,
+                                            modifier = Modifier.width(52.dp)
+                                        ) {
+                                            Text("−", fontSize = 16.sp, fontWeight = FontWeight.Black)
+                                        }
+                                        Box(
+                                            modifier = Modifier.weight(1f),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = if (sealedAdd > 0) "+$sealedAdd sealed" else "0 added",
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = if (sealedAdd > 0) KitchenGreen else KitchenMuted
+                                            )
+                                        }
+                                        Button(
+                                            onClick = {
+                                                idemKey = "si_batch_${System.currentTimeMillis()}"
+                                                sealedDrafts = sealedDrafts + (item.id to (sealedAdd + 1))
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = KitchenGreen),
+                                            modifier = Modifier.width(52.dp)
+                                        ) {
+                                            Text("+", fontSize = 16.sp, fontWeight = FontWeight.Black)
+                                        }
+                                    }
+                                    if (sealedAdd > 0) {
+                                        Text(
+                                            text = "New: ${curBal.sealedQty + sealedAdd} sealed" +
+                                                if (curBal.unsealedQty == 1) " + 1 unsealed" else "",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = KitchenGreen
+                                        )
+                                    }
+                                } else {
+                                    val unitChoices = when (item.unitLabel.trim().lowercase()) {
+                                        "g", "gm", "grams" -> listOf("g", "kg")
+                                        "ml" -> listOf("ml", "L")
+                                        else -> listOf(item.unitLabel.ifBlank { "pcs" })
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        OutlinedTextField(
+                                            value = weightAddStr,
+                                            onValueChange = { raw ->
+                                                idemKey = "si_batch_${System.currentTimeMillis()}"
+                                                val clean = raw.filter { ch -> ch.isDigit() || ch == '.' }
+                                                weightDrafts = weightDrafts + (item.id to clean)
+                                            },
+                                            label = { Text("+ Weight ($weightUnit)") },
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        unitChoices.forEach { uOpt ->
+                                            val active = uOpt.equals(weightUnit, ignoreCase = true)
+                                            OutlinedButton(
+                                                onClick = { unitDrafts = unitDrafts + (item.id to uOpt) },
+                                                border = BorderStroke(1.dp, if (active) KitchenGreen else KitchenBorder)
+                                            ) {
+                                                Text(
+                                                    uOpt,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (active) KitchenGreen else KitchenInk
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (weightAddVal > 0.0) {
+                                        val normAdd = KitchenInventoryLedger.normalizeReceivedWeight(
+                                            weightAddVal,
+                                            weightUnit,
+                                            item.unitLabel
+                                        )
+                                        Text(
+                                            text = "New: ${curBal.weightQty + normAdd} ${item.unitLabel}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = KitchenGreen
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2406,42 +2157,11 @@ private fun KitchenStockInDialog(
         },
         confirmButton = {
             Button(
-                onClick = {
-                    selectedItem?.let { item ->
-                        if (usesPacks) {
-                            onSubmitV2(
-                                item,
-                                totalSealedIn,
-                                if (addUnsealed) 1 else 0,
-                                0.0,
-                                item.unitLabel,
-                                supplierText.trim(),
-                                idemKey
-                            )
-                        } else {
-                            onSubmitV2(
-                                item,
-                                0,
-                                0,
-                                looseVal,
-                                item.unitLabel,
-                                supplierText.trim(),
-                                idemKey
-                            )
-                        }
-                        onSubmit(
-                            item,
-                            totalSealedIn,
-                            looseVal,
-                            rateText.toDoubleOrNull() ?: 0.0,
-                            supplierText.trim()
-                        )
-                    }
-                },
-                enabled = selectedItem != null && (addedTotal > 0.0 || (usesPacks && (totalSealedIn > 0 || addUnsealed))),
+                onClick = { onSubmitBatch(batchItems, supplierText.trim(), idemKey) },
+                enabled = batchItems.isNotEmpty(),
                 colors = ButtonDefaults.buttonColors(containerColor = KitchenGreen)
             ) {
-                Text("SUBMIT STOCK", fontWeight = FontWeight.Bold)
+                Text("SUBMIT STOCK IN (${batchItems.size})", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
@@ -2692,8 +2412,15 @@ private fun KitchenDailyClosingV2Dialog(
     ) -> Unit
 ) {
     var search by remember { mutableStateOf("") }
+    var touchedSkus by remember { mutableStateOf(setOf<String>()) }
     var sealedInputs by remember { mutableStateOf(mapOf<String, String>()) }
-    var unsealedInputs by remember { mutableStateOf(mapOf<String, Boolean>()) }
+    var unsealedInputs by remember {
+        mutableStateOf(
+            activeItems.associate { item ->
+                item.id to ((v2Balances[item.id]?.unsealedQty ?: 0) == 1)
+            }
+        )
+    }
     var weightInputs by remember { mutableStateOf(mapOf<String, String>()) }
     var idemKey by remember { mutableStateOf("dc_and_${System.currentTimeMillis()}") }
 
@@ -2704,21 +2431,20 @@ private fun KitchenDailyClosingV2Dialog(
         else activeItems.filter { it.name.contains(search, ignoreCase = true) }
     }
 
-    val validationErrors = remember(activeItems, v2Balances, varianceRows, sealedInputs, unsealedInputs, weightInputs) {
+    val validationErrors = remember(activeItems, v2Balances, touchedSkus, sealedInputs, unsealedInputs, weightInputs) {
         val errs = mutableMapOf<String, String>()
         activeItems.forEach { item ->
+            if (item.id !in touchedSkus) return@forEach
             val tType = KitchenInventoryLedger.getTrackingType(item.countingMode)
             val bal = v2Balances[item.id] ?: KitchenInventoryLedger.createEmptyBalance(item)
             if (tType == KitchenTrackingType.PACKET) {
                 val raw = sealedInputs[item.id].orEmpty().trim()
                 val hasUn = unsealedInputs[item.id] == true
-                if (raw.isNotEmpty() || hasUn) {
-                    val sVal = if (raw.isEmpty()) 0 else raw.toIntOrNull()
-                    if (sVal == null || sVal < 0) {
-                        errs[item.id] = "Sealed count must be 0 or more."
-                    } else if (v2Balances.containsKey(item.id) && sVal + (if (hasUn) 1 else 0) > bal.totalPackets) {
-                        errs[item.id] = "Exceeds available (${bal.totalPackets} pkts)."
-                    }
+                val sVal = if (raw.isEmpty()) bal.sealedQty else raw.toIntOrNull()
+                if (sVal == null || sVal < 0) {
+                    errs[item.id] = "Sealed count must be 0 or more."
+                } else if (v2Balances.containsKey(item.id) && sVal + (if (hasUn) 1 else 0) > bal.totalPackets) {
+                    errs[item.id] = "Exceeds available (${bal.totalPackets} pkts)."
                 }
             } else {
                 val raw = weightInputs[item.id].orEmpty().trim()
@@ -2735,15 +2461,16 @@ private fun KitchenDailyClosingV2Dialog(
         errs
     }
 
-    val preparedSubmissions = remember(activeItems, sealedInputs, unsealedInputs, weightInputs, closingBySku) {
+    val preparedSubmissions = remember(activeItems, v2Balances, touchedSkus, sealedInputs, unsealedInputs, weightInputs, closingBySku) {
         activeItems.mapNotNull { item ->
+            if (item.id !in touchedSkus) return@mapNotNull null
             if (closingBySku[item.id]?.status == KitchenClosingStatus.FINAL) return@mapNotNull null
             val tType = KitchenInventoryLedger.getTrackingType(item.countingMode)
+            val bal = v2Balances[item.id] ?: KitchenInventoryLedger.createEmptyBalance(item)
             if (tType == KitchenTrackingType.PACKET) {
                 val raw = sealedInputs[item.id].orEmpty().trim()
                 val hasUn = unsealedInputs[item.id] == true
-                if (raw.isEmpty() && !hasUn) return@mapNotNull null
-                val sVal = if (raw.isEmpty()) 0 else (raw.toIntOrNull() ?: return@mapNotNull null)
+                val sVal = if (raw.isEmpty()) bal.sealedQty else (raw.toIntOrNull() ?: return@mapNotNull null)
                 DailyClosingV2Submission(item = item, closingSealed = sVal, hasUnsealed = hasUn)
             } else {
                 val raw = weightInputs[item.id].orEmpty().trim()
@@ -2805,24 +2532,53 @@ private fun KitchenDailyClosingV2Dialog(
                                     color = KitchenGreen
                                 )
                             } else if (tType == KitchenTrackingType.PACKET) {
+                                val currentSealedAvail = bal?.sealedQty ?: 0
+                                val unsealedOn = unsealedInputs[item.id] ?: ((bal?.unsealedQty ?: 0) == 1)
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            touchedSkus = touchedSkus + item.id
+                                            val curVal = sealedInputs[item.id]?.toIntOrNull() ?: currentSealedAvail
+                                            val nextVal = (curVal - 1).coerceAtLeast(0)
+                                            sealedInputs = sealedInputs + (item.id to nextVal.toString())
+                                        },
+                                        modifier = Modifier.width(46.dp)
+                                    ) {
+                                        Text("−", fontWeight = FontWeight.Black)
+                                    }
                                     OutlinedTextField(
                                         value = sealedInputs[item.id].orEmpty(),
                                         onValueChange = { raw ->
                                             val clean = raw.filter { it.isDigit() }
+                                            touchedSkus = touchedSkus + item.id
                                             sealedInputs = sealedInputs + (item.id to clean)
                                         },
-                                        label = { Text("Sealed Left") },
+                                        label = { Text("Sealed ($currentSealedAvail)") },
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
                                     )
-                                    val unsealedOn = unsealedInputs[item.id] == true
                                     OutlinedButton(
-                                        onClick = { unsealedInputs = unsealedInputs + (item.id to !unsealedOn) }
+                                        onClick = {
+                                            touchedSkus = touchedSkus + item.id
+                                            val curVal = sealedInputs[item.id]?.toIntOrNull() ?: currentSealedAvail
+                                            val maxAllowed = bal?.totalPackets ?: (currentSealedAvail + 10)
+                                            val nextVal = (curVal + 1).coerceAtMost(maxAllowed)
+                                            sealedInputs = sealedInputs + (item.id to nextVal.toString())
+                                        },
+                                        modifier = Modifier.width(46.dp)
                                     ) {
-                                        Text(if (unsealedOn) "Unsealed: YES" else "Unsealed: NO", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                        Text("+", fontWeight = FontWeight.Black)
                                     }
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        touchedSkus = touchedSkus + item.id
+                                        unsealedInputs = unsealedInputs + (item.id to !unsealedOn)
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (unsealedOn) "Unsealed Open: YES (1)" else "Unsealed Open: NO (0)", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                 }
                             } else {
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -2830,6 +2586,7 @@ private fun KitchenDailyClosingV2Dialog(
                                         value = weightInputs[item.id].orEmpty(),
                                         onValueChange = { raw ->
                                             val clean = raw.filter { it.isDigit() || it == '.' }
+                                            touchedSkus = touchedSkus + item.id
                                             weightInputs = weightInputs + (item.id to clean)
                                         },
                                         label = { Text("Remaining (${item.unitLabel})") },

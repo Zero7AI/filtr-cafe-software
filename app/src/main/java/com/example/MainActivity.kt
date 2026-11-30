@@ -1259,6 +1259,7 @@ class MainActivity : ComponentActivity() {
                                     val alertRulesMap by viewModel.kitchenAlertRules.collectAsStateWithLifecycle()
                                     val v2Balances by viewModel.kitchenV2Balances.collectAsStateWithLifecycle()
                                     val v2Closings by viewModel.kitchenV2Closings.collectAsStateWithLifecycle()
+                                    val v2StockIns by viewModel.kitchenV2StockIns.collectAsStateWithLifecycle()
                                     val v2AuditLog by viewModel.kitchenV2AuditLog.collectAsStateWithLifecycle()
 
                                     KitchenInventoryScreen(
@@ -1346,7 +1347,15 @@ class MainActivity : ComponentActivity() {
                                         },
                                         v2Balances = v2Balances,
                                         v2Closings = v2Closings,
+                                        v2StockIns = v2StockIns,
                                         v2AuditLog = v2AuditLog,
+                                        onRecordStockInBatchV2 = { itemsList, supplier, idemKey ->
+                                            viewModel.recordKitchenStockInBatchV2(
+                                                items = itemsList,
+                                                supplierName = supplier,
+                                                idempotencyKey = idemKey
+                                            )
+                                        },
                                         onRecordStockInV2 = { item, sealedRec, unsealedRec, weightRec, inputUnit, supplier, idemKey ->
                                             viewModel.recordKitchenStockInV2(
                                                 item = item,

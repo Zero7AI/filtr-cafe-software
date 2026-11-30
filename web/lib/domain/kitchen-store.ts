@@ -72,6 +72,7 @@ export interface KitchenV2StatePayload {
   balancesBySku: Record<string, KitchenBalanceRecord>;
   rows: KitchenV2DailyRow[];
   stockInTxs: KitchenStockInTx[];
+  stockInHistory: KitchenStockInTx[];
   closingRecords: KitchenClosingRecord[];
   auditLog: KitchenAuditEntry[];
   lowStockCount: number;
@@ -339,12 +340,32 @@ export async function loadKitchenV2StateServer(dateKeyRaw?: string): Promise<Kit
   }
   const availableDates = Array.from(dateSet).sort().reverse();
 
+  // Build full chronological Stock In ledger across recent dates
+  const historyMap = new Map<string, KitchenStockInTx>();
+  for (const sm of allStockInMeta) {
+    try {
+      const parsed = JSON.parse(sm.value) as KitchenStockInTx[];
+      if (!Array.isArray(parsed)) continue;
+      for (const tx of parsed) {
+        if (tx && tx.id && !historyMap.has(tx.id)) {
+          historyMap.set(tx.id, tx);
+        }
+      }
+    } catch {
+      // ignore malformed slice
+    }
+  }
+  const stockInHistory = Array.from(historyMap.values())
+    .sort((a, b) => b.timestamp - a.timestamp)
+    .slice(0, 200);
+
   return {
     dateKey,
     activeItems,
     balancesBySku,
     rows,
     stockInTxs: Array.isArray(stockInTxs) ? [...stockInTxs].sort((a, b) => b.timestamp - a.timestamp) : [],
+    stockInHistory,
     closingRecords: Array.isArray(closingRecords) ? closingRecords : [],
     auditLog: Array.isArray(auditLog) ? [...auditLog].sort((a, b) => b.timestamp - a.timestamp) : [],
     lowStockCount: rows.filter((r) => r.isLowStock).length,
@@ -755,4 +776,148 @@ export async function recordAdminCorrectionV2Server(params: {
 
   await syncSingleBalanceToMasterServer(item, corrected.nextBalance);
   return { ok: true, duplicate: false, balance: corrected.nextBalance, audit };
+}
+
+export async function recordStockInBatchV2Server(params: {
+  businessDate?: string;
+  idempotencyKey: string;
+  supplierName?: string;
+  staffName: string;
+  actorRole: 'STAFF' | 'ADMIN';
+  items: Array<{
+    skuId: string;
+    sealedReceived?: number;
+    unsealedReceived?: number;
+    weightReceived?: number;
+    inputUnit?: string;
+  }>;
+}): Promise<{
+  ok: boolean;
+  duplicate?: boolean;
+  error?: string;
+  status?: number;
+  savedCount?: number;
+  txs?: KitchenStockInTx[];
+  balancesBySku?: Record<string, KitchenBalanceRecord>;
+}> {
+  const cleanIdem = (params.idempotencyKey || '').trim();
+  if (!cleanIdem) {
+    return { ok: false, status: 400, error: 'idempotencyKey is required.' };
+  }
+  if (!Array.isArray(params.items) || params.items.length === 0) {
+    return { ok: false, status: 400, error: 'Select at least one SKU to add stock.' };
+  }
+
+  const dateKey = params.businessDate || getIstDateKey();
+  const [catalog, idemListRaw] = await Promise.all([
+    loadCatalogItemsServer(),
+    getSyncMetadataJson<IdempotencyRecord[]>(V2_IDEMPOTENCY_KEY, []),
+  ]);
+  const idemList = Array.isArray(idemListRaw) ? idemListRaw : [];
+  const balances = await loadAndBootstrapBalancesServer(catalog);
+
+  if (idemList.some((r) => r.key === cleanIdem)) {
+    return { ok: true, duplicate: true, savedCount: 0, txs: [], balancesBySku: balances };
+  }
+
+  const catalogMap = new Map(catalog.filter((c) => c.isActive).map((c) => [c.id, c]));
+  const nextBalances = { ...balances };
+  const newTxs: KitchenStockInTx[] = [];
+  const newAudits: KitchenAuditEntry[] = [];
+  const now = Date.now();
+
+  for (let idx = 0; idx < params.items.length; idx++) {
+    const line = params.items[idx];
+    const item = catalogMap.get(line.skuId);
+    if (!item) {
+      return { ok: false, status: 404, error: `Active SKU not found: ${line.skuId}` };
+    }
+    const current = nextBalances[item.id] || createEmptyBalance(item);
+    const applied = applyStockIn(current, {
+      sealedReceived: line.sealedReceived,
+      unsealedReceived: line.unsealedReceived,
+      weightReceived: line.weightReceived,
+      inputUnit: line.inputUnit,
+      actorName: params.staffName,
+      timestamp: now + idx,
+    });
+    if (applied.error) {
+      return { ok: false, status: 400, error: `${item.name}: ${applied.error}` };
+    }
+
+    const tx: KitchenStockInTx = {
+      id: `tx_${now}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+      idempotencyKey: `${cleanIdem}_${item.id}`,
+      skuId: item.id,
+      skuName: item.name,
+      businessDate: dateKey,
+      trackingType: current.trackingType,
+      sealedReceived: current.trackingType === 'PACKET' ? Number(line.sealedReceived || 0) : 0,
+      unsealedReceived:
+        current.trackingType === 'PACKET' && Number(line.unsealedReceived || 0) === 1 ? 1 : 0,
+      weightReceived: applied.addedWeight,
+      unitLabel: current.unitLabel,
+      supplierName: (params.supplierName || '').trim(),
+      staffName: params.staffName,
+      timestamp: now + idx,
+    };
+    const audit: KitchenAuditEntry = {
+      id: `aud_${now}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+      idempotencyKey: `aud_${cleanIdem}_${item.id}`,
+      skuId: item.id,
+      skuName: item.name,
+      businessDate: dateKey,
+      actionType: 'STOCK_IN',
+      previousBalance: current,
+      newBalance: applied.nextBalance,
+      deltaSummary:
+        current.trackingType === 'PACKET'
+          ? `+${tx.sealedReceived} sealed${tx.unsealedReceived ? ' + 1 unsealed' : ''}`
+          : `+${tx.weightReceived} ${tx.unitLabel}`,
+      reason: tx.supplierName ? `Supplier: ${tx.supplierName}` : 'Kitchen Stock In',
+      actorName: params.staffName,
+      actorRole: params.actorRole,
+      timestamp: now + idx,
+    };
+    nextBalances[item.id] = applied.nextBalance;
+    newTxs.push(tx);
+    newAudits.push(audit);
+  }
+
+  const [existingTxs, existingAudits] = await Promise.all([
+    getSyncMetadataJson<KitchenStockInTx[]>(stockInKeyForDate(dateKey), []),
+    getSyncMetadataJson<KitchenAuditEntry[]>(auditKeyForDate(dateKey), []),
+  ]);
+
+  const mergedTxs = [...newTxs.reverse(), ...(Array.isArray(existingTxs) ? existingTxs : [])];
+  const mergedAudits = [
+    ...newAudits.reverse(),
+    ...(Array.isArray(existingAudits) ? existingAudits : []),
+  ];
+  const nextIdem: IdempotencyRecord[] = [
+    {
+      key: cleanIdem,
+      actionType: 'STOCK_IN',
+      skuId: newTxs.map((t) => t.skuId).join(','),
+      businessDate: dateKey,
+      resultSummary: `Batch Stock In ${newTxs.length} SKU(s)`,
+      timestamp: now,
+    },
+    ...idemList.slice(0, 499),
+  ];
+
+  await Promise.all([
+    setSyncMetadata(V2_BALANCES_KEY, nextBalances),
+    setSyncMetadata(stockInKeyForDate(dateKey), mergedTxs),
+    setSyncMetadata(auditKeyForDate(dateKey), mergedAudits),
+    setSyncMetadata(V2_IDEMPOTENCY_KEY, nextIdem),
+  ]);
+
+  return {
+    ok: true,
+    duplicate: false,
+    savedCount: newTxs.length,
+    txs: newTxs,
+    balancesBySku: nextBalances,
+  };
 }

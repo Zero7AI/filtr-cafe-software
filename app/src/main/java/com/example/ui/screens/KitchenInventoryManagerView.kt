@@ -67,6 +67,7 @@ import com.example.domain.kitchen.KitchenCountingMode
 import com.example.domain.kitchen.KitchenInventoryCalculator
 import com.example.domain.kitchen.KitchenInventoryLedger
 import com.example.domain.kitchen.KitchenSection
+import com.example.domain.kitchen.KitchenStockInTxV2
 import com.example.domain.kitchen.KitchenStockStatus
 import com.example.domain.kitchen.KitchenTrackingType
 import com.example.ui.KitchenInventoryDashboardSummary
@@ -74,9 +75,7 @@ import com.example.ui.KitchenStockInEvent
 
 private enum class ManagerKitchenTab(val title: String) {
     OVERVIEW("Stock"),
-    COMPARISON("Ledger"),
-    REORDER("Reorder"),
-    HISTORY("History"),
+    HISTORY("Ledger"),
     CONFIGURE("Configure")
 }
 
@@ -120,6 +119,7 @@ fun KitchenInventoryManagerView(
     ) -> Unit = { _, _, _, _, _, _ -> },
     v2Balances: Map<String, KitchenBalanceV2> = emptyMap(),
     v2Closings: List<KitchenClosingRecordV2> = emptyList(),
+    v2StockIns: List<KitchenStockInTxV2> = emptyList(),
     v2AuditLog: List<KitchenAuditEntryV2> = emptyList(),
     onRecordAdminCorrectionV2: (
         item: KitchenInventoryItemEntity,
@@ -152,8 +152,8 @@ fun KitchenInventoryManagerView(
         ) {
             ManagerKitchenTab.entries.forEach { tab ->
                 val selected = tab == selectedTab
-                val badge = if (tab == ManagerKitchenTab.REORDER && summary.reorderList.isNotEmpty()) {
-                    " (${summary.reorderList.size})"
+                val badge = if (tab == ManagerKitchenTab.HISTORY && v2StockIns.isNotEmpty()) {
+                    " (${v2StockIns.size})"
                 } else ""
                 Surface(
                     color = if (selected) KitchenInk else Color(0xFFF1F5F9),
@@ -188,29 +188,8 @@ fun KitchenInventoryManagerView(
                     quickFilter = stockQuickFilter,
                     onQuickFilterChanged = { stockQuickFilter = it },
                     onOpenStockIn = onOpenStockIn,
-                    onOpenLedger = { selectedTab = ManagerKitchenTab.COMPARISON },
                     v2Balances = v2Balances,
                     onOpenCorrection = { correctingItem = it }
-                )
-            }
-
-            ManagerKitchenTab.COMPARISON -> {
-                ManagerComparisonContent(
-                    summary = summary,
-                    searchQuery = searchQuery,
-                    onSearchChanged = { searchQuery = it },
-                    sectionFilter = sectionFilter,
-                    onSectionFilterChanged = { sectionFilter = it },
-                    onOpenStockIn = onOpenStockIn,
-                    onOpenInternalUsage = onOpenInternalUsage,
-                    onEditAlertRule = { alertRuleItem = it }
-                )
-            }
-
-            ManagerKitchenTab.REORDER -> {
-                ManagerReorderContent(
-                    summary = summary,
-                    onEditAlertRule = { alertRuleItem = it }
                 )
             }
 
@@ -224,6 +203,7 @@ fun KitchenInventoryManagerView(
                     onDeleteInternalEntry = onDeleteInternalEntry,
                     onSelectShift = { inspectingShift = it },
                     v2Closings = v2Closings,
+                    v2StockIns = v2StockIns,
                     v2AuditLog = v2AuditLog
                 )
             }
@@ -378,37 +358,56 @@ private fun ManagerSimpleStockContent(
         val isLowOrOut: Boolean
     )
 
-    val zoneRows = remember(summary.varianceRows, sectionFilter) {
+    val zoneRows = remember(summary.varianceRows, v2Balances, sectionFilter) {
         summary.varianceRows
             .filter { sectionFilter == "ALL" || it.item.sectionId == sectionFilter }
             .map { r ->
+                val v2 = v2Balances[r.item.id]
                 val mode = KitchenCountingMode.fromId(r.item.countingMode)
-                val qty = r.presentStockQty ?: r.openingQty ?: 0.0
-                val sealed: Int
-                val openedCnt: Int
-                val openedRem: Double
-                if (mode.usesSealedOpened && r.closingQty != null && r.closingSealedQty != null) {
-                    sealed = r.closingSealedQty.coerceAtLeast(0)
-                    openedCnt = r.closingOpenedQty ?: 0
-                    openedRem = (r.closingOpenedRemainingQty ?: 0.0).coerceAtLeast(0.0)
+                if (v2 != null) {
+                    val isPacket = v2.trackingType == KitchenTrackingType.PACKET
+                    val total = if (isPacket) {
+                        (v2.sealedQty + v2.unsealedQty) * (if (r.item.packSize > 0.0) r.item.packSize else 1.0)
+                    } else {
+                        v2.weightQty
+                    }
+                    AdminSimpleRow(
+                        row = r,
+                        usesPacks = isPacket,
+                        totalQty = total,
+                        sealedCount = v2.sealedQty,
+                        openedCount = v2.unsealedQty,
+                        openedRemaining = if (v2.unsealedQty == 1) 1.0 else 0.0,
+                        isLowOrOut = KitchenInventoryLedger.isLowStock(r.item, v2)
+                    )
                 } else {
-                    val dec = KitchenInventoryCalculator.decomposeUsableToSealedOpened(r.item, qty)
-                    sealed = dec.first
-                    openedCnt = dec.second
-                    openedRem = dec.third
+                    val qty = r.presentStockQty ?: r.openingQty ?: 0.0
+                    val sealed: Int
+                    val openedCnt: Int
+                    val openedRem: Double
+                    if (mode.usesSealedOpened && r.closingQty != null && r.closingSealedQty != null) {
+                        sealed = r.closingSealedQty.coerceAtLeast(0)
+                        openedCnt = r.closingOpenedQty ?: 0
+                        openedRem = (r.closingOpenedRemainingQty ?: 0.0).coerceAtLeast(0.0)
+                    } else {
+                        val dec = KitchenInventoryCalculator.decomposeUsableToSealedOpened(r.item, qty)
+                        sealed = dec.first
+                        openedCnt = dec.second
+                        openedRem = dec.third
+                    }
+                    val isLow = r.latestStatus == KitchenStockStatus.RED ||
+                        r.latestStatus == KitchenStockStatus.ORANGE ||
+                        qty <= 0.01
+                    AdminSimpleRow(
+                        row = r,
+                        usesPacks = mode.usesSealedOpened,
+                        totalQty = qty,
+                        sealedCount = sealed,
+                        openedCount = openedCnt,
+                        openedRemaining = openedRem,
+                        isLowOrOut = isLow
+                    )
                 }
-                val isLow = r.latestStatus == KitchenStockStatus.RED ||
-                    r.latestStatus == KitchenStockStatus.ORANGE ||
-                    qty <= 0.01
-                AdminSimpleRow(
-                    row = r,
-                    usesPacks = mode.usesSealedOpened,
-                    totalQty = qty,
-                    sealedCount = sealed,
-                    openedCount = openedCnt,
-                    openedRemaining = openedRem,
-                    isLowOrOut = isLow
-                )
             }
             .sortedWith(
                 compareBy<AdminSimpleRow>(
@@ -483,27 +482,15 @@ private fun ManagerSimpleStockContent(
         }
 
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Button(
+                onClick = { onOpenStockIn(null) },
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = KitchenGreen),
+                modifier = Modifier.fillMaxWidth().height(42.dp)
             ) {
-                Button(
-                    onClick = { onOpenStockIn(null) },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = KitchenGreen),
-                    modifier = Modifier.weight(1f).height(42.dp)
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("+ Stock IN", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                }
-                OutlinedButton(
-                    onClick = onOpenLedger,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.height(42.dp)
-                ) {
-                    Text("Detailed Ledger", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = KitchenInk)
-                }
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("+ Stock IN (Add Stock)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
             }
         }
 
@@ -588,10 +575,34 @@ private fun ManagerSimpleStockContent(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = openText,
+                            text = if (entry.usesPacks) {
+                                if (entry.openedCount > 0) {
+                                    "1 Unsealed Open • Available: ${entry.sealedCount + entry.openedCount} pkts"
+                                } else {
+                                    "0 Unsealed • Available: ${entry.sealedCount} pkts"
+                                }
+                            } else {
+                                openText
+                            },
                             fontSize = 12.sp,
                             color = KitchenMuted
                         )
+                        val posUsed = entry.row.posExpectedUsed ?: 0.0
+                        if (posUsed > 0.01) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Surface(
+                                color = Color(0xFFEFF6FF),
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = "POS Est. Used Today: ${KitchenInventoryCalculator.formatHumanUnitQty(posUsed, item.unitLabel)}",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = KitchenSky,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
                     }
 
                     Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1525,6 +1536,7 @@ private fun ManagerHistoryContent(
     onDeleteInternalEntry: (String) -> Unit = {},
     onSelectShift: (KitchenInventoryShiftEntity) -> Unit,
     v2Closings: List<KitchenClosingRecordV2> = emptyList(),
+    v2StockIns: List<KitchenStockInTxV2> = emptyList(),
     v2AuditLog: List<KitchenAuditEntryV2> = emptyList()
 ) {
     LazyColumn(
@@ -1532,6 +1544,38 @@ private fun ManagerHistoryContent(
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (v2StockIns.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Stock In Ledger (${v2StockIns.size} Deliveries)",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = KitchenInk
+                )
+            }
+            items(v2StockIns, key = { it.id }) { tx ->
+                Surface(
+                    color = Color.White,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, KitchenGreen.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "${tx.skuName} • " + if (tx.trackingType == KitchenTrackingType.PACKET) "+${tx.sealedReceived} sealed" else "+${tx.weightReceived} ${tx.unitLabel}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KitchenGreen
+                        )
+                        Text(
+                            text = "${tx.businessDate} • ${formatKitchenTime(tx.timestamp)} • ${tx.staffName}" + if (tx.supplierName.isNotBlank()) " • ${tx.supplierName}" else "",
+                            fontSize = 10.sp,
+                            color = KitchenMuted
+                        )
+                    }
+                }
+            }
+        }
         if (v2AuditLog.isNotEmpty()) {
             item {
                 Text(

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getIstDateKey } from '@/lib/domain/ist';
 import {
   loadKitchenV2StateServer,
+  recordStockInBatchV2Server,
   recordStockInV2Server,
   submitDailyClosingV2Server,
 } from '@/lib/domain/kitchen-store';
@@ -75,6 +76,42 @@ export async function POST(request: NextRequest) {
 
     const actorName =
       String(body?.staffName || '').trim() || auth.session.operatorName || 'Kitchen Staff';
+
+    if (action === 'recordStockInBatch') {
+      const items = Array.isArray(body?.items) ? body.items : [];
+      const result = await recordStockInBatchV2Server({
+        businessDate: body?.businessDate ? String(body.businessDate).trim() : undefined,
+        idempotencyKey: String(body?.idempotencyKey || '').trim(),
+        supplierName: body?.supplierName ? String(body.supplierName).trim() : '',
+        staffName: actorName,
+        actorRole: auth.session.role,
+        items: items.map((entry: Record<string, unknown>) => ({
+          skuId: String(entry?.skuId || '').trim(),
+          sealedReceived:
+            entry?.sealedReceived !== undefined ? Number(entry.sealedReceived) : undefined,
+          unsealedReceived:
+            entry?.unsealedReceived !== undefined ? Number(entry.unsealedReceived) : undefined,
+          weightReceived:
+            entry?.weightReceived !== undefined ? Number(entry.weightReceived) : undefined,
+          inputUnit: entry?.inputUnit ? String(entry.inputUnit).trim() : undefined,
+        })),
+      });
+
+      if (!result.ok) {
+        return NextResponse.json(
+          { error: result.error || 'Batch Stock In failed' },
+          { status: result.status || 400 }
+        );
+      }
+
+      return NextResponse.json({
+        success: true,
+        duplicate: Boolean(result.duplicate),
+        savedCount: result.savedCount || 0,
+        txs: result.txs || [],
+        balancesBySku: result.balancesBySku || {},
+      });
+    }
 
     if (action === 'recordStockIn') {
       const result = await recordStockInV2Server({

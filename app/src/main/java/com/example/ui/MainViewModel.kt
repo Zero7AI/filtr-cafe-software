@@ -59,9 +59,11 @@ import com.example.domain.kitchen.KitchenBalanceV2
 import com.example.domain.kitchen.KitchenClosingRecordV2
 import com.example.domain.kitchen.KitchenClosingStatus
 import com.example.domain.kitchen.KitchenInventoryLedger
+import com.example.domain.kitchen.KitchenStockInTxV2
 import com.example.domain.kitchen.KitchenTrackingType
 import com.example.domain.kitchen.KitchenV2Engine
 import com.example.domain.kitchen.KitchenV2JsonCodec
+import com.example.domain.kitchen.StockInBatchItemV2
 import com.example.util.InventoryNotificationHelper
 import com.example.domain.inventory.IngredientPriceSummary
 import com.example.domain.inventory.InventoryUsageCalculator
@@ -762,6 +764,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val kitchenV2Balances: StateFlow<Map<String, KitchenBalanceV2>> = _kitchenV2Balances.asStateFlow()
     private val _kitchenV2Closings = MutableStateFlow<List<KitchenClosingRecordV2>>(emptyList())
     val kitchenV2Closings: StateFlow<List<KitchenClosingRecordV2>> = _kitchenV2Closings.asStateFlow()
+    private val _kitchenV2StockIns = MutableStateFlow<List<KitchenStockInTxV2>>(emptyList())
+    val kitchenV2StockIns: StateFlow<List<KitchenStockInTxV2>> = _kitchenV2StockIns.asStateFlow()
     private val _kitchenV2AuditLog = MutableStateFlow<List<KitchenAuditEntryV2>>(emptyList())
     val kitchenV2AuditLog: StateFlow<List<KitchenAuditEntryV2>> = _kitchenV2AuditLog.asStateFlow()
 
@@ -811,6 +815,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         _kitchenV2Balances.value = kitchenV2Engine.balances.toMap()
+        _kitchenV2StockIns.value = kitchenV2Engine.stockInTxs.sortedByDescending { it.timestamp }
         _kitchenV2Closings.value = kitchenV2Engine.closingRecords.toList()
         _kitchenV2AuditLog.value = kitchenV2Engine.auditLog.toList()
     }
@@ -838,6 +843,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .apply()
 
         _kitchenV2Balances.value = kitchenV2Engine.balances.toMap()
+        _kitchenV2StockIns.value = kitchenV2Engine.stockInTxs.sortedByDescending { it.timestamp }
         _kitchenV2Closings.value = kitchenV2Engine.closingRecords.toList()
         _kitchenV2AuditLog.value = kitchenV2Engine.auditLog.toList()
 
@@ -2034,6 +2040,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         refreshDateKeyIfNeeded()
         _uiState.update { it.copy(currentTab = tab) }
+        if (tab == FiltrTab.KITCHEN_INVENTORY) {
+            _kitchenRoute.value = if (_uiState.value.currentRole == "ADMIN") {
+                KitchenInventoryViewRoute.ManagerHub
+            } else {
+                KitchenInventoryViewRoute.Dashboard
+            }
+            hydrateKitchenV2FromPrefs(_activeDateKey.value)
+            refreshKitchenInventory()
+        }
     }
 
     fun setSelectedCategory(category: String) {
@@ -5054,6 +5069,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             currentRole = "STAFF"
                         ).resetRestrictedStateForRole("STAFF")
                     }
+                    _kitchenRoute.value = KitchenInventoryViewRoute.Dashboard
                     onResult(false, "Device access has been revoked by Owner")
                     return@launch
                 }
@@ -5078,6 +5094,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     if (finalStatus != "ACTIVE") next.resetRestrictedStateForRole("STAFF") else next
                 }
+                _kitchenRoute.value = if (finalStatus == "ACTIVE") {
+                    KitchenInventoryViewRoute.ManagerHub
+                } else {
+                    KitchenInventoryViewRoute.Dashboard
+                }
                 onResult(true, if (finalStatus == "ACTIVE") "Elevated to Admin Mode" else "Pending Owner approval")
             } catch (e: Exception) {
                 Log.w(TAG, "Admin elevation failed: ${e.message}")
@@ -5098,6 +5119,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 snackbarMessage = "Locked to Staff Mode"
             ).resetRestrictedStateForRole("STAFF")
         }
+        _kitchenRoute.value = KitchenInventoryViewRoute.Dashboard
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 SupabaseService.getInstance().syncDeviceHeartbeat(
@@ -5136,6 +5158,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 snackbarMessage = "Device signed out"
             ).resetRestrictedStateForRole("STAFF")
         }
+        _kitchenRoute.value = KitchenInventoryViewRoute.Dashboard
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 if (prevRole == "STAFF" && AttendanceCalculator.isRealStaffName(prevStaffName)) {
@@ -5552,6 +5575,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (!cloudAud.isNullOrBlank()) putString("kitchen_inv_v2_audit_$key", cloudAud)
             }.apply()
             hydrateKitchenV2FromPrefs(key)
+        }
+    }
+
+    fun recordKitchenStockInBatchV2(
+        items: List<StockInBatchItemV2>,
+        supplierName: String,
+        idempotencyKey: String
+    ) {
+        if (!ensureAppAllowed()) return
+        if (items.isEmpty()) return
+        refreshDateKeyIfNeeded()
+        val dateKey = _activeDateKey.value
+        val operator = _uiState.value.operatorName.ifBlank { _uiState.value.currentRole }
+        val role = if (_uiState.value.currentRole.equals("ADMIN", ignoreCase = true) || _uiState.value.currentRole.equals("MANAGER", ignoreCase = true)) "ADMIN" else "STAFF"
+        viewModelScope.launch(Dispatchers.IO) {
+            if (kitchenV2Engine.balances.isEmpty()) hydrateKitchenV2FromPrefs(dateKey)
+            var saved = 0
+            items.forEachIndexed { idx, entry ->
+                val isPacket = KitchenInventoryLedger.getTrackingType(entry.item.countingMode) == KitchenTrackingType.PACKET
+                val outcome = kitchenV2Engine.recordStockIn(
+                    item = entry.item,
+                    businessDate = dateKey,
+                    idempotencyKey = "${idempotencyKey}_${entry.item.id}",
+                    sealedReceived = if (isPacket) entry.sealedReceived else 0,
+                    unsealedReceived = 0,
+                    weightReceived = if (!isPacket) entry.weightReceived else 0.0,
+                    inputUnit = entry.inputUnit.ifBlank { entry.item.unitLabel },
+                    supplierName = supplierName,
+                    actorName = operator,
+                    actorRole = role,
+                    timestamp = System.currentTimeMillis() + idx
+                )
+                if (!outcome.ok) {
+                    _uiState.update { it.copy(snackbarMessage = "${entry.item.name}: ${outcome.error}") }
+                    return@launch
+                }
+                saved++
+            }
+            persistAndSyncKitchenV2(dateKey)
+            _uiState.update {
+                it.copy(snackbarMessage = "Stock In saved for $saved item(s). Balances updated.")
+            }
         }
     }
 

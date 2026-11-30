@@ -122,6 +122,13 @@ data class DailyClosingV2Submission(
     val closingWeight: Double = 0.0
 )
 
+data class StockInBatchItemV2(
+    val item: KitchenInventoryItemEntity,
+    val sealedReceived: Int = 0,
+    val weightReceived: Double = 0.0,
+    val inputUnit: String = ""
+)
+
 /**
  * Deterministic domain rules for FILTR Coffee Kitchen Inventory V2.
  * Mirrors web/lib/domain/kitchen-ledger.ts across Web and Android.

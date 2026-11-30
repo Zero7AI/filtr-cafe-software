@@ -3,6 +3,7 @@ import { requireAdmin } from '@/lib/admin-auth';
 import {
   loadKitchenV2StateServer,
   recordAdminCorrectionV2Server,
+  recordStockInBatchV2Server,
   recordStockInV2Server,
   submitDailyClosingV2Server,
 } from '@/lib/domain/kitchen-store';
@@ -1112,6 +1113,39 @@ export async function POST(request: NextRequest) {
         createdCount: result.created.length,
         createdNames: result.created.map((c) => c.name),
         skipped: result.skipped,
+      });
+    }
+
+    if (action === 'recordStockInBatchV2') {
+      const items = Array.isArray(body?.items) ? body.items : [];
+      const result = await recordStockInBatchV2Server({
+        businessDate: body?.businessDate ? String(body.businessDate).trim() : undefined,
+        idempotencyKey: String(body?.idempotencyKey || '').trim(),
+        supplierName: body?.supplierName ? String(body.supplierName).trim() : '',
+        staffName: String(body?.staffName || auth.session.operatorName || 'Admin').trim(),
+        actorRole: 'ADMIN',
+        items: items.map((entry: Record<string, unknown>) => ({
+          skuId: String(entry?.skuId || '').trim(),
+          sealedReceived:
+            entry?.sealedReceived !== undefined ? Number(entry.sealedReceived) : undefined,
+          unsealedReceived:
+            entry?.unsealedReceived !== undefined ? Number(entry.unsealedReceived) : undefined,
+          weightReceived:
+            entry?.weightReceived !== undefined ? Number(entry.weightReceived) : undefined,
+          inputUnit: entry?.inputUnit ? String(entry.inputUnit).trim() : undefined,
+        })),
+      });
+      if (!result.ok) {
+        return NextResponse.json(
+          { error: result.error || 'Batch Stock In failed' },
+          { status: result.status || 400 }
+        );
+      }
+      return NextResponse.json({
+        success: true,
+        duplicate: Boolean(result.duplicate),
+        savedCount: result.savedCount || 0,
+        txs: result.txs || [],
       });
     }
 

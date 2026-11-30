@@ -14,7 +14,6 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import type {
-  KitchenBalanceRecord,
   KitchenClosingRecord,
   KitchenInventoryItem,
   KitchenStockInTx,
@@ -23,20 +22,39 @@ import type {
 interface StaffRow {
   item: KitchenInventoryItem;
   trackingType: 'PACKET' | 'WEIGHT';
-  currentBalance: KitchenBalanceRecord;
+  currentBalance: {
+    skuId: string;
+    trackingType: 'PACKET' | 'WEIGHT';
+    sealedQty: number;
+    unsealedQty: 0 | 1;
+    weightQty: number;
+    unitLabel: string;
+    lastUpdatedAt: number;
+    lastUpdatedBy: string;
+  };
   display: {
     typeLabel: 'Packet' | 'Weight';
     sealedLabel: string;
     unsealedLabel: string;
     availableLabel: string;
   };
-  openingBalance: KitchenBalanceRecord;
+  openingBalance: {
+    sealedQty: number;
+    unsealedQty: 0 | 1;
+    weightQty: number;
+  };
   received: { sealed: number; unsealed: number; weight: number };
   availableBeforeClosing: { sealed: number; unsealed: 0 | 1; weight: number };
   closingRecord: KitchenClosingRecord | null;
   isLowStock: boolean;
   lastUpdatedAt: number;
   lastUpdatedBy: string;
+}
+
+interface StockInDraftItem {
+  sealed: number;
+  weight: string;
+  inputUnit: string;
 }
 
 interface ClosingDraftInput {
@@ -92,18 +110,14 @@ export default function StaffKitchenPage() {
   const [loading, setLoading] = useState(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Stock In form state
+  // POS-style Batch Stock In state (full sealed packets or weight directly on SKU cards)
   const [stockInSearch, setStockInSearch] = useState('');
-  const [selectedSkuId, setSelectedSkuId] = useState('');
-  const [sealedAdded, setSealedAdded] = useState('1');
-  const [unsealedAdded, setUnsealedAdded] = useState<boolean>(false);
-  const [weightAdded, setWeightAdded] = useState('');
-  const [weightInputUnit, setWeightInputUnit] = useState('g');
+  const [stockInDrafts, setStockInDrafts] = useState<Record<string, StockInDraftItem>>({});
   const [supplierNote, setSupplierNote] = useState('');
-  const [stockInIdemKey, setStockInIdemKey] = useState(() => makeIdempotencyKey('si'));
+  const [stockInIdemKey, setStockInIdemKey] = useState(() => makeIdempotencyKey('si_batch'));
   const [submittingStockIn, setSubmittingStockIn] = useState(false);
 
-  // Daily Closing form state
+  // Daily Closing state (sealed +/- stepper starting from available + YES/NO unsealed or weight)
   const [closingSearch, setClosingSearch] = useState('');
   const [closingInputs, setClosingInputs] = useState<Record<string, ClosingDraftInput>>({});
   const [closingIdemKey, setClosingIdemKey] = useState(() => makeIdempotencyKey('dc'));
@@ -131,7 +145,7 @@ export default function StaffKitchenPage() {
       setRows(incomingRows);
       setStockInTxs(d.stockInTxs || []);
 
-      // Seed closingInputs from saved DRAFT/FINAL without overwriting unsaved edits
+      // Carry forward unsealed & saved closing states cleanly into Closing inputs
       setClosingInputs((prev) => {
         const next: Record<string, ClosingDraftInput> = { ...prev };
         for (const r of incomingRows) {
@@ -153,7 +167,7 @@ export default function StaffKitchenPage() {
           } else if (!existing) {
             next[r.item.id] = {
               sealed: '',
-              hasUnsealed: false,
+              hasUnsealed: r.availableBeforeClosing.unsealed === 1,
               weight: '',
               touched: false,
             };
@@ -224,11 +238,6 @@ export default function StaffKitchenPage() {
     setRows([]);
   };
 
-  const selectedRow = useMemo(
-    () => rows.find((r) => r.item.id === selectedSkuId) || null,
-    [rows, selectedSkuId]
-  );
-
   const filteredStockInRows = useMemo(() => {
     const q = stockInSearch.trim().toLowerCase();
     if (!q) return rows;
@@ -249,47 +258,98 @@ export default function StaffKitchenPage() {
     );
   }, [rows, closingSearch]);
 
-  const handleSubmitStockIn = async () => {
-    if (!selectedRow || submittingStockIn) return;
-    setBanner(null);
-
-    const payload: Record<string, unknown> = {
-      action: 'recordStockIn',
-      skuId: selectedRow.item.id,
-      businessDate: dateKey,
-      idempotencyKey: stockInIdemKey,
-      supplierName: supplierNote.trim(),
-      staffName: operatorName,
-    };
-
-    if (selectedRow.trackingType === 'PACKET') {
-      const sealedNum = Math.floor(Number(sealedAdded || 0));
-      if (!Number.isFinite(sealedNum) || sealedNum < 0) {
-        setBanner({ type: 'error', text: 'Sealed packets must be 0 or higher.' });
-        return;
+  // Selected items in POS-style Stock In grid
+  const pendingStockInItems = useMemo(() => {
+    const list: Array<{
+      skuId: string;
+      name: string;
+      sealedReceived?: number;
+      weightReceived?: number;
+      inputUnit?: string;
+    }> = [];
+    for (const r of rows) {
+      const draft = stockInDrafts[r.item.id];
+      if (!draft) continue;
+      if (r.trackingType === 'PACKET') {
+        if (draft.sealed > 0) {
+          list.push({
+            skuId: r.item.id,
+            name: r.item.name,
+            sealedReceived: draft.sealed,
+          });
+        }
+      } else {
+        const w = Number(draft.weight);
+        if (Number.isFinite(w) && w > 0) {
+          list.push({
+            skuId: r.item.id,
+            name: r.item.name,
+            weightReceived: w,
+            inputUnit: draft.inputUnit || r.item.unitLabel,
+          });
+        }
       }
-      if (sealedNum === 0 && !unsealedAdded) {
-        setBanner({ type: 'error', text: 'Enter at least 1 sealed or 1 unsealed packet received.' });
-        return;
-      }
-      payload.sealedReceived = sealedNum;
-      payload.unsealedReceived = unsealedAdded ? 1 : 0;
-    } else {
-      const weightNum = Number(weightAdded);
-      if (!Number.isFinite(weightNum) || weightNum <= 0) {
-        setBanner({ type: 'error', text: 'Weight received must be greater than 0.' });
-        return;
-      }
-      payload.weightReceived = weightNum;
-      payload.inputUnit = weightInputUnit;
     }
+    return list;
+  }, [rows, stockInDrafts]);
 
+  const adjustPacketStockIn = (r: StaffRow, delta: number) => {
+    setStockInIdemKey(makeIdempotencyKey('si_batch'));
+    setStockInDrafts((prev) => {
+      const cur = prev[r.item.id] || {
+        sealed: 0,
+        weight: '',
+        inputUnit: r.item.unitLabel || 'g',
+      };
+      const nextSealed = Math.max(0, cur.sealed + delta);
+      return {
+        ...prev,
+        [r.item.id]: { ...cur, sealed: nextSealed },
+      };
+    });
+  };
+
+  const setWeightStockInDraft = (r: StaffRow, weight: string, inputUnit?: string) => {
+    setStockInIdemKey(makeIdempotencyKey('si_batch'));
+    setStockInDrafts((prev) => {
+      const cur = prev[r.item.id] || {
+        sealed: 0,
+        weight: '',
+        inputUnit: r.item.unitLabel || 'g',
+      };
+      return {
+        ...prev,
+        [r.item.id]: {
+          ...cur,
+          weight,
+          inputUnit: inputUnit ?? cur.inputUnit,
+        },
+      };
+    });
+  };
+
+  const handleSubmitBatchStockIn = async () => {
+    if (submittingStockIn || pendingStockInItems.length === 0) return;
+    setBanner(null);
     setSubmittingStockIn(true);
     try {
       const res = await fetch('/api/staff/kitchen', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          action: 'recordStockInBatch',
+          businessDate: dateKey,
+          idempotencyKey: stockInIdemKey,
+          supplierName: supplierNote.trim(),
+          staffName: operatorName,
+          items: pendingStockInItems.map((i) => ({
+            skuId: i.skuId,
+            sealedReceived: i.sealedReceived,
+            unsealedReceived: 0,
+            weightReceived: i.weightReceived,
+            inputUnit: i.inputUnit,
+          })),
+        }),
       });
       const d = await res.json();
       if (!res.ok) {
@@ -297,27 +357,20 @@ export default function StaffKitchenPage() {
         return;
       }
 
-      const bal: KitchenBalanceRecord | undefined = d.balance;
-      const summary =
-        selectedRow.trackingType === 'PACKET' && bal
-          ? `${bal.sealedQty} sealed + ${bal.unsealedQty} unsealed (${bal.sealedQty + bal.unsealedQty} total)`
-          : bal
-            ? `${bal.weightQty} ${bal.unitLabel}`
-            : 'Updated';
-
-      // Reset inputs only AFTER confirmed save + assign fresh key for next entry
-      setSealedAdded('1');
-      setUnsealedAdded(false);
-      setWeightAdded('');
+      const count = pendingStockInItems.length;
+      setStockInDrafts({});
       setSupplierNote('');
-      setStockInIdemKey(makeIdempotencyKey('si'));
+      setStockInIdemKey(makeIdempotencyKey('si_batch'));
       setBanner({
         type: 'success',
-        text: `Stock In saved for ${selectedRow.item.name}. New Balance: ${summary}`,
+        text: `Stock In saved for ${count} SKU${count === 1 ? '' : 's'}. Balances updated automatically.`,
       });
       await loadStaffData();
     } catch {
-      setBanner({ type: 'error', text: 'Network error — tap Submit again safely (no duplicate will be added).' });
+      setBanner({
+        type: 'error',
+        text: 'Network error — tap Submit again safely (no duplicate will be added).',
+      });
     } finally {
       setSubmittingStockIn(false);
     }
@@ -340,8 +393,8 @@ export default function StaffKitchenPage() {
 
       if (r.trackingType === 'PACKET') {
         const hasSealedText = entry.sealed.trim() !== '';
-        if (!hasSealedText && !entry.hasUnsealed && !entry.touched) continue;
-        const sealedVal = hasSealedText ? Number(entry.sealed) : 0;
+        if (!hasSealedText && !entry.touched) continue;
+        const sealedVal = hasSealedText ? Number(entry.sealed) : r.availableBeforeClosing.sealed;
         if (!Number.isFinite(sealedVal) || sealedVal < 0 || !Number.isInteger(sealedVal)) {
           errorsBySku[r.item.id] = 'Sealed count must be a whole number (0 or more).';
           continue;
@@ -379,14 +432,37 @@ export default function StaffKitchenPage() {
     };
   }, [rows, closingInputs]);
 
+  const stepClosingSealed = (r: StaffRow, delta: number) => {
+    setClosingIdemKey(makeIdempotencyKey('dc'));
+    setClosingInputs((prev) => {
+      const existing = prev[r.item.id];
+      const base =
+        existing && existing.sealed.trim() !== ''
+          ? Math.floor(Number(existing.sealed))
+          : r.availableBeforeClosing.sealed;
+      const maxSealed =
+        r.availableBeforeClosing.sealed + r.availableBeforeClosing.unsealed;
+      const nextVal = Math.max(0, Math.min(maxSealed, base + delta));
+      return {
+        ...prev,
+        [r.item.id]: {
+          sealed: String(nextVal),
+          hasUnsealed: existing?.hasUnsealed ?? r.availableBeforeClosing.unsealed === 1,
+          weight: existing?.weight || '',
+          touched: true,
+        },
+      };
+    });
+  };
+
   const handleSaveClosing = async (mode: 'DRAFT' | 'FINAL') => {
     if (submittingClosing) return;
     if (closingValidation.hasErrors) {
-      setBanner({ type: 'error', text: 'Fix the highlighted validation errors before saving.' });
+      setBanner({ type: 'error', text: 'Fix highlighted errors before saving.' });
       return;
     }
     if (closingValidation.validItems.length === 0) {
-      setBanner({ type: 'error', text: 'Enter remaining count or weight for at least one SKU.' });
+      setBanner({ type: 'error', text: 'Adjust or enter remaining stock for at least one SKU.' });
       return;
     }
 
@@ -424,7 +500,7 @@ export default function StaffKitchenPage() {
         text:
           mode === 'DRAFT'
             ? `Saved draft progress for ${d.savedCount} SKU(s).`
-            : `Daily Closing finalized for ${d.savedCount} SKU(s). Opening balance carried forward.`,
+            : `Daily Closing finalized for ${d.savedCount} SKU(s). Carry-forward updated across Stock In & tomorrow.`,
       });
       await loadStaffData();
       if (mode === 'FINAL') setView('HOME');
@@ -515,10 +591,10 @@ export default function StaffKitchenPage() {
   }
 
   return (
-    <div className="min-h-screen bg-neutral-950 text-white pb-28">
+    <div className="min-h-screen bg-neutral-950 text-white pb-36">
       {/* Top Bar */}
       <header className="sticky top-0 z-20 border-b border-neutral-800 bg-neutral-950/95 backdrop-blur px-4 py-3">
-        <div className="max-w-xl mx-auto flex items-center justify-between gap-3">
+        <div className="max-w-3xl mx-auto flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             {view !== 'HOME' && (
               <button
@@ -538,7 +614,7 @@ export default function StaffKitchenPage() {
                 {view === 'HOME'
                   ? 'FILTR Kitchen Staff'
                   : view === 'STOCK_IN'
-                    ? 'Stock In (Receiving)'
+                    ? 'Stock In (Tap + / - per SKU)'
                     : 'Daily Closing Count'}
               </p>
               <p className="text-[11px] text-neutral-400 truncate">
@@ -576,7 +652,7 @@ export default function StaffKitchenPage() {
         </div>
       </header>
 
-      <main className="max-w-xl mx-auto px-4 pt-4 space-y-4">
+      <main className="max-w-3xl mx-auto px-4 pt-4 space-y-4">
         {banner && (
           <div
             className={`rounded-2xl border p-3.5 text-sm font-medium flex items-start gap-2.5 ${
@@ -590,12 +666,12 @@ export default function StaffKitchenPage() {
           </div>
         )}
 
-        {/* HOME SCREEN: ONLY TWO BIG ACTION BUTTONS */}
+        {/* HOME SCREEN: ONLY TWO LARGE ACTIONS */}
         {view === 'HOME' && (
-          <div className="space-y-4 pt-2">
+          <div className="max-w-lg mx-auto space-y-4 pt-2">
             <div className="rounded-2xl border border-neutral-800 bg-neutral-900/70 p-4 flex items-center justify-between text-xs text-neutral-300">
-              <span>Active Kitchen SKUs: <strong className="text-white">{rows.length}</strong></span>
-              <span>Stock Ins Today: <strong className="text-emerald-400">{stockInTxs.length}</strong></span>
+              <span>SKUs: <strong className="text-white">{rows.length}</strong></span>
+              <span>Stock In Today: <strong className="text-emerald-400">{stockInTxs.length}</strong></span>
               <span>Closed: <strong className="text-amber-300">{finalizedCount}/{rows.length}</strong></span>
             </div>
 
@@ -603,18 +679,18 @@ export default function StaffKitchenPage() {
               type="button"
               onClick={() => {
                 setBanner(null);
-                setStockInIdemKey(makeIdempotencyKey('si'));
+                setStockInIdemKey(makeIdempotencyKey('si_batch'));
                 setView('STOCK_IN');
               }}
               className="w-full rounded-3xl border border-emerald-500/40 bg-gradient-to-br from-emerald-500/20 to-emerald-900/20 hover:from-emerald-500/30 p-6 text-left flex items-center justify-between gap-4 transition active:scale-[0.99]"
             >
               <div className="space-y-1">
                 <span className="text-xs font-bold uppercase tracking-wider text-emerald-300">
-                  Supplier Delivery
+                  Full Packets or Weight Received
                 </span>
                 <h2 className="text-2xl font-extrabold text-white">STOCK IN</h2>
                 <p className="text-xs text-neutral-300">
-                  Add received sealed packets or ingredient weight to live stock.
+                  POS-style SKU grid — tap + / − on delivered items and submit once.
                 </p>
               </div>
               <div className="h-14 w-14 rounded-2xl bg-emerald-500 text-neutral-950 flex items-center justify-center shrink-0">
@@ -637,7 +713,7 @@ export default function StaffKitchenPage() {
                 </span>
                 <h2 className="text-2xl font-extrabold text-white">DAILY CLOSING</h2>
                 <p className="text-xs text-neutral-300">
-                  Enter remaining sealed + unsealed counts or remaining weight.
+                  Enter remaining sealed + open packet (YES/NO) or weight remaining.
                 </p>
               </div>
               <div className="h-14 w-14 rounded-2xl bg-amber-400 text-neutral-950 flex items-center justify-center shrink-0">
@@ -647,7 +723,7 @@ export default function StaffKitchenPage() {
           </div>
         )}
 
-        {/* STOCK IN SCREEN */}
+        {/* POS-STYLE STOCK IN CARD GRID (Full Sealed Boxes/Packets OR Weight in g/kg/ml/L) */}
         {view === 'STOCK_IN' && (
           <div className="space-y-4">
             <div className="relative">
@@ -656,232 +732,151 @@ export default function StaffKitchenPage() {
                 type="text"
                 value={stockInSearch}
                 onChange={(e) => setStockInSearch(e.target.value)}
-                placeholder="Search SKU (Milk, Beans, Matcha, Syrup...)"
+                placeholder="Search SKU (Milk, French Fries, Matcha, Syrup...)"
                 className="w-full h-11 rounded-2xl border border-neutral-800 bg-neutral-900 pl-10 pr-3 text-sm text-white focus:outline-none focus:border-emerald-400"
               />
             </div>
 
-            {!selectedRow ? (
-              <div className="space-y-2">
-                {filteredStockInRows.map((r) => (
-                  <button
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {filteredStockInRows.map((r) => {
+                const draft = stockInDrafts[r.item.id] || {
+                  sealed: 0,
+                  weight: '',
+                  inputUnit: r.item.unitLabel || 'g',
+                };
+                const weightVal = Number(draft.weight || 0);
+                const isSelected =
+                  r.trackingType === 'PACKET' ? draft.sealed > 0 : weightVal > 0;
+                const baseAdded =
+                  r.trackingType === 'PACKET'
+                    ? draft.sealed
+                    : convertToBaseWeight(
+                        weightVal,
+                        draft.inputUnit,
+                        r.item.unitLabel
+                      );
+
+                return (
+                  <div
                     key={r.item.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedSkuId(r.item.id);
-                      setSealedAdded('1');
-                      setUnsealedAdded(false);
-                      setWeightAdded('');
-                      if (r.trackingType === 'WEIGHT') {
-                        setWeightInputUnit(r.item.unitLabel || 'g');
-                      }
-                      setStockInIdemKey(makeIdempotencyKey('si'));
-                      setBanner(null);
-                    }}
-                    className="w-full rounded-2xl border border-neutral-800 bg-neutral-900/90 hover:border-emerald-500/60 p-3.5 flex items-center justify-between gap-3 text-left"
+                    className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 transition ${
+                      isSelected
+                        ? 'border-emerald-500 bg-emerald-950/25'
+                        : 'border-neutral-800 bg-neutral-900'
+                    }`}
                   >
-                    <div className="min-w-0">
-                      <p className="font-semibold text-sm truncate">
-                        {r.item.iconEmoji} {r.item.name}
-                      </p>
-                      <p className="text-xs text-neutral-400 mt-0.5">
-                        Available: <span className="text-neutral-200 font-medium">{r.display.availableLabel}</span>
-                      </p>
-                    </div>
-                    <span className="rounded-lg bg-neutral-800 px-2.5 py-1 text-[11px] font-bold text-neutral-300 shrink-0">
-                      {r.display.typeLabel}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <div className="rounded-3xl border border-neutral-800 bg-neutral-900 p-5 space-y-5">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <span className="inline-block rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-bold text-emerald-300 mb-1">
-                      {selectedRow.display.typeLabel} Tracking
-                    </span>
-                    <h3 className="text-lg font-bold">
-                      {selectedRow.item.iconEmoji} {selectedRow.item.name}
-                    </h3>
-                    <p className="text-xs text-neutral-400 mt-0.5">
-                      Current Stock: <strong className="text-white">{selectedRow.display.availableLabel}</strong>
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedSkuId('')}
-                    className="text-xs font-semibold text-emerald-400 hover:underline shrink-0"
-                  >
-                    Change SKU
-                  </button>
-                </div>
-
-                {selectedRow.trackingType === 'PACKET' ? (
-                  <div className="space-y-4">
-                    <div>
-                      <label className="block text-xs font-semibold text-neutral-300 mb-2">
-                        Sealed Packets Received
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSealedAdded((prev) => String(Math.max(0, Math.floor(Number(prev || 0)) - 1)))
-                          }
-                          className="h-12 w-12 rounded-xl border border-neutral-700 bg-neutral-950 text-xl font-bold"
-                        >
-                          -
-                        </button>
-                        <input
-                          type="number"
-                          min={0}
-                          step={1}
-                          inputMode="numeric"
-                          value={sealedAdded}
-                          onChange={(e) => {
-                            setSealedAdded(e.target.value);
-                            setStockInIdemKey(makeIdempotencyKey('si'));
-                          }}
-                          className="flex-1 h-12 rounded-xl border border-neutral-700 bg-neutral-950 text-center text-lg font-bold text-white focus:outline-none focus:border-emerald-400"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setSealedAdded((prev) => String(Math.max(0, Math.floor(Number(prev || 0)) + 1)))
-                          }
-                          className="h-12 w-12 rounded-xl border border-neutral-700 bg-neutral-950 text-xl font-bold"
-                        >
-                          +
-                        </button>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-bold text-sm truncate">
+                          {r.item.iconEmoji} {r.item.name}
+                        </p>
+                        <p className="text-[11px] text-neutral-400 mt-0.5">
+                          Current:{' '}
+                          <strong className="text-neutral-100">
+                            {r.trackingType === 'PACKET'
+                              ? `${r.currentBalance.sealedQty} sealed${r.currentBalance.unsealedQty === 1 ? ' + 1 unsealed' : ''}`
+                              : `${r.currentBalance.weightQty} ${r.item.unitLabel}`}
+                          </strong>
+                        </p>
                       </div>
+                      <span className="rounded-lg bg-neutral-800 px-2 py-0.5 text-[10px] font-bold text-neutral-300 shrink-0">
+                        {r.display.typeLabel}
+                      </span>
                     </div>
 
-                    <div>
-                      <label className="block text-xs font-semibold text-neutral-300 mb-2">
-                        Unsealed Packet Received? (Optional, max 1 in stock)
-                      </label>
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setUnsealedAdded(false);
-                            setStockInIdemKey(makeIdempotencyKey('si'));
-                          }}
-                          className={`h-11 rounded-xl border text-xs font-bold ${
-                            !unsealedAdded
-                              ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
-                              : 'border-neutral-700 bg-neutral-950 text-neutral-400'
-                          }`}
-                        >
-                          NO (Sealed Only)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setUnsealedAdded(true);
-                            setStockInIdemKey(makeIdempotencyKey('si'));
-                          }}
-                          className={`h-11 rounded-xl border text-xs font-bold ${
-                            unsealedAdded
-                              ? 'border-emerald-400 bg-emerald-500/20 text-emerald-200'
-                              : 'border-neutral-700 bg-neutral-950 text-neutral-400'
-                          }`}
-                        >
-                          YES (+1 Unsealed)
-                        </button>
+                    {r.trackingType === 'PACKET' ? (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => adjustPacketStockIn(r, -1)}
+                            disabled={draft.sealed <= 0}
+                            className="h-11 w-11 rounded-xl border border-neutral-700 bg-neutral-950 disabled:opacity-40 text-lg font-bold"
+                          >
+                            −
+                          </button>
+                          <div className="flex-1 h-11 rounded-xl border border-neutral-800 bg-neutral-950 flex items-center justify-center text-base font-extrabold tabular-nums">
+                            {draft.sealed > 0 ? `+${draft.sealed} sealed` : '0'}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => adjustPacketStockIn(r, 1)}
+                            className="h-11 w-11 rounded-xl bg-emerald-500 text-neutral-950 text-lg font-extrabold hover:bg-emerald-400"
+                          >
+                            +
+                          </button>
+                        </div>
+                        {draft.sealed > 0 && (
+                          <p className="text-[11px] font-semibold text-emerald-300 text-right">
+                            New: {r.currentBalance.sealedQty + draft.sealed} sealed
+                            {r.currentBalance.unsealedQty === 1 ? ' + 1 unsealed' : ''}
+                          </p>
+                        )}
                       </div>
-                    </div>
-
-                    <div className="rounded-xl bg-neutral-950 border border-neutral-800 p-3 text-xs text-neutral-300 flex justify-between">
-                      <span>New Balance After Submit:</span>
-                      <strong className="text-emerald-300">
-                        {selectedRow.currentBalance.sealedQty + Math.max(0, Math.floor(Number(sealedAdded || 0)))} sealed +{' '}
-                        {unsealedAdded ? 1 : selectedRow.currentBalance.unsealedQty} unsealed
-                      </strong>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-4">
-                    <div>
-                      <label className="block text-xs font-semibold text-neutral-300 mb-2">
-                        Weight / Quantity Received
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="number"
-                          min={0}
-                          step="any"
-                          inputMode="decimal"
-                          value={weightAdded}
-                          onChange={(e) => {
-                            setWeightAdded(e.target.value);
-                            setStockInIdemKey(makeIdempotencyKey('si'));
-                          }}
-                          placeholder="e.g. 500"
-                          className="flex-1 h-12 rounded-xl border border-neutral-700 bg-neutral-950 px-3.5 text-lg font-bold text-white focus:outline-none focus:border-emerald-400"
-                        />
-                        <select
-                          value={weightInputUnit}
-                          onChange={(e) => {
-                            setWeightInputUnit(e.target.value);
-                            setStockInIdemKey(makeIdempotencyKey('si'));
-                          }}
-                          className="h-12 rounded-xl border border-neutral-700 bg-neutral-950 px-3 text-sm font-bold text-white"
-                        >
-                          {getWeightUnitOptions(selectedRow.item.unitLabel).map((u) => (
-                            <option key={u} value={u}>
-                              {u}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    {Number(weightAdded) > 0 && (
-                      <div className="rounded-xl bg-neutral-950 border border-neutral-800 p-3 text-xs text-neutral-300 flex justify-between">
-                        <span>New Balance After Submit:</span>
-                        <strong className="text-emerald-300">
-                          {Math.round(
-                            (selectedRow.currentBalance.weightQty +
-                              convertToBaseWeight(
-                                Number(weightAdded),
-                                weightInputUnit,
-                                selectedRow.item.unitLabel
-                              )) *
-                              100
-                          ) / 100}{' '}
-                          {selectedRow.item.unitLabel}
-                        </strong>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="number"
+                            min={0}
+                            step="any"
+                            inputMode="decimal"
+                            value={draft.weight}
+                            onChange={(e) => setWeightStockInDraft(r, e.target.value)}
+                            placeholder={`+ Qty (${r.item.unitLabel})`}
+                            className="flex-1 h-11 rounded-xl border border-neutral-700 bg-neutral-950 px-3 text-sm font-bold text-white focus:outline-none focus:border-emerald-400"
+                          />
+                          <select
+                            value={draft.inputUnit}
+                            onChange={(e) =>
+                              setWeightStockInDraft(r, draft.weight, e.target.value)
+                            }
+                            className="h-11 rounded-xl border border-neutral-700 bg-neutral-950 px-2.5 text-xs font-bold text-white"
+                          >
+                            {getWeightUnitOptions(r.item.unitLabel).map((u) => (
+                              <option key={u} value={u}>
+                                {u}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        {baseAdded > 0 && (
+                          <p className="text-[11px] font-semibold text-emerald-300 text-right">
+                            New:{' '}
+                            {Math.round((r.currentBalance.weightQty + baseAdded) * 100) /
+                              100}{' '}
+                            {r.item.unitLabel}
+                          </p>
+                        )}
                       </div>
                     )}
                   </div>
-                )}
+                );
+              })}
+            </div>
 
-                <div>
-                  <label className="block text-xs font-semibold text-neutral-300 mb-1.5">
-                    Supplier / Note (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={supplierNote}
-                    onChange={(e) => setSupplierNote(e.target.value)}
-                    placeholder="e.g. Akshayakalpa morning delivery"
-                    className="w-full h-11 rounded-xl border border-neutral-700 bg-neutral-950 px-3 text-sm text-white focus:outline-none focus:border-emerald-400"
-                  />
-                </div>
-
-                {/* ONE primary button per screen */}
+            {/* Sticky Bottom Batch Submit Bar */}
+            <div className="fixed bottom-0 inset-x-0 z-20 border-t border-neutral-800 bg-neutral-950/95 backdrop-blur p-3">
+              <div className="max-w-3xl mx-auto flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <input
+                  type="text"
+                  value={supplierNote}
+                  onChange={(e) => setSupplierNote(e.target.value)}
+                  placeholder="Optional supplier / note..."
+                  className="h-11 flex-1 rounded-xl border border-neutral-800 bg-neutral-900 px-3 text-xs text-white focus:outline-none focus:border-emerald-400"
+                />
                 <button
                   type="button"
-                  disabled={submittingStockIn}
-                  onClick={handleSubmitStockIn}
-                  className="w-full h-13 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-neutral-950 font-extrabold text-base transition"
+                  disabled={submittingStockIn || pendingStockInItems.length === 0}
+                  onClick={handleSubmitBatchStockIn}
+                  className="h-12 px-6 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-neutral-950 font-extrabold text-sm shrink-0 transition"
                 >
-                  {submittingStockIn ? 'SAVING STOCK...' : 'SUBMIT STOCK'}
+                  {submittingStockIn
+                    ? 'SAVING STOCK...'
+                    : `SUBMIT STOCK IN (${pendingStockInItems.length})`}
                 </button>
               </div>
-            )}
+            </div>
           </div>
         )}
 
@@ -900,16 +895,16 @@ export default function StaffKitchenPage() {
             </div>
 
             <p className="text-[11px] text-neutral-400 px-1">
-              Enter remaining physical stock for each item counted today. Blank items are skipped and carry forward automatically.
+              Available balance carries over automatically from yesterday + today&apos;s Stock In. Adjust remaining sealed count (− / +) or weight for items counted today.
             </p>
 
-            <div className="space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {filteredClosingRows.map((r) => {
                 const isFinal = r.closingRecord?.status === 'FINAL';
                 const err = closingValidation.errorsBySku[r.item.id];
                 const input = closingInputs[r.item.id] || {
                   sealed: '',
-                  hasUnsealed: false,
+                  hasUnsealed: r.availableBeforeClosing.unsealed === 1,
                   weight: '',
                   touched: false,
                 };
@@ -922,7 +917,9 @@ export default function StaffKitchenPage() {
                         ? 'border-red-500/60 bg-red-950/20'
                         : isFinal
                           ? 'border-neutral-800 bg-neutral-900/50 opacity-85'
-                          : 'border-neutral-800 bg-neutral-900'
+                          : input.touched
+                            ? 'border-amber-500/60 bg-neutral-900'
+                            : 'border-neutral-800 bg-neutral-900'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -945,10 +942,10 @@ export default function StaffKitchenPage() {
                         </span>
                       ) : r.closingRecord?.status === 'DRAFT' ? (
                         <span className="rounded-lg bg-amber-500/15 px-2 py-1 text-[11px] font-bold text-amber-300">
-                          Draft Saved
+                          Draft
                         </span>
                       ) : (
-                        <span className="rounded-lg bg-neutral-800 px-2 py-1 text-[11px] font-semibold text-neutral-400">
+                        <span className="rounded-lg bg-neutral-800 px-2 py-1 text-[10px] font-semibold text-neutral-400">
                           {r.display.typeLabel}
                         </span>
                       )}
@@ -969,37 +966,56 @@ export default function StaffKitchenPage() {
                         </span>
                       </div>
                     ) : r.trackingType === 'PACKET' ? (
-                      <div className="grid grid-cols-2 gap-3 items-end">
+                      <div className="space-y-2.5">
                         <div>
                           <label className="block text-[11px] font-semibold text-neutral-400 mb-1">
-                            Remaining Sealed
+                            Remaining Sealed Packets
                           </label>
-                          <input
-                            type="number"
-                            min={0}
-                            step={1}
-                            inputMode="numeric"
-                            value={input.sealed}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setClosingIdemKey(makeIdempotencyKey('dc'));
-                              setClosingInputs((prev) => ({
-                                ...prev,
-                                [r.item.id]: {
-                                  ...(prev[r.item.id] || { hasUnsealed: false, weight: '' }),
-                                  sealed: val,
-                                  touched: true,
-                                },
-                              }));
-                            }}
-                            placeholder="0"
-                            className="w-full h-11 rounded-xl border border-neutral-700 bg-neutral-950 px-3 text-base font-bold text-white focus:outline-none focus:border-amber-400"
-                          />
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => stepClosingSealed(r, -1)}
+                              className="h-11 w-11 rounded-xl border border-neutral-700 bg-neutral-950 text-lg font-bold"
+                            >
+                              −
+                            </button>
+                            <input
+                              type="number"
+                              min={0}
+                              step={1}
+                              inputMode="numeric"
+                              value={input.sealed}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setClosingIdemKey(makeIdempotencyKey('dc'));
+                                setClosingInputs((prev) => ({
+                                  ...prev,
+                                  [r.item.id]: {
+                                    ...(prev[r.item.id] || {
+                                      hasUnsealed: r.availableBeforeClosing.unsealed === 1,
+                                      weight: '',
+                                    }),
+                                    sealed: val,
+                                    touched: true,
+                                  },
+                                }));
+                              }}
+                              placeholder={String(r.availableBeforeClosing.sealed)}
+                              className="flex-1 min-w-0 h-11 rounded-xl border border-neutral-700 bg-neutral-950 text-center text-base font-bold text-white focus:outline-none focus:border-amber-400"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => stepClosingSealed(r, 1)}
+                              className="h-11 w-11 rounded-xl border border-neutral-700 bg-neutral-950 text-lg font-bold"
+                            >
+                              +
+                            </button>
+                          </div>
                         </div>
 
                         <div>
                           <label className="block text-[11px] font-semibold text-neutral-400 mb-1">
-                            Unsealed Packet?
+                            Unsealed Packet Open? (Max 1)
                           </label>
                           <div className="grid grid-cols-2 gap-1.5">
                             <button
@@ -1015,13 +1031,13 @@ export default function StaffKitchenPage() {
                                   },
                                 }));
                               }}
-                              className={`h-11 rounded-xl border text-xs font-bold ${
+                              className={`h-10 rounded-xl border text-xs font-bold ${
                                 !input.hasUnsealed
                                   ? 'border-amber-400 bg-amber-500/20 text-amber-200'
                                   : 'border-neutral-700 bg-neutral-950 text-neutral-400'
                               }`}
                             >
-                              NO
+                              NO (0)
                             </button>
                             <button
                               type="button"
@@ -1036,13 +1052,13 @@ export default function StaffKitchenPage() {
                                   },
                                 }));
                               }}
-                              className={`h-11 rounded-xl border text-xs font-bold ${
+                              className={`h-10 rounded-xl border text-xs font-bold ${
                                 input.hasUnsealed
                                   ? 'border-amber-400 bg-amber-500/20 text-amber-200'
                                   : 'border-neutral-700 bg-neutral-950 text-neutral-400'
                               }`}
                             >
-                              YES
+                              YES (1 Open)
                             </button>
                           </div>
                         </div>
@@ -1071,7 +1087,7 @@ export default function StaffKitchenPage() {
                                 },
                               }));
                             }}
-                            placeholder={`0 (${r.item.unitLabel})`}
+                            placeholder={`${r.availableBeforeClosing.weight} ${r.item.unitLabel}`}
                             className="flex-1 h-11 rounded-xl border border-neutral-700 bg-neutral-950 px-3 text-base font-bold text-white focus:outline-none focus:border-amber-400"
                           />
                           <span className="h-11 px-3.5 rounded-xl border border-neutral-800 bg-neutral-950 flex items-center text-sm font-bold text-neutral-300">
@@ -1089,14 +1105,14 @@ export default function StaffKitchenPage() {
 
             {/* Sticky Bottom Bar */}
             <div className="fixed bottom-0 inset-x-0 z-20 border-t border-neutral-800 bg-neutral-950/95 backdrop-blur p-3">
-              <div className="max-w-xl mx-auto flex items-center gap-2">
+              <div className="max-w-3xl mx-auto flex items-center gap-2">
                 <button
                   type="button"
                   disabled={submittingClosing || closingValidation.validItems.length === 0 || closingValidation.hasErrors}
                   onClick={() => handleSaveClosing('DRAFT')}
                   className="h-12 px-4 rounded-xl border border-neutral-700 bg-neutral-900 hover:bg-neutral-800 disabled:opacity-50 text-xs font-bold text-neutral-200 shrink-0"
                 >
-                  Save Progress
+                  Save Draft
                 </button>
                 <button
                   type="button"
@@ -1121,7 +1137,7 @@ export default function StaffKitchenPage() {
               Submitting final closing for{' '}
               <strong className="text-white">{closingValidation.validItems.length} SKU(s)</strong> on{' '}
               <strong className="text-white">{dateKey}</strong>. These counts become tomorrow&apos;s opening
-              balance and lock for staff edits.
+              balance automatically and lock for staff edits.
             </p>
             <div className="flex gap-2">
               <button
