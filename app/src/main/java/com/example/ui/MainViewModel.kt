@@ -419,6 +419,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val menuItems: StateFlow<List<MenuItemEntity>> = repository.allMenuItems
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val activeMasterMenuItems: StateFlow<List<MenuItemEntity>> = combine(
+        menuItems,
+        _uiState.map { it.archivedMenuItems }.distinctUntilChanged()
+    ) { items, archived ->
+        val archivedSet = archived.map { it.trim().lowercase() }.toSet()
+        items.distinctBy { it.name.trim().lowercase() }
+            .filter { it.name.trim().lowercase() !in archivedSet }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val availableBillingAllItems: StateFlow<List<MenuItemEntity>> = activeMasterMenuItems
+        .map { items -> items.filter { it.isAvailable } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val archivedMenuItemEntities: StateFlow<List<MenuItemEntity>> = combine(
+        menuItems,
+        _uiState.map { it.archivedMenuItems }.distinctUntilChanged()
+    ) { items, archived ->
+        val archivedSet = archived.map { it.trim().lowercase() }.toSet()
+        items.distinctBy { it.name.trim().lowercase() }
+            .filter { it.name.trim().lowercase() in archivedSet }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val filteredMenuItems: StateFlow<List<MenuItemEntity>> = combine(
+        menuItems,
+        _uiState.map {
+            listOf(it.selectedCategory, it.searchQuery, it.customItemOrder, it.archivedMenuItems)
+        }.distinctUntilChanged()
+    ) { items, filters ->
+        val selectedCategory = filters[0] as String
+        val searchQuery = filters[1] as String
+        @Suppress("UNCHECKED_CAST")
+        val customItemOrder = filters[2] as List<String>
+        @Suppress("UNCHECKED_CAST")
+        val archivedMenuItems = filters[3] as List<String>
+        val archivedSet = archivedMenuItems.map { it.trim().lowercase() }.toSet()
+
+        val filtered = items.distinctBy { it.name.trim().lowercase() }.filter { item ->
+            val notArchived = item.name.trim().lowercase() !in archivedSet
+            val matchesCategory = selectedCategory == "All" || item.category.equals(selectedCategory, ignoreCase = true)
+            val matchesSearch = searchQuery.isBlank() ||
+                    item.name.lowercase().contains(searchQuery.lowercase()) ||
+                    item.category.lowercase().contains(searchQuery.lowercase())
+            notArchived && matchesCategory && matchesSearch
+        }
+
+        if (customItemOrder.isEmpty()) {
+            filtered
+        } else {
+            val orderMap = customItemOrder.withIndex().associate { it.value.lowercase().trim() to it.index }
+            filtered.sortedWith(
+                compareBy<MenuItemEntity> {
+                    orderMap[it.name.lowercase().trim()] ?: (10000 + it.id)
+                }.thenBy { it.name }
+            )
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val availableBillingFilteredItems: StateFlow<List<MenuItemEntity>> = filteredMenuItems
+        .map { items -> items.filter { it.isAvailable } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val ordersList: StateFlow<List<OrderWithItems>> = repository.allOrders
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -1637,67 +1698,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
-
-    val activeMasterMenuItems: StateFlow<List<MenuItemEntity>> = combine(
-        menuItems,
-        _uiState.map { it.archivedMenuItems }.distinctUntilChanged()
-    ) { items, archived ->
-        val archivedSet = archived.map { it.trim().lowercase() }.toSet()
-        items.distinctBy { it.name.trim().lowercase() }
-            .filter { it.name.trim().lowercase() !in archivedSet }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val availableBillingAllItems: StateFlow<List<MenuItemEntity>> = activeMasterMenuItems
-        .map { items -> items.filter { it.isAvailable } }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val archivedMenuItemEntities: StateFlow<List<MenuItemEntity>> = combine(
-        menuItems,
-        _uiState.map { it.archivedMenuItems }.distinctUntilChanged()
-    ) { items, archived ->
-        val archivedSet = archived.map { it.trim().lowercase() }.toSet()
-        items.distinctBy { it.name.trim().lowercase() }
-            .filter { it.name.trim().lowercase() in archivedSet }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val filteredMenuItems: StateFlow<List<MenuItemEntity>> = combine(
-        menuItems,
-        _uiState.map {
-            listOf(it.selectedCategory, it.searchQuery, it.customItemOrder, it.archivedMenuItems)
-        }.distinctUntilChanged()
-    ) { items, filters ->
-        val selectedCategory = filters[0] as String
-        val searchQuery = filters[1] as String
-        @Suppress("UNCHECKED_CAST")
-        val customItemOrder = filters[2] as List<String>
-        @Suppress("UNCHECKED_CAST")
-        val archivedMenuItems = filters[3] as List<String>
-        val archivedSet = archivedMenuItems.map { it.trim().lowercase() }.toSet()
-
-        val filtered = items.distinctBy { it.name.trim().lowercase() }.filter { item ->
-            val notArchived = item.name.trim().lowercase() !in archivedSet
-            val matchesCategory = selectedCategory == "All" || item.category.equals(selectedCategory, ignoreCase = true)
-            val matchesSearch = searchQuery.isBlank() ||
-                    item.name.lowercase().contains(searchQuery.lowercase()) ||
-                    item.category.lowercase().contains(searchQuery.lowercase())
-            notArchived && matchesCategory && matchesSearch
-        }
-
-        if (customItemOrder.isEmpty()) {
-            filtered
-        } else {
-            val orderMap = customItemOrder.withIndex().associate { it.value.lowercase().trim() to it.index }
-            filtered.sortedWith(
-                compareBy<MenuItemEntity> {
-                    orderMap[it.name.lowercase().trim()] ?: (10000 + it.id)
-                }.thenBy { it.name }
-            )
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val availableBillingFilteredItems: StateFlow<List<MenuItemEntity>> = filteredMenuItems
-        .map { items -> items.filter { it.isAvailable } }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private fun saveArchivedMenuItems(archived: List<String>) {
         val cleanList = archived.map { it.trim().lowercase() }.filter { it.isNotBlank() }.distinct()
