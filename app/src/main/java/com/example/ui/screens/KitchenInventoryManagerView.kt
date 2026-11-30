@@ -483,7 +483,7 @@ private fun ManagerComparisonContent(
                 else -> KitchenMuted
             }
             val openLabel = row.openingQty?.let {
-                KitchenInventoryCalculator.formatCartonPackSummary(
+                KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(
                     row.item,
                     it,
                     row.openingSealedQty,
@@ -492,10 +492,10 @@ private fun ManagerComparisonContent(
                 )
             } ?: "—"
             val presentLabel = row.presentStockQty?.let {
-                KitchenInventoryCalculator.formatCartonPackSummary(row.item, it)
+                KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(row.item, it)
             } ?: "—"
             val closeLabel = row.closingQty?.let {
-                KitchenInventoryCalculator.formatCartonPackSummary(
+                KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(
                     row.item,
                     it,
                     row.closingSealedQty,
@@ -503,7 +503,12 @@ private fun ManagerComparisonContent(
                     row.closingOpenedRemainingQty
                 )
             } ?: "Pending"
-            val relationLabel = KitchenInventoryCalculator.formatThreeTierRelation(row.item)
+            val relationLabel = if (KitchenCountingMode.fromId(row.item.countingMode).usesSealedOpened && row.item.packSize > 1.0) {
+                val pWord = row.item.containerLabel.trim().removeSuffix("s").ifBlank { "pack" }
+                "1 $pWord = ${KitchenInventoryCalculator.formatHumanUnitQty(row.item.packSize, row.item.unitLabel)}"
+            } else {
+                "Unit: ${row.item.unitLabel}"
+            }
 
             Surface(
                 color = Color.White,

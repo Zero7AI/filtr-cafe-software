@@ -115,9 +115,8 @@ export default function AdminKitchenPage() {
   const [itemModal, setItemModal] = useState(false);
   const [editItem, setEditItem] = useState<Partial<KitchenInventoryItem>>({});
 
-  // Physical Count Quick-Update Modal (Cartons + Sealed Packs + Open Pack)
+  // Physical Count Quick-Update Modal (Sealed Packs + Open Pack)
   const [countRow, setCountRow] = useState<KitchenVarianceRow | null>(null);
-  const [cartonsCountInput, setCartonsCountInput] = useState('0');
   const [sealedInput, setSealedInput] = useState('0');
   const [openRemInput, setOpenRemInput] = useState('0');
   const [wastageInput, setWastageInput] = useState('0');
@@ -137,7 +136,6 @@ export default function AdminKitchenPage() {
   // Stock IN (Received Stock) Modal
   const [stockInModal, setStockInModal] = useState(false);
   const [stockInItemId, setStockInItemId] = useState('');
-  const [stockInCartons, setStockInCartons] = useState('0');
   const [stockInSealed, setStockInSealed] = useState('1');
   const [stockInLoose, setStockInLoose] = useState('0');
   const [stockInRate, setStockInRate] = useState('');
@@ -185,21 +183,13 @@ export default function AdminKitchenPage() {
     setCountRow(row);
     setUsedSubtractInput('');
     const usesPacks = usesSealedOpenedMode(row.item.countingMode);
-    const cSize = row.cartonSize > 1 ? row.cartonSize : 0;
 
     if (row.closingQty !== null) {
       if (usesPacks) {
         const totalSealed = Math.max(0, row.closingSealedQty ?? 0);
-        if (cSize > 1) {
-          setCartonsCountInput(String(Math.floor(totalSealed / cSize)));
-          setSealedInput(String(totalSealed % cSize));
-        } else {
-          setCartonsCountInput('0');
-          setSealedInput(String(totalSealed));
-        }
+        setSealedInput(String(totalSealed));
         setOpenRemInput(String(row.closingOpenedRemainingQty ?? 0));
       } else {
-        setCartonsCountInput('0');
         setSealedInput('0');
         setOpenRemInput(String(row.closingQty));
       }
@@ -210,16 +200,9 @@ export default function AdminKitchenPage() {
       const prefillTotal = row.availableQty ?? row.openingQty ?? row.algoRemainingQty ?? 0;
       if (usesPacks) {
         const b = formatSealedAndOpenedBreakdown(row.item, prefillTotal);
-        if (cSize > 1) {
-          setCartonsCountInput(String(b.cartons));
-          setSealedInput(String(b.loosePacks));
-        } else {
-          setCartonsCountInput('0');
-          setSealedInput(String(b.sealed));
-        }
+        setSealedInput(String(b.sealed));
         setOpenRemInput(String(b.openedRemaining));
       } else {
-        setCartonsCountInput('0');
         setSealedInput('0');
         setOpenRemInput(String(prefillTotal));
       }
@@ -234,27 +217,15 @@ export default function AdminKitchenPage() {
     if (!nextUsedStr.trim() || !Number.isFinite(usedNum) || usedNum < 0) return;
     const usesPacks = usesSealedOpenedMode(row.item.countingMode);
     const baselineQty = row.availableQty ?? row.openingQty ?? 0;
-    const cSize = row.cartonSize > 1 ? row.cartonSize : 0;
-    const packSz = row.item.packSize > 0 ? row.item.packSize : 1;
-    // When item uses packs with packSize > 1 and user types small pack delta or unit delta:
-    // If packMode, subtract in base units (unless unitLabel === 'tubs' etc.); provide pack quick pills separately!
     const nextRemaining = Math.max(0, Math.round((baselineQty - usedNum) * 100) / 100);
     if (usesPacks) {
       const b = formatSealedAndOpenedBreakdown(row.item, nextRemaining);
-      if (cSize > 1) {
-        setCartonsCountInput(String(b.cartons));
-        setSealedInput(String(b.loosePacks));
-      } else {
-        setCartonsCountInput('0');
-        setSealedInput(String(b.sealed));
-      }
+      setSealedInput(String(b.sealed));
       setOpenRemInput(String(b.openedRemaining));
     } else {
-      setCartonsCountInput('0');
       setSealedInput('0');
       setOpenRemInput(String(nextRemaining));
     }
-    void packSz;
   };
 
   const openAlertRuleModal = (row: KitchenVarianceRow) => {
@@ -309,7 +280,6 @@ export default function AdminKitchenPage() {
     const firstId = row?.item.id || varianceRows[0]?.item.id || catalog[0]?.id || '';
     const item = catalog.find((c) => c.id === firstId);
     setStockInItemId(firstId);
-    setStockInCartons('0');
     if (item && usesSealedOpenedMode(item.countingMode)) {
       setStockInSealed('1');
       setStockInLoose('0');
@@ -334,7 +304,7 @@ export default function AdminKitchenPage() {
           action: 'addStockIn',
           dateKey,
           itemId: stockInItemId,
-          cartonsInQty: Math.max(0, Number(stockInCartons || 0)),
+          cartonsInQty: 0,
           sealedInQty: Math.max(0, Number(stockInSealed || 0)),
           looseInQty: Math.max(0, Number(stockInLoose || 0)),
           ratePerPack: Math.max(0, Number(stockInRate || 0)),
@@ -446,10 +416,7 @@ export default function AdminKitchenPage() {
     setSavingCount(true);
     try {
       const usesPacks = usesSealedOpenedMode(countRow.item.countingMode);
-      const cSize = countRow.cartonSize > 1 ? countRow.cartonSize : 0;
-      const cartons = usesPacks && cSize > 1 ? Math.max(0, Number(cartonsCountInput || 0)) : 0;
-      const loosePacks = usesPacks ? Math.max(0, Number(sealedInput || 0)) : 0;
-      const sealedQty = cartons * cSize + loosePacks;
+      const sealedQty = usesPacks ? Math.max(0, Number(sealedInput || 0)) : 0;
       const openedRemainingQty = Math.max(0, Number(openRemInput || 0));
       const openedQty = usesPacks && openedRemainingQty > 0 ? 1 : 0;
       const res = await fetch('/api/admin/kitchen', {
@@ -1556,27 +1523,10 @@ export default function AdminKitchenPage() {
             </div>
 
             {usesSealedOpenedMode(countRow.item.countingMode) ? (
-              <div className={`grid ${countRow.cartonSize > 1 ? 'grid-cols-3' : 'grid-cols-2'} gap-3`}>
-                {countRow.cartonSize > 1 ? (
-                  <div className="space-y-1">
-                    <Label className="text-xs font-medium">
-                      {countRow.cartonLabel} (×{countRow.cartonSize})
-                    </Label>
-                    <Input
-                      type="number"
-                      step="1"
-                      min="0"
-                      variant="secondary"
-                      value={cartonsCountInput}
-                      onChange={(e) => setCartonsCountInput(e.target.value)}
-                      className="text-center font-bold tabular-nums"
-                    />
-                  </div>
-                ) : null}
+              <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <Label className="text-xs font-medium">
-                    {countRow.cartonSize > 1 ? 'Loose ' : 'Sealed '}
-                    {(countRow.item.containerLabel || 'Packs').trim()}
+                    Sealed {(countRow.item.containerLabel || 'Packs').trim()}
                   </Label>
                   <div className="flex items-center gap-1">
                     <Button
@@ -1675,10 +1625,7 @@ export default function AdminKitchenPage() {
 
             {(() => {
               const usesPacks = usesSealedOpenedMode(countRow.item.countingMode);
-              const cSize = countRow.cartonSize > 1 ? countRow.cartonSize : 0;
-              const cCount = usesPacks && cSize > 1 ? Math.max(0, Number(cartonsCountInput || 0)) : 0;
-              const sLoose = usesPacks ? Math.max(0, Number(sealedInput || 0)) : 0;
-              const s = cCount * cSize + sLoose;
+              const s = usesPacks ? Math.max(0, Number(sealedInput || 0)) : 0;
               const oRem = Math.max(0, Number(openRemInput || 0));
               const oCount = usesPacks && oRem > 0 ? 1 : 0;
               const nextTotal = calculateTotalUsableQty(
@@ -1731,29 +1678,26 @@ export default function AdminKitchenPage() {
         ) : null}
       </AdminModal>
 
-      {/* Add Stock IN (Cartons + Sealed Packs + Loose) Modal */}
+      {/* Add Stock IN (Sealed Packs + Loose) Modal */}
       <AdminModal
         isOpen={stockInModal}
         onClose={() => setStockInModal(false)}
         title="Add Stock IN (Received)"
-        subtitle="Adds incoming cartons, sealed packs, or weight directly to Running Stock & Purchase Ledger"
+        subtitle="Adds incoming sealed packs or weight directly to Running Stock & Purchase Ledger"
       >
         {(() => {
           const selItem = catalog.find((c) => c.id === stockInItemId);
           const selRow = varianceRows.find((v) => v.item.id === stockInItemId);
           const usesPacks = selItem ? usesSealedOpenedMode(selItem.countingMode) : false;
           const packSize = selItem && selItem.packSize > 0 ? selItem.packSize : 1;
-          const spec = selItem ? resolveCartonSpec(selItem) : { cartonSize: 0, cartonLabel: 'cartons' };
-          const cQty = usesPacks && spec.cartonSize > 1 ? Math.max(0, Number(stockInCartons || 0)) : 0;
-          const sQty = usesPacks ? Math.max(0, Number(stockInSealed || 0)) : 0;
-          const totalSealed = cQty * (spec.cartonSize || 0) + sQty;
+          const totalSealed = usesPacks ? Math.max(0, Number(stockInSealed || 0)) : 0;
           const lQty = Math.max(0, Number(stockInLoose || 0));
           const addedTotal = usesPacks
             ? totalSealed * packSize + lQty
             : lQty > 0
               ? lQty
               : totalSealed * packSize;
-          const curAvail = selRow?.availableQty ?? selRow?.openingQty ?? 0;
+          const curAvail = selRow?.presentStockQty ?? selRow?.availableQty ?? selRow?.openingQty ?? 0;
           const newAvail = curAvail + addedTotal;
 
           return (
@@ -1765,7 +1709,6 @@ export default function AdminKitchenPage() {
                   onChange={(e) => {
                     const nextId = e.target.value;
                     setStockInItemId(nextId);
-                    setStockInCartons('0');
                     const nextItem = catalog.find((c) => c.id === nextId);
                     if (nextItem && usesSealedOpenedMode(nextItem.countingMode)) {
                       setStockInSealed('1');
@@ -1782,30 +1725,14 @@ export default function AdminKitchenPage() {
                     .filter((c) => c.isActive)
                     .map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.iconEmoji} {c.name} ({formatThreeTierRelation(c)})
+                        {c.iconEmoji} {c.name} ({usesSealedOpenedMode(c.countingMode) && c.packSize > 1 ? `1 ${(c.containerLabel || 'pack').replace(/s$/, '')} = ${formatHumanUnitQty(c.packSize, c.unitLabel)}` : c.unitLabel})
                       </option>
                     ))}
                 </select>
               </div>
 
               {selItem && usesPacks ? (
-                <div className={`grid ${spec.cartonSize > 1 ? 'grid-cols-3' : 'grid-cols-2'} gap-3`}>
-                  {spec.cartonSize > 1 ? (
-                    <div className="space-y-1">
-                      <Label className="text-xs font-medium">
-                        {spec.cartonLabel} (×{spec.cartonSize})
-                      </Label>
-                      <Input
-                        type="number"
-                        step="1"
-                        min="0"
-                        variant="secondary"
-                        value={stockInCartons}
-                        onChange={(e) => setStockInCartons(e.target.value)}
-                        className="font-bold tabular-nums"
-                      />
-                    </div>
-                  ) : null}
+                <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1">
                     <Label className="text-xs font-medium">
                       Sealed {(selItem.containerLabel || 'Packs').trim()}
@@ -1882,13 +1809,14 @@ export default function AdminKitchenPage() {
               {selItem ? (
                 <div className="rounded-xl border border-success/40 bg-success/10 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div>
-                    <p className="text-muted">Running Stock Preview</p>
+                    <p className="text-muted">
+                      Current Stock: {formatSealedAndOpenedBreakdown(selItem, curAvail).primaryLabel}
+                    </p>
                     <p className="font-bold text-foreground tabular-nums">
-                      {formatHumanUnitQty(curAvail, selItem.unitLabel)} +{' '}
+                      Adding +{formatHumanUnitQty(addedTotal, selItem.unitLabel)} →{' '}
                       <span className="text-success">
-                        {formatHumanUnitQty(addedTotal, selItem.unitLabel)}
-                      </span>{' '}
-                      = {formatHumanUnitQty(newAvail, selItem.unitLabel)}
+                        New: {formatSealedAndOpenedBreakdown(selItem, newAvail).primaryLabel}
+                      </span>
                     </p>
                   </div>
                   {usesPacks && packSize > 1 && (

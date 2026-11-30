@@ -459,15 +459,19 @@ class FiltrRepository(
             supabaseService.listenToInventoryOrders().collect { remoteOrders ->
                 for ((order, items) in remoteOrders) {
                     try {
-                        val existing = dao.getInventoryOrderById(order.orderId)
-                        if (existing == null && items.isNotEmpty()) {
+                        val existingWithItems = dao.getInventoryOrderWithItemsById(order.orderId)
+                        if ((existingWithItems == null || existingWithItems.items.isEmpty()) && items.isNotEmpty()) {
                             runInTransaction {
-                                dao.insertInventoryOrder(order.copy(syncStatus = "SYNCED"))
+                                if (existingWithItems == null) {
+                                    dao.insertInventoryOrder(order.copy(syncStatus = "SYNCED"))
+                                } else {
+                                    dao.updateInventoryOrderSyncStatus(order.orderId, "SYNCED")
+                                }
                                 for (item in items) {
                                     dao.insertInventoryOrderItem(item.copy(id = 0))
                                 }
                             }
-                            Log.d(TAG, "Supabase: Synced new inventory order: ${order.orderId}")
+                            Log.d(TAG, "Supabase: Synced/healed inventory order: ${order.orderId}")
                         }
                     } catch (e: Exception) {
                         Log.w(TAG, "Supabase: Error syncing inventory order: ${e.message}")
@@ -1845,7 +1849,7 @@ class FiltrRepository(
             try {
                 val res = supabaseService.saveInventoryOrder(order, items)
                 if (res.isSuccess) {
-                    inventoryDao?.insertInventoryOrder(order.copy(syncStatus = "SYNCED"))
+                    inventoryDao?.updateInventoryOrderSyncStatus(order.orderId, "SYNCED")
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to sync inventory order to Supabase: ${e.message}")

@@ -558,9 +558,9 @@ private fun KitchenEmployeeDashboard(
                 ShiftActionButtonCard(
                     title = "+ Stock IN (Add Received Stock)",
                     subtitle = if (summary.stockInCountToday > 0) {
-                        "${summary.stockInCountToday} delivery entries logged today • Cartons, packets, kg or L"
+                        "${summary.stockInCountToday} delivery entries logged today • Sealed packets, kg, L or pcs"
                     } else {
-                        "Whenever stock arrives (cartons, packets, kg or L), add IN directly here"
+                        "Whenever stock arrives (sealed packets, kg, L or pcs), add IN directly here"
                     },
                     isSubmitted = false,
                     isInProgress = summary.stockInCountToday > 0,
@@ -1390,8 +1390,13 @@ private fun KitchenGuidedCountingView(
                                 fontWeight = FontWeight.Black,
                                 color = KitchenInk
                             )
+                            val unitMeta = if (mode.usesSealedOpened && currentItem.packSize > 1.0) {
+                                "1 ${currentItem.containerLabel.trim().removeSuffix("s").ifBlank { "pack" }} = ${KitchenInventoryCalculator.formatHumanUnitQty(currentItem.packSize, currentItem.unitLabel)}"
+                            } else {
+                                "Unit: ${currentItem.unitLabel}"
+                            }
                             Text(
-                                text = "${KitchenSection.fromId(currentItem.sectionId).title} • ${KitchenInventoryCalculator.formatThreeTierRelation(currentItem)}",
+                                text = "${KitchenSection.fromId(currentItem.sectionId).title} • $unitMeta",
                                 fontSize = 12.sp,
                                 color = KitchenMuted
                             )
@@ -1403,7 +1408,7 @@ private fun KitchenGuidedCountingView(
                     // Opening Reference OR Closing Dual-Check Banner (Available vs POS + Self/Sample vs Physical Diff)
                     if (shiftType == KitchenShiftType.OPENING) {
                         val refText = if (prevClosingEntry != null && previousClosingShift != null) {
-                            "Last Closing (${previousClosingShift.dateKey}): ${KitchenInventoryCalculator.formatCartonPackSummary(currentItem, prevClosingEntry.totalUsableQty)}"
+                            "Last Closing (${previousClosingShift.dateKey}): ${KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(currentItem, prevClosingEntry.totalUsableQty)}"
                         } else {
                             "Min Required Stock: ${KitchenInventoryCalculator.formatHumanUnitQty(currentItem.minStockThreshold, currentItem.unitLabel)}"
                         }
@@ -1450,13 +1455,13 @@ private fun KitchenGuidedCountingView(
                         ) {
                             Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
-                                    text = "Carry+IN: ${availVal?.let { KitchenInventoryCalculator.formatCartonPackSummary(currentItem, it) } ?: "—"}",
+                                    text = "Carry+IN: ${availVal?.let { KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(currentItem, it) } ?: "—"}",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = Color(0xFF5B21B6)
                                 )
                                 Text(
-                                    text = "POS: −${KitchenInventoryCalculator.formatHumanUnitQty(posUsed, currentItem.unitLabel)}  •  Self/Sample: −${KitchenInventoryCalculator.formatHumanUnitQty(internalUsed, currentItem.unitLabel)}  •  Expected: ${algoVal?.let { KitchenInventoryCalculator.formatCartonPackSummary(currentItem, it) } ?: "—"}",
+                                    text = "POS: −${KitchenInventoryCalculator.formatHumanUnitQty(posUsed, currentItem.unitLabel)}  •  Self/Sample: −${KitchenInventoryCalculator.formatHumanUnitQty(internalUsed, currentItem.unitLabel)}  •  Expected: ${algoVal?.let { KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(currentItem, it) } ?: "—"}",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = KitchenSky
@@ -1515,7 +1520,7 @@ private fun KitchenGuidedCountingView(
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
-                                        text = "Quick Minus from Stock IN (${KitchenInventoryCalculator.formatCartonPackSummary(currentItem, baselineQty)})",
+                                        text = "Quick Minus from Stock IN (${KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(currentItem, baselineQty)})",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = KitchenOrange
@@ -1584,35 +1589,14 @@ private fun KitchenGuidedCountingView(
                     HorizontalDivider(color = KitchenBorder)
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // CONDITIONAL COUNTING CONTROLS (Carton -> Sealed Pack -> Opened Unit)
+                    // CONDITIONAL COUNTING CONTROLS (Sealed Pack -> Opened Unit)
                     if (mode.usesSealedOpened) {
                         val containerName = currentItem.containerLabel.ifBlank { "packets" }
-                        val (cartonSize, cartonLabel) = KitchenInventoryCalculator.resolveCartonSpec(currentItem)
-                        if (cartonSize > 1) {
-                            val cartonsCount = sealedQty / cartonSize
-                            val looseSealedCount = sealedQty % cartonSize
-                            LargeTouchStepperRow(
-                                label = "Full $cartonLabel (×$cartonSize $containerName)",
-                                value = cartonsCount,
-                                onChange = { nextC ->
-                                    sealedQty = (nextC.coerceAtLeast(0) * cartonSize) + looseSealedCount
-                                }
-                            )
-                            Spacer(modifier = Modifier.height(10.dp))
-                            LargeTouchStepperRow(
-                                label = "Loose Sealed $containerName",
-                                value = looseSealedCount,
-                                onChange = { nextL ->
-                                    sealedQty = (cartonsCount * cartonSize) + nextL.coerceAtLeast(0)
-                                }
-                            )
-                        } else {
-                            LargeTouchStepperRow(
-                                label = "Sealed $containerName",
-                                value = sealedQty,
-                                onChange = { sealedQty = it.coerceAtLeast(0) }
-                            )
-                        }
+                        LargeTouchStepperRow(
+                            label = "Sealed $containerName",
+                            value = sealedQty,
+                            onChange = { sealedQty = it.coerceAtLeast(0) }
+                        )
                         Spacer(modifier = Modifier.height(12.dp))
                         LargeTouchStepperRow(
                             label = "Opened $containerName",
@@ -2182,11 +2166,7 @@ private fun KitchenStockInDialog(
     var supplierText by remember { mutableStateOf("Kitchen Stock IN") }
 
     val safePack = if ((selectedItem?.packSize ?: 1.0) > 0.0) (selectedItem?.packSize ?: 1.0) else 1.0
-    val cartonSpec = selectedItem?.let { KitchenInventoryCalculator.resolveCartonSpec(it) } ?: (0 to "cartons")
-    val cartonSize = cartonSpec.first
-    val cartonLabel = cartonSpec.second
-    var cartonsIn by remember(selectedId) { mutableIntStateOf(0) }
-    val totalSealedIn = if (cartonSize > 1) (cartonsIn * cartonSize) + sealedIn else sealedIn
+    val totalSealedIn = sealedIn
 
     val looseVal = looseText.toDoubleOrNull() ?: 0.0
     val addedTotal = if (selectedItem == null) 0.0 else if (usesPacks) {
@@ -2241,22 +2221,20 @@ private fun KitchenStockInDialog(
 
                 selectedItem?.let { item ->
                     val packLabel = item.containerLabel.ifBlank { "packs" }
+                    val singlePackWord = packLabel.removeSuffix("s").ifBlank { "pack" }
                     Text(
-                        text = KitchenInventoryCalculator.formatThreeTierRelation(item),
+                        text = if (usesPacks && item.packSize > 1.0) {
+                            "1 $singlePackWord = ${KitchenInventoryCalculator.formatHumanUnitQty(item.packSize, item.unitLabel)}"
+                        } else {
+                            "Unit: ${item.unitLabel}"
+                        },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = KitchenSky
                     )
                     if (usesPacks) {
-                        if (cartonSize > 1) {
-                            LargeTouchStepperRow(
-                                label = "Full $cartonLabel (×$cartonSize $packLabel)",
-                                value = cartonsIn,
-                                onChange = { cartonsIn = it.coerceAtLeast(0) }
-                            )
-                        }
                         LargeTouchStepperRow(
-                            label = if (cartonSize > 1) "Loose Sealed $packLabel" else "Sealed $packLabel received",
+                            label = "Sealed $packLabel",
                             value = sealedIn,
                             onChange = { sealedIn = it.coerceAtLeast(0) }
                         )
@@ -2307,7 +2285,11 @@ private fun KitchenStockInDialog(
                             modifier = Modifier.padding(10.dp),
                             verticalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
-                            Text("Running Stock Preview", fontSize = 11.sp, color = KitchenMuted)
+                            Text(
+                                text = "Current Stock: ${KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(item, curAvail)}",
+                                fontSize = 11.sp,
+                                color = KitchenMuted
+                            )
                             Text(
                                 text = "Adding: ${KitchenInventoryCalculator.formatStockInDisplay(item, addedTotal, if (usesPacks && totalSealedIn > 0 && looseVal == 0.0) totalSealedIn.toDouble() else 0.0)}",
                                 fontSize = 12.sp,
@@ -2315,7 +2297,7 @@ private fun KitchenStockInDialog(
                                 color = KitchenGreen
                             )
                             Text(
-                                text = "New Stock: ${KitchenInventoryCalculator.formatCartonPackSummary(item, nextAvail)}",
+                                text = "New Stock: ${KitchenInventoryCalculator.formatSealedAndOpenedBreakdown(item, nextAvail)}",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Black,
                                 color = KitchenGreen

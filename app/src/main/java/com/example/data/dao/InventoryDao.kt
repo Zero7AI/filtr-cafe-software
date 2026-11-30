@@ -60,6 +60,9 @@ interface InventoryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertInventoryOrder(order: InventoryOrderEntity)
 
+    @Query("UPDATE inventory_orders SET syncStatus = :status WHERE orderId = :orderId")
+    suspend fun updateInventoryOrderSyncStatus(orderId: String, status: String)
+
     @Query("SELECT * FROM inventory_orders WHERE orderId = :orderId LIMIT 1")
     suspend fun getInventoryOrderById(orderId: String): InventoryOrderEntity?
 

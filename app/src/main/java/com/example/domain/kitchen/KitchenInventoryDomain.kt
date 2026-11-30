@@ -487,18 +487,7 @@ object KitchenInventoryCalculator {
         if (packs <= 0.0) return "+$humanQty"
         val packStr = if (packs % 1.0 == 0.0) packs.toLong().toString() else packs.toString()
         val packWord = item.containerLabel.trim().ifBlank { "packs" }
-        val (cartonSize, cartonLabel) = resolveCartonSpec(item)
-        val cartonPart = if (cartonSize > 1 && packs >= cartonSize) {
-            val wholeCartons = (packs / cartonSize).toInt()
-            val remPacks = roundTo2Decimals(packs - (wholeCartons * cartonSize))
-            if (remPacks > 0.01) {
-                val remStr = if (remPacks % 1.0 == 0.0) remPacks.toLong().toString() else remPacks.toString()
-                " • $wholeCartons $cartonLabel + $remStr $packWord"
-            } else {
-                " • $wholeCartons $cartonLabel"
-            }
-        } else ""
-        return "+$packStr $packWord ($humanQty$cartonPart)"
+        return "+$packStr $packWord ($humanQty)"
     }
 
     fun defaultAlertRuleForItem(item: KitchenInventoryItemEntity): KitchenAlertRule {
