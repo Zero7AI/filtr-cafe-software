@@ -31,6 +31,8 @@ import com.example.data.entity.KitchenInventoryItemEntity
 import com.example.data.entity.KitchenInventoryShiftEntity
 import com.example.domain.attendance.AttendanceCalculator
 import com.example.domain.attendance.GeofenceCheckResult
+import com.example.domain.attendance.StaffBonusRecord
+import com.example.domain.attendance.StaffMemberProfile
 import com.example.domain.attendance.StoreGeofenceConfig
 import com.example.domain.inventory.IngredientPriceMatrix
 import com.example.domain.inventory.IngredientPriceSummary
@@ -38,6 +40,7 @@ import com.example.domain.inventory.ParsedRawMaterialReceipt
 import com.example.domain.inventory.RawMaterialPriceTracker
 import com.example.domain.kds.KdsBaristaColorPalette
 import com.example.domain.kds.KdsQueueBuilder
+import com.example.domain.kitchen.KitchenAlertRule
 import com.example.domain.kitchen.KitchenCountingMode
 import com.example.domain.kitchen.KitchenInternalUsageEntry
 import com.example.domain.kitchen.KitchenInventoryCalculator
@@ -1868,16 +1871,35 @@ class FiltrRepository(
                 inventoryDao?.deleteInventoryOrderWithItems(orderId)
             }
         }
+        // Recalculate latest SKU price from remaining purchase orders so COGS always matches valid bills
+        val remainingOrders = try { inventoryDao?.getAllInventoryOrdersWithItems()?.first() ?: emptyList() } catch (_: Exception) { emptyList() }
+        for (itemId in affectedIds) {
+            val master = inventoryDao?.getInventoryItemById(itemId) ?: continue
+            val latestRate = remainingOrders
+                .sortedByDescending { it.order.timestamp }
+                .firstNotNullOfOrNull { ord ->
+                    val matchingLine = ord.items.firstOrNull { l ->
+                        l.itemName.trim().equals(master.name.trim(), ignoreCase = true)
+                    }
+                    matchingLine?.let { l ->
+                        val resolved = RawMaterialPriceTracker.resolvePackUnitPrice(l, master)
+                        if (resolved > 0.0) resolved else null
+                    }
+                }
+            if (latestRate != null && kotlin.math.abs(latestRate - master.defaultPrice) >= 0.01) {
+                inventoryDao?.updateInventoryItem(master.copy(defaultPrice = latestRate))
+            }
+        }
         if (supabaseService.isInitialized) {
             for (itemId in affectedIds) {
                 dirtyInventoryItemIds.add(itemId)
                 try {
                     val updatedItem = inventoryDao?.getInventoryItemById(itemId)
-                    if (updatedItem != null && supabaseService.updateInventoryStock(itemId, updatedItem.currentStock).isSuccess) {
+                    if (updatedItem != null && supabaseService.saveInventoryItem(updatedItem).isSuccess) {
                         dirtyInventoryItemIds.remove(itemId)
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Failed to sync stock reversal to Supabase: ${e.message}")
+                    Log.w(TAG, "Failed to sync stock/price reversal to Supabase: ${e.message}")
                 }
             }
             try {
@@ -2928,6 +2950,120 @@ class FiltrRepository(
             })
         }
         return arr.toString()
+    }
+
+    fun parseKitchenAlertRulesJson(raw: String): Map<String, KitchenAlertRule> {
+        return try {
+            val obj = JSONObject(raw)
+            val map = mutableMapOf<String, KitchenAlertRule>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val id = keys.next()
+                val r = obj.getJSONObject(id)
+                map[id] = KitchenAlertRule(
+                    itemId = id,
+                    alertThresholdQty = if (r.has("alertThresholdQty") && !r.isNull("alertThresholdQty")) r.optDouble("alertThresholdQty") else null,
+                    alertMinSealedPacks = if (r.has("alertMinSealedPacks") && !r.isNull("alertMinSealedPacks")) r.optInt("alertMinSealedPacks") else null,
+                    supplierName = r.optString("supplierName", ""),
+                    notifyEnabled = r.optBoolean("notifyEnabled", true),
+                    priorityTier = r.optInt("priorityTier", 2),
+                    updatedAt = r.optLong("updatedAt", 0L)
+                )
+            }
+            map
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun serializeKitchenAlertRulesJson(rules: Map<String, KitchenAlertRule>): String {
+        val obj = JSONObject()
+        for ((id, r) in rules) {
+            obj.put(id, JSONObject().apply {
+                put("itemId", id)
+                if (r.alertThresholdQty != null) put("alertThresholdQty", r.alertThresholdQty) else put("alertThresholdQty", JSONObject.NULL)
+                if (r.alertMinSealedPacks != null) put("alertMinSealedPacks", r.alertMinSealedPacks) else put("alertMinSealedPacks", JSONObject.NULL)
+                put("supplierName", r.supplierName)
+                put("notifyEnabled", r.notifyEnabled)
+                put("priorityTier", r.priorityTier)
+                put("updatedAt", r.updatedAt)
+            })
+        }
+        return obj.toString()
+    }
+
+    fun parseStaffProfilesJson(raw: String): Map<String, StaffMemberProfile> {
+        return try {
+            val obj = JSONObject(raw)
+            val map = mutableMapOf<String, StaffMemberProfile>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val staffId = keys.next()
+                val p = obj.getJSONObject(staffId)
+                val bonusesArr = p.optJSONArray("bonuses") ?: JSONArray()
+                val bonuses = mutableListOf<StaffBonusRecord>()
+                for (i in 0 until bonusesArr.length()) {
+                    val b = bonusesArr.getJSONObject(i)
+                    val bid = b.optString("id", "")
+                    if (bid.isBlank()) continue
+                    bonuses.add(
+                        StaffBonusRecord(
+                            id = bid,
+                            festivalName = b.optString("festivalName", ""),
+                            amount = b.optDouble("amount", 0.0),
+                            dateKey = b.optString("dateKey", ""),
+                            note = b.optString("note", ""),
+                            createdAt = b.optLong("createdAt", 0L)
+                        )
+                    )
+                }
+                map[staffId] = StaffMemberProfile(
+                    staffId = staffId,
+                    monthlySalary = p.optDouble("monthlySalary", 0.0),
+                    phone = p.optString("phone", ""),
+                    aadhaarLast4 = p.optString("aadhaarLast4", ""),
+                    aadhaarPhotoFileName = p.optString("aadhaarPhotoFileName", ""),
+                    aadhaarPhotoUrl = p.optString("aadhaarPhotoUrl", ""),
+                    emergencyContact = p.optString("emergencyContact", ""),
+                    personalNotes = p.optString("personalNotes", ""),
+                    bonuses = bonuses,
+                    updatedAt = p.optLong("updatedAt", 0L)
+                )
+            }
+            map
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun serializeStaffProfilesJson(profiles: Map<String, StaffMemberProfile>): String {
+        val obj = JSONObject()
+        for ((staffId, p) in profiles) {
+            obj.put(staffId, JSONObject().apply {
+                put("staffId", staffId)
+                put("monthlySalary", p.monthlySalary)
+                put("phone", p.phone)
+                put("aadhaarLast4", p.aadhaarLast4)
+                put("aadhaarPhotoFileName", p.aadhaarPhotoFileName)
+                put("aadhaarPhotoUrl", p.aadhaarPhotoUrl)
+                put("emergencyContact", p.emergencyContact)
+                put("personalNotes", p.personalNotes)
+                put("updatedAt", p.updatedAt)
+                val bArr = JSONArray()
+                for (b in p.bonuses) {
+                    bArr.put(JSONObject().apply {
+                        put("id", b.id)
+                        put("festivalName", b.festivalName)
+                        put("amount", b.amount)
+                        put("dateKey", b.dateKey)
+                        put("note", b.note)
+                        put("createdAt", b.createdAt)
+                    })
+                }
+                put("bonuses", bArr)
+            })
+        }
+        return obj.toString()
     }
 
     suspend fun createInternalUsageEntries(

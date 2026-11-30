@@ -126,7 +126,7 @@ export async function GET() {
 
   try {
     const supabase = getSupabaseAdmin();
-    const [invState, waRes, sheetUrlRaw, webhookUrlRaw] = await Promise.all([
+    const [invState, waRes, sheetUrlRaw, webhookUrlRaw, manualOverrides] = await Promise.all([
       fetchAllInventoryStateServer(),
       supabase
         .from('whatsapp_messages')
@@ -135,6 +135,10 @@ export async function GET() {
         .limit(80),
       getSyncMetadata('google_sheets_url'),
       getSyncMetadata('google_sheets_webhook_url'),
+      getSyncMetadataJson<Record<string, { price: number; updatedAt: number }>>(
+        'inventory_manual_rate_overrides',
+        {}
+      ),
     ]);
 
     const { items: rawItems, orders } = invState;
@@ -142,7 +146,8 @@ export async function GET() {
     const { items, updates, matrix: skuMatrix } = applyLatestPurchasePrices(
       rawItems,
       orders,
-      rawMatrix
+      rawMatrix,
+      manualOverrides
     );
     if (updates.length > 0) {
       persistLatestItemPricesServer(updates).catch(() => {});

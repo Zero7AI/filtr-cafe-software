@@ -4,6 +4,7 @@ import {
   buildLogId,
   buildMonthlySummary,
   calculateWorkedMinutes,
+  computeMonthlyPayroll,
   DEFAULT_CHECKLIST_TASKS,
   normalizeStaffKey,
 } from '@/lib/domain/attendance';
@@ -12,12 +13,16 @@ import {
   AttendanceLog,
   ChecklistCompletion,
   ChecklistTask,
+  StaffBonusRecord,
+  StaffMemberProfile,
   StaffRosterMember,
   StoreGeofenceConfig,
 } from '@/lib/domain/types';
 import {
   cascadeMemberPolicyToLinkedDevices,
   fetchAllRegisteredDevices,
+  getSupabaseAdmin,
+  getSupabaseServerUrl,
   getSyncMetadataJson,
   setSyncMetadata,
 } from '@/lib/supabase-server';
@@ -42,6 +47,7 @@ export async function GET(request: NextRequest) {
       customTasks,
       completions,
       devices,
+      profiles,
     ] = await Promise.all([
       getSyncMetadataJson<StaffRosterMember[]>('attendance_staff_roster', []),
       getSyncMetadataJson<AttendanceLog[]>(`attendance_month_${monthKey}`, []),
@@ -55,6 +61,7 @@ export async function GET(request: NextRequest) {
       getSyncMetadataJson<ChecklistTask[]>('checklist_custom_tasks', []),
       getSyncMetadataJson<ChecklistCompletion[]>(`checklist_state_${dateKey}`, []),
       fetchAllRegisteredDevices(),
+      getSyncMetadataJson<Record<string, StaffMemberProfile>>('attendance_staff_profiles', {}),
     ]);
 
     const summaries = roster.map((member) => {
@@ -66,6 +73,8 @@ export async function GET(request: NextRequest) {
         todayKey,
         member.weeklyOffDayOfWeek
       );
+      const profile = profiles?.[member.id] || null;
+      const payroll = computeMonthlyPayroll(monthKey, monthlySummary, profile);
       const todayDay = monthlySummary.days.find((d) => d.dateKey === dateKey);
       const linkedDevices = devices.filter(
         (d) =>
@@ -75,6 +84,8 @@ export async function GET(request: NextRequest) {
       );
       return {
         member,
+        profile,
+        payroll,
         monthlySummary,
         todayLog: todayDay?.log || null,
         todayStatus: todayDay?.status || 'ABSENT',
@@ -92,6 +103,7 @@ export async function GET(request: NextRequest) {
       monthKey,
       dateKey,
       roster,
+      profiles: profiles || {},
       summaries,
       monthLogs,
       storeConfig,
@@ -306,6 +318,150 @@ export async function POST(request: NextRequest) {
         tasks.filter((t) => t.id !== taskId)
       );
       return NextResponse.json({ success: true });
+    }
+
+    if (action === 'saveStaffProfile') {
+      const staffId = String(body?.staffId || '').trim();
+      if (!staffId) {
+        return NextResponse.json({ error: 'staffId required' }, { status: 400 });
+      }
+      const profiles = await getSyncMetadataJson<Record<string, StaffMemberProfile>>(
+        'attendance_staff_profiles',
+        {}
+      );
+      const existing: StaffMemberProfile = profiles[staffId] || {
+        staffId,
+        monthlySalary: 0,
+        phone: '',
+        aadhaarLast4: '',
+        aadhaarPhotoUrl: '',
+        aadhaarPhotoFileName: '',
+        personalNotes: '',
+        bonuses: [],
+        updatedAt: 0,
+      };
+      const updated: StaffMemberProfile = {
+        ...existing,
+        staffId,
+        monthlySalary: Math.max(0, Number(body?.monthlySalary ?? existing.monthlySalary ?? 0)),
+        phone: String(body?.phone ?? existing.phone ?? '').trim(),
+        aadhaarLast4: String(body?.aadhaarLast4 ?? existing.aadhaarLast4 ?? '').trim().slice(0, 4),
+        personalNotes: String(body?.personalNotes ?? existing.personalNotes ?? '').trim(),
+        updatedAt: Date.now(),
+      };
+      const nextProfiles = { ...(profiles || {}), [staffId]: updated };
+      await setSyncMetadata('attendance_staff_profiles', nextProfiles);
+      return NextResponse.json({ success: true, profile: updated });
+    }
+
+    if (action === 'addStaffBonus') {
+      const staffId = String(body?.staffId || '').trim();
+      const amount = Math.max(0, Number(body?.amount || 0));
+      const festivalName =
+        String(body?.festivalName || body?.title || '').trim() || 'Festival Bonus';
+      if (!staffId || amount <= 0) {
+        return NextResponse.json({ error: 'staffId and positive bonus amount required' }, { status: 400 });
+      }
+      const profiles = await getSyncMetadataJson<Record<string, StaffMemberProfile>>(
+        'attendance_staff_profiles',
+        {}
+      );
+      const existing: StaffMemberProfile = profiles[staffId] || {
+        staffId,
+        monthlySalary: 0,
+        phone: '',
+        aadhaarLast4: '',
+        aadhaarPhotoUrl: '',
+        aadhaarPhotoFileName: '',
+        personalNotes: '',
+        bonuses: [],
+        updatedAt: 0,
+      };
+      const bonus: StaffBonusRecord = {
+        id: `bonus_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        dateKey: String(body?.dateKey || getIstDateKey()).trim(),
+        festivalName,
+        amount: Math.round(amount * 100) / 100,
+        note: String(body?.note || body?.notes || '').trim(),
+        createdAt: Date.now(),
+      };
+      const updated: StaffMemberProfile = {
+        ...existing,
+        bonuses: [bonus, ...(existing.bonuses || [])],
+        updatedAt: Date.now(),
+      };
+      await setSyncMetadata('attendance_staff_profiles', { ...(profiles || {}), [staffId]: updated });
+      return NextResponse.json({ success: true, profile: updated, bonus });
+    }
+
+    if (action === 'deleteStaffBonus') {
+      const staffId = String(body?.staffId || '').trim();
+      const bonusId = String(body?.bonusId || '').trim();
+      if (!staffId || !bonusId) {
+        return NextResponse.json({ error: 'staffId and bonusId required' }, { status: 400 });
+      }
+      const profiles = await getSyncMetadataJson<Record<string, StaffMemberProfile>>(
+        'attendance_staff_profiles',
+        {}
+      );
+      const existing = profiles[staffId];
+      if (!existing) return NextResponse.json({ success: true });
+      const updated: StaffMemberProfile = {
+        ...existing,
+        bonuses: (existing.bonuses || []).filter((b) => b.id !== bonusId),
+        updatedAt: Date.now(),
+      };
+      await setSyncMetadata('attendance_staff_profiles', { ...(profiles || {}), [staffId]: updated });
+      return NextResponse.json({ success: true, profile: updated });
+    }
+
+    if (action === 'uploadStaffAadhaar') {
+      const staffId = String(body?.staffId || '').trim();
+      const rawBase64 = String(body?.imageBase64 || '').trim();
+      if (!staffId || !rawBase64) {
+        return NextResponse.json({ error: 'staffId and imageBase64 required' }, { status: 400 });
+      }
+      const matchDataUrl = rawBase64.match(/^data:([^;]+);base64,(.+)$/);
+      const mimeType = String(body?.mimeType || matchDataUrl?.[1] || 'image/jpeg').trim();
+      const cleanBase64 = matchDataUrl ? matchDataUrl[2] : rawBase64;
+      const ext = mimeType.includes('png') ? 'png' : mimeType.includes('webp') ? 'webp' : 'jpg';
+      const safeStaff = staffId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const fileName = `staff_aadhaar_${safeStaff}_${Date.now()}.${ext}`;
+      const buffer = Buffer.from(cleanBase64, 'base64');
+      const supabase = getSupabaseAdmin();
+      const { error: uploadErr } = await supabase.storage
+        .from('receipt-stories')
+        .upload(fileName, buffer, {
+          contentType: mimeType,
+          upsert: true,
+        });
+      if (uploadErr) {
+        return NextResponse.json({ error: uploadErr.message }, { status: 500 });
+      }
+      const publicUrl = `${getSupabaseServerUrl().replace(/\/$/, '')}/storage/v1/object/public/receipt-stories/${encodeURIComponent(fileName)}`;
+      const profiles = await getSyncMetadataJson<Record<string, StaffMemberProfile>>(
+        'attendance_staff_profiles',
+        {}
+      );
+      const existing: StaffMemberProfile = profiles[staffId] || {
+        staffId,
+        monthlySalary: 0,
+        phone: '',
+        aadhaarLast4: '',
+        aadhaarPhotoUrl: '',
+        aadhaarPhotoFileName: '',
+        personalNotes: '',
+        bonuses: [],
+        updatedAt: 0,
+      };
+      const updated: StaffMemberProfile = {
+        ...existing,
+        aadhaarPhotoFileName: fileName,
+        aadhaarPhotoUrl: publicUrl,
+        updatedAt: Date.now(),
+      };
+      await setSyncMetadata('attendance_staff_profiles', { ...(profiles || {}), [staffId]: updated });
+      return NextResponse.json({ success: true, profile: updated, publicUrl });
     }
 
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 });

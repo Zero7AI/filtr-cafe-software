@@ -29,6 +29,7 @@ import {
   InventoryItem,
   InventoryOrderItem,
   InventoryUsage,
+  KitchenAlertRule,
   KitchenInternalCategory,
   KitchenInternalUsageEntry,
   KitchenInventoryEntry,
@@ -123,6 +124,7 @@ export async function GET(request: NextRequest) {
       internalEntries,
       menuItemsRes,
       archivedMenuNames,
+      alertRulesMapRaw,
     ] = await Promise.all([
       loadCatalog(),
       getSyncMetadataJson<string[]>('kitchen_inv_shift_index', []),
@@ -157,6 +159,7 @@ export async function GET(request: NextRequest) {
         .eq('is_available', true)
         .order('name'),
       getSyncMetadataJson<string[]>('menu_archived_items', []),
+      getSyncMetadataJson<Record<string, KitchenAlertRule>>('kitchen_alert_rules', {}),
     ]);
 
     const masterItems = (invItemsRes.data || []) as InventoryItem[];
@@ -317,6 +320,22 @@ export async function GET(request: NextRequest) {
     );
     const closingEntries = closingShift?.entries || [];
 
+    const alertRulesMap = new Map<string, KitchenAlertRule>(
+      Object.entries(alertRulesMapRaw || {})
+    );
+    const lastSupplierByKitchenId = new Map<string, string>();
+    for (const ev of recentStockInEvents) {
+      const sup = (ev.supplierName || '').trim();
+      if (
+        sup &&
+        sup.toLowerCase() !== 'kitchen stock in' &&
+        sup.toLowerCase() !== 'supplier' &&
+        !lastSupplierByKitchenId.has(ev.kitchenItemId)
+      ) {
+        lastSupplierByKitchenId.set(ev.kitchenItemId, sup);
+      }
+    }
+
     const varianceRows = computeVarianceRows(
       catalog,
       effectiveOpeningEntries,
@@ -324,16 +343,29 @@ export async function GET(request: NextRequest) {
       posUsageByKitchenId,
       purchasedInByKitchenId,
       carryover.fromDate,
-      internalEntries
+      internalEntries,
+      alertRulesMap,
+      lastSupplierByKitchenId
     );
 
     const reorderRecommendations = varianceRows
       .map((row) => {
         const currentStock = row.presentStockQty ?? row.openingQty;
         if (currentStock === null) return null;
-        return computeReorderRecommendation(row.item, currentStock);
+        return computeReorderRecommendation(
+          row.item,
+          currentStock,
+          alertRulesMap.get(row.item.id),
+          row.closingSealedQty,
+          lastSupplierByKitchenId.get(row.item.id) || ''
+        );
       })
-      .filter((x): x is NonNullable<typeof x> => x !== null);
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .sort((a, b) => {
+        if (a.status !== b.status) return a.status === 'RED' ? -1 : 1;
+        if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
+        return a.item.orderIndex - b.item.orderIndex;
+      });
 
     const recipeCountByInvId = new Map<number, number>();
     for (const ru of recipeUsages) {
@@ -377,6 +409,7 @@ export async function GET(request: NextRequest) {
       closingShift,
       varianceRows,
       reorderRecommendations,
+      alertRules: alertRulesMapRaw || {},
       internalEntries: [...internalEntries].sort((a, b) => b.timestamp - a.timestamp),
       stockInEvents,
       recentStockInEvents,
@@ -958,6 +991,35 @@ export async function POST(request: NextRequest) {
       const nextList = (existing || []).filter((e) => e.id !== entryId);
       await setSyncMetadata(`kitchen_inv_internal_${dateKey}`, nextList);
       return NextResponse.json({ success: true });
+    }
+
+    if (action === 'saveAlertRule') {
+      const itemId = String(body?.kitchenItemId || body?.itemId || '').trim();
+      if (!itemId) {
+        return NextResponse.json({ error: 'kitchenItemId required' }, { status: 400 });
+      }
+      const existing = await getSyncMetadataJson<Record<string, KitchenAlertRule>>(
+        'kitchen_alert_rules',
+        {}
+      );
+      const minSealedRaw = body?.alertMinSealedPacks;
+      const rule: KitchenAlertRule = {
+        itemId,
+        alertThresholdQty: Math.max(0, Number(body?.alertThresholdQty || 0)),
+        alertMinSealedPacks:
+          minSealedRaw === null || minSealedRaw === undefined || minSealedRaw === ''
+            ? null
+            : Math.max(0, Math.round(Number(minSealedRaw))),
+        supplierName: String(body?.supplierName || '').trim(),
+        notifyEnabled: body?.notifyEnabled !== false,
+        priorityTier: [1, 2, 3].includes(Number(body?.priorityTier))
+          ? Number(body?.priorityTier)
+          : 2,
+        updatedAt: Date.now(),
+      };
+      const nextRules = { ...(existing || {}), [itemId]: rule };
+      await setSyncMetadata('kitchen_alert_rules', nextRules);
+      return NextResponse.json({ success: true, rule, alertRules: nextRules });
     }
 
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 });

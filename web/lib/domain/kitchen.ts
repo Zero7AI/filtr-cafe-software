@@ -1,4 +1,5 @@
 import {
+  KitchenAlertRule,
   KitchenCountingModeId,
   KitchenInternalUsageEntry,
   KitchenInventoryEntry,
@@ -179,19 +180,104 @@ export interface KitchenReorderRecommendation {
   suggestedPacksToOrder: number;
   status: KitchenStockStatus;
   orderStatusLabel: string;
+  alertReason: string;
+  supplierName: string;
+  sealedPacksRemaining: number;
+  priorityTier: number;
+  notifyEnabled: boolean;
+}
+
+export function defaultAlertRuleForItem(item: KitchenInventoryItem): KitchenAlertRule {
+  const id = item.id;
+  const n = item.name.toLowerCase();
+  if (id === 'df_french_fries' || n.includes('french fries')) {
+    return { itemId: id, alertThresholdQty: item.minStockThreshold, alertMinSealedPacks: 1, priorityTier: 1, notifyEnabled: true };
+  }
+  if (id === 'rf_paneer' || n.includes('paneer')) {
+    return { itemId: id, alertThresholdQty: 200, alertMinSealedPacks: null, priorityTier: 1, notifyEnabled: true };
+  }
+  if (id === 'df_ice' || id === 'df_ice_cubes' || /\bice\b/.test(n)) {
+    return { itemId: id, alertThresholdQty: 2000, alertMinSealedPacks: null, priorityTier: 1, notifyEnabled: true };
+  }
+  if (id === 'nt_condensed_milk' || n.includes('condensed milk')) {
+    return { itemId: id, alertThresholdQty: 2100, alertMinSealedPacks: null, priorityTier: 1, notifyEnabled: true };
+  }
+  if ((id === 'custom_out_milk' || /\buht\s*milk|\bnandini\b.*\bmilk\b|\bmilk\b/.test(n)) && !n.includes('condensed')) {
+    return { itemId: id, alertThresholdQty: 5000, alertMinSealedPacks: 1, priorityTier: 1, notifyEnabled: true };
+  }
+  if (
+    id === 'nt_hazelnut_monin_syrup' ||
+    id === 'nt_vanilla_monin_syrup' ||
+    id === 'nt_caramel_monin_syrup' ||
+    n.includes('syrup')
+  ) {
+    return { itemId: id, alertThresholdQty: 701, alertMinSealedPacks: 1, priorityTier: 1, notifyEnabled: true };
+  }
+  if (id === 'nt_coffee_packets' || n.includes('coffee packet') || n.includes('coffee beans')) {
+    return { itemId: id, alertThresholdQty: 6000, alertMinSealedPacks: null, priorityTier: 1, notifyEnabled: true };
+  }
+  if (['df_ice_cream', 'df_whipped_cream', 'df_mozzarella_cheese', 'rf_butter', 'nt_bread'].includes(id)) {
+    return { itemId: id, alertThresholdQty: item.minStockThreshold, alertMinSealedPacks: null, priorityTier: 1, notifyEnabled: true };
+  }
+  if (
+    item.countingMode === 'DIRECT_PIECES' &&
+    /(cup|straw|spoon|tissue|bag|glove|cap|sachet)/.test(n)
+  ) {
+    return { itemId: id, alertThresholdQty: item.minStockThreshold, alertMinSealedPacks: null, priorityTier: 3, notifyEnabled: true };
+  }
+  return { itemId: id, alertThresholdQty: item.minStockThreshold, alertMinSealedPacks: null, priorityTier: 2, notifyEnabled: true };
 }
 
 export function computeReorderRecommendation(
   item: KitchenInventoryItem,
-  currentStock: number
+  currentStock: number,
+  customRule?: KitchenAlertRule | null,
+  explicitSealed?: number | null,
+  fallbackSupplier: string = ''
 ): KitchenReorderRecommendation | null {
-  const status = evaluateStockStatus(currentStock, item.minStockThreshold);
+  const def = defaultAlertRuleForItem(item);
+  const effMinQty = customRule?.alertThresholdQty ?? def.alertThresholdQty ?? item.minStockThreshold;
+  const effMinSealed = customRule?.alertMinSealedPacks ?? def.alertMinSealedPacks ?? null;
+  const effTier = customRule?.priorityTier ?? def.priorityTier ?? 2;
+  const effSupplier = (customRule?.supplierName || '').trim() || fallbackSupplier.trim();
+  const notifyEnabled = customRule?.notifyEnabled ?? true;
+
+  const usesPacks = usesSealedOpenedMode(item.countingMode);
+  const safeUsable = Math.max(0, currentStock);
+  const sealedCount = usesPacks
+    ? explicitSealed !== undefined && explicitSealed !== null
+      ? explicitSealed
+      : formatSealedAndOpenedBreakdown(item, safeUsable).sealed
+    : 0;
+
+  const qtyStatus = evaluateStockStatus(safeUsable, effMinQty);
+  const sealedTriggered = usesPacks && effMinSealed !== null && effMinSealed > 0 && sealedCount <= effMinSealed;
+  const isZeroSealedUrgent = usesPacks && effMinSealed !== null && effMinSealed > 0 && sealedCount === 0;
+  const isMilkItem = item.name.toLowerCase().includes('milk') && !item.name.toLowerCase().includes('condensed');
+
+  const status: KitchenStockStatus =
+    safeUsable <= 0.0001 || (isZeroSealedUrgent && isMilkItem) || qtyStatus === 'RED'
+      ? 'RED'
+      : qtyStatus === 'ORANGE' || sealedTriggered
+        ? 'ORANGE'
+        : 'GREEN';
+
   if (status === 'GREEN') return null;
 
-  const target = Math.max(item.targetStockLevel, item.minStockThreshold * 1.5);
-  const deficit = Math.max(target - Math.max(0, currentStock), item.minStockThreshold);
+  const packWord = (item.containerLabel || 'packs').trim();
+  const alertReason =
+    safeUsable <= 0.0001
+      ? 'Out of stock'
+      : isZeroSealedUrgent
+        ? `0 sealed ${packWord} left`
+        : sealedTriggered
+          ? `Only ${sealedCount} sealed left (order @ ≤${effMinSealed})`
+          : `Below ${formatHumanUnitQty(effMinQty, item.unitLabel)}`;
+
+  const target = Math.max(item.targetStockLevel, effMinQty * 1.5);
+  const deficit = Math.max(target - safeUsable, effMinQty);
   const safePack = item.packSize > 0 ? item.packSize : 1.0;
-  const packsNeeded = usesSealedOpenedMode(item.countingMode)
+  const packsNeeded = usesPacks
     ? Math.max(1, Math.ceil(deficit / safePack))
     : 0;
   const suggestedQty =
@@ -199,13 +285,18 @@ export function computeReorderRecommendation(
 
   return {
     item,
-    currentStock: round2(Math.max(0, currentStock)),
-    minimumRequiredStock: round2(item.minStockThreshold),
+    currentStock: round2(safeUsable),
+    minimumRequiredStock: round2(effMinQty),
     suggestedPurchaseQty: suggestedQty,
     suggestedPacksToOrder: packsNeeded,
     status,
     orderStatusLabel:
-      status === 'RED' ? 'URGENT — OUT OF STOCK' : 'REORDER SOON',
+      status === 'RED' ? 'URGENT — ORDER NOW' : 'REORDER SOON',
+    alertReason,
+    supplierName: effSupplier,
+    sealedPacksRemaining: sealedCount,
+    priorityTier: effTier,
+    notifyEnabled,
   };
 }
 
@@ -244,6 +335,10 @@ export interface KitchenVarianceRow {
   diffSeverity: 'NONE' | 'OK' | 'WARNING' | 'HIGH';
   unaccountedDiff: number | null;
   latestStatus: KitchenStockStatus;
+  totalOutQty: number;
+  priorityTier: number;
+  supplierName: string;
+  alertReason: string;
 }
 
 export function formatCompactQty(v: number): string {
@@ -383,7 +478,9 @@ export function computeVarianceRows(
   posUsageByKitchenId?: Map<string, number>,
   purchasedInByKitchenId?: Map<string, { qty: number; packs: number }>,
   carryoverFromDate: string | null = null,
-  internalEntries?: KitchenInternalUsageEntry[]
+  internalEntries?: KitchenInternalUsageEntry[],
+  alertRulesById?: Map<string, KitchenAlertRule>,
+  lastSupplierByKitchenId?: Map<string, string>
 ): KitchenVarianceRow[] {
   const openingByItem = new Map(openingEntries.map((e) => [e.itemId, e]));
   const closingByItem = new Map(closingEntries.map((e) => [e.itemId, e]));
@@ -487,13 +584,32 @@ export function computeVarianceRows(
         consumed !== null && posExpectedUsed !== null
           ? round2(consumed - posExpectedUsed)
           : null;
-      const latestStatus: KitchenStockStatus = closeEntry
-        ? closeEntry.stockStatus
-        : algoRemainingQty !== null
-          ? evaluateStockStatus(algoRemainingQty, item.minStockThreshold)
-          : openEntry
-            ? evaluateStockStatus(openEntry.totalUsableQty, item.minStockThreshold)
-            : 'GREEN';
+      const totalOutQty = round2((posExpectedUsed ?? 0) + internalUsedQty);
+      const customRule = alertRulesById?.get(item.id) || null;
+      const defRule = defaultAlertRuleForItem(item);
+      const priorityTier = customRule?.priorityTier ?? defRule.priorityTier ?? 2;
+      const supplierName =
+        (customRule?.supplierName || '').trim() ||
+        (lastSupplierByKitchenId?.get(item.id) || '').trim();
+      const alertCheck =
+        presentStockQty !== null
+          ? computeReorderRecommendation(
+              item,
+              presentStockQty,
+              customRule,
+              closeEntry ? closeEntry.sealedQty : null,
+              supplierName
+            )
+          : null;
+      const latestStatus: KitchenStockStatus = alertCheck
+        ? alertCheck.status
+        : closeEntry
+          ? closeEntry.stockStatus
+          : algoRemainingQty !== null
+            ? evaluateStockStatus(algoRemainingQty, customRule?.alertThresholdQty ?? item.minStockThreshold)
+            : openEntry
+              ? evaluateStockStatus(openEntry.totalUsableQty, customRule?.alertThresholdQty ?? item.minStockThreshold)
+              : 'GREEN';
 
       return {
         item,
@@ -525,6 +641,10 @@ export function computeVarianceRows(
         diffSeverity,
         unaccountedDiff,
         latestStatus,
+        totalOutQty,
+        priorityTier,
+        supplierName,
+        alertReason: alertCheck?.alertReason || '',
       };
     });
 }
@@ -657,7 +777,7 @@ export const KITCHEN_SEED_CATALOG: KitchenInventoryItem[] = [
   seedItem('df_sweet_corn', 'Sweet Corn', '🌽', 'DEEP_FREEZER', 'SEALED_AND_GRAMS', 'g', 'packets', 1000, 1000, 2000, 6),
 
   // 2. REFRIGERATOR / FREEZER (8 items)
-  seedItem('rf_paneer', 'Paneer', '🧈', 'REFRIGERATOR_FREEZER', 'DIRECT_GRAMS', 'g', '', 1, 500, 1500, 1),
+  seedItem('rf_paneer', 'Paneer', '🧈', 'REFRIGERATOR_FREEZER', 'DIRECT_GRAMS', 'g', '', 1, 200, 1000, 1),
   seedItem('rf_thousand_island_sauce', 'Thousand Island Sauce', '🥣', 'REFRIGERATOR_FREEZER', 'SEALED_AND_ML', 'ml', 'bottles', 1000, 500, 2000, 2),
   seedItem('rf_melted_cheese_sauce', 'Melted Cheese Sauce', '🧀', 'REFRIGERATOR_FREEZER', 'SEALED_AND_ML', 'ml', 'bottles', 1000, 500, 2000, 3),
   seedItem('rf_butter', 'Butter', '🧈', 'REFRIGERATOR_FREEZER', 'SEALED_AND_GRAMS', 'g', 'packets', 500, 500, 1500, 4),
@@ -678,10 +798,10 @@ export const KITCHEN_SEED_CATALOG: KitchenInventoryItem[] = [
   seedItem('nt_hot_cups', 'Hot Cups', '☕', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 50, 200, 9),
   seedItem('nt_cold_cups', 'Cold Cups', '🥤', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 50, 200, 10),
   seedItem('nt_cinnamon', 'Cinnamon', '🪵', 'NORMAL_TEMPERATURE', 'SEALED_AND_GRAMS', 'g', 'packets', 100, 100, 300, 11),
-  seedItem('nt_condensed_milk', 'Condensed Milk', '🥛', 'NORMAL_TEMPERATURE', 'SEALED_AND_GRAMS', 'g', 'packets', 210, 800, 2100, 12),
+  seedItem('nt_condensed_milk', 'Condensed Milk', '🥛', 'NORMAL_TEMPERATURE', 'SEALED_AND_GRAMS', 'g', 'packets', 210, 2100, 6300, 12),
   seedItem('nt_dustbin_bags', 'Dustbin Bags', '🗑️', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 15, 50, 13),
   seedItem('nt_bread', 'Bread', '🍞', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 20, 60, 14),
-  seedItem('nt_coffee_packets', 'Coffee Packets', '☕', 'NORMAL_TEMPERATURE', 'SEALED_AND_GRAMS', 'g', 'packets', 1000, 1000, 3000, 15),
+  seedItem('nt_coffee_packets', 'Coffee Packets', '☕', 'NORMAL_TEMPERATURE', 'SEALED_AND_GRAMS', 'g', 'packets', 1000, 6000, 12000, 15),
   seedItem('nt_tissue_paper', 'Tissue Paper', '🧻', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 100, 500, 16),
   seedItem('nt_sandwich_boxes', 'Sandwich Boxes', '🥪', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 30, 100, 17),
   seedItem('nt_fries_boxes', 'Fries Boxes', '🍟', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 30, 100, 18),
@@ -689,9 +809,9 @@ export const KITCHEN_SEED_CATALOG: KitchenInventoryItem[] = [
   seedItem('nt_hand_sanitizer', 'Hand Sanitizer', '🧴', 'NORMAL_TEMPERATURE', 'SEALED_AND_ML', 'ml', 'bottles', 500, 300, 1000, 20),
   seedItem('nt_cranberry_juice', 'Cranberry Juice', '🧃', 'NORMAL_TEMPERATURE', 'SEALED_AND_ML', 'ml', 'bottles', 1000, 1000, 3000, 21),
   seedItem('nt_peri_peri_masala', 'Peri Peri Masala', '🌶️', 'NORMAL_TEMPERATURE', 'SEALED_AND_GRAMS', 'g', 'packets', 250, 200, 500, 22),
-  seedItem('nt_hazelnut_monin_syrup', 'Hazelnut Monin Syrup', '🌰', 'NORMAL_TEMPERATURE', 'SEALED_AND_ML', 'ml', 'bottles', 700, 500, 1400, 23),
-  seedItem('nt_vanilla_monin_syrup', 'Vanilla Monin Syrup', '🌼', 'NORMAL_TEMPERATURE', 'SEALED_AND_ML', 'ml', 'bottles', 700, 500, 1400, 24),
-  seedItem('nt_caramel_monin_syrup', 'Caramel Monin Syrup', '🍮', 'NORMAL_TEMPERATURE', 'SEALED_AND_ML', 'ml', 'bottles', 700, 500, 1400, 25),
+  seedItem('nt_hazelnut_monin_syrup', 'Hazelnut Monin Syrup', '🌰', 'NORMAL_TEMPERATURE', 'SEALED_AND_ML', 'ml', 'bottles', 700, 701, 2100, 23),
+  seedItem('nt_vanilla_monin_syrup', 'Vanilla Monin Syrup', '🌼', 'NORMAL_TEMPERATURE', 'SEALED_AND_ML', 'ml', 'bottles', 700, 701, 2100, 24),
+  seedItem('nt_caramel_monin_syrup', 'Caramel Monin Syrup', '🍮', 'NORMAL_TEMPERATURE', 'SEALED_AND_ML', 'ml', 'bottles', 700, 701, 2100, 25),
   seedItem('nt_tomato_sauce_sachets', 'Tomato Sauce Sachets', '🍅', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 50, 200, 26),
   seedItem('nt_sugar_sachets', 'Sugar Sachets', '🍬', 'NORMAL_TEMPERATURE', 'DIRECT_PIECES', 'pcs', '', 1, 50, 200, 27),
   seedItem('nt_oil_packets', 'Oil Packets', '🫗', 'NORMAL_TEMPERATURE', 'SEALED_AND_ML', 'ml', 'packets', 1000, 1000, 3000, 28),

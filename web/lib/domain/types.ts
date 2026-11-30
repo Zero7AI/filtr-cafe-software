@@ -189,6 +189,28 @@ export interface AttendanceLog {
   updatedAt: number;
 }
 
+export interface StaffBonusRecord {
+  id: string;
+  festivalName: string;
+  amount: number;
+  dateKey: string;
+  note?: string;
+  createdAt?: number;
+}
+
+export interface StaffMemberProfile {
+  staffId: string;
+  monthlySalary: number;
+  phone?: string;
+  aadhaarLast4?: string;
+  aadhaarPhotoFileName?: string;
+  aadhaarPhotoUrl?: string;
+  emergencyContact?: string;
+  personalNotes?: string;
+  bonuses: StaffBonusRecord[];
+  updatedAt?: number;
+}
+
 export interface StoreGeofenceConfig {
   latitude: number;
   longitude: number;
@@ -265,6 +287,16 @@ export interface KitchenInventoryItem {
 }
 
 export type KitchenInternalCategory = 'STAFF' | 'TESTING' | 'SAMPLE' | 'WASTAGE';
+
+export interface KitchenAlertRule {
+  itemId: string;
+  alertThresholdQty?: number | null;
+  alertMinSealedPacks?: number | null;
+  supplierName?: string;
+  notifyEnabled?: boolean;
+  priorityTier?: number; // 1 = Major, 2 = Medium, 3 = Minor
+  updatedAt?: number;
+}
 
 export interface KitchenInternalUsageEntry {
   id: string;

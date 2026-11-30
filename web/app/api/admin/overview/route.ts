@@ -31,6 +31,7 @@ import {
   InventoryOrderItem,
   InventoryOrderWithItems,
   InventoryUsage,
+  KitchenAlertRule,
   KitchenInventoryEntry,
   KitchenInventoryItem,
   KitchenInventoryShift,
@@ -96,6 +97,8 @@ export async function GET(request: NextRequest) {
       kitchenCatalogCloud,
       openingShift,
       closingShift,
+      manualOverrides,
+      kitchenAlertRules,
     ] = await Promise.all([
       fetchOrdersInRangeServer(startMs, endMs),
       fetchOrdersInRangeServer(prevStartMs, prevEndMs),
@@ -123,6 +126,11 @@ export async function GET(request: NextRequest) {
         `kitchen_inv_shift_${buildShiftId(todayKey, 'CLOSING')}`,
         null
       ),
+      getSyncMetadataJson<Record<string, { price: number; updatedAt: number }>>(
+        'inventory_manual_rate_overrides',
+        {}
+      ),
+      getSyncMetadataJson<Record<string, KitchenAlertRule>>('kitchen_alert_rules', {}),
     ]);
 
     const categoryByMenuId = new Map<number, string>();
@@ -267,7 +275,7 @@ export async function GET(request: NextRequest) {
 
     const rawMatrix = buildSkuPriceHistoryMatrix(rawInvItems, invOrders);
     const { items: invItems, updates: priceUpdates, matrix: skuMatrix } =
-      applyLatestPurchasePrices(rawInvItems, invOrders, rawMatrix);
+      applyLatestPurchasePrices(rawInvItems, invOrders, rawMatrix, manualOverrides);
     if (priceUpdates.length > 0) {
       persistLatestItemPricesServer(priceUpdates).catch(() => {});
     }
@@ -326,7 +334,14 @@ export async function GET(request: NextRequest) {
       .filter((i) => i.isActive)
       .map((item) => {
         const entry = latestByItem.get(item.id);
-        return entry ? computeReorderRecommendation(item, entry.totalUsableQty) : null;
+        return entry
+          ? computeReorderRecommendation(
+              item,
+              entry.totalUsableQty,
+              kitchenAlertRules?.[item.id],
+              entry.sealedQty
+            )
+          : null;
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
 

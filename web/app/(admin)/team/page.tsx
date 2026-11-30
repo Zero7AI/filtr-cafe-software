@@ -15,11 +15,18 @@ import {
   TextField,
 } from '@heroui/react';
 import {
+  ArrowLeft,
+  Award,
+  Calendar,
   CheckCircle2,
+  ChevronRight,
   Clock,
+  FileCheck2,
+  IndianRupee,
   MapPin,
   Plus,
   Trash2,
+  Upload,
   Users,
 } from 'lucide-react';
 import AdminModal from '@/components/admin/AdminModal';
@@ -30,6 +37,7 @@ import {
   formatDayOfWeekShort,
   formatWorkedDuration,
   MonthlyAttendanceSummary,
+  MonthlyPayrollSummary,
 } from '@/lib/domain/attendance';
 import { formatIstTime, getIstDateKey, getIstMonthKey } from '@/lib/domain/ist';
 import { KDS_BARISTA_COLORS } from '@/lib/domain/kds';
@@ -37,12 +45,15 @@ import {
   AttendanceLog,
   ChecklistCompletion,
   ChecklistTask,
+  StaffMemberProfile,
   StaffRosterMember,
   StoreGeofenceConfig,
 } from '@/lib/domain/types';
 
 interface TeamSummaryRow {
   member: StaffRosterMember;
+  profile: StaffMemberProfile | null;
+  payroll: MonthlyPayrollSummary;
   monthlySummary: MonthlyAttendanceSummary;
   todayLog: AttendanceLog | null;
   todayStatus: string;
@@ -73,6 +84,22 @@ export default function AdminTeamPage() {
   const [editMember, setEditMember] = useState<Partial<StaffRosterMember>>({});
   const [newTaskTitle, setNewTaskTitle] = useState('');
 
+  // Staff Directory -> Employee Detail & Payroll / KYC / Festival Bonus
+  const [selectedStaffId, setSelectedStaffId] = useState<string | null>(null);
+  const [salaryInput, setSalaryInput] = useState('');
+  const [joiningInput, setJoiningInput] = useState('');
+  const [phoneInput, setPhoneInput] = useState('');
+  const [aadhaarLast4Input, setAadhaarLast4Input] = useState('');
+  const [notesInput, setNotesInput] = useState('');
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [uploadingAadhaar, setUploadingAadhaar] = useState(false);
+
+  const [bonusTitle, setBonusTitle] = useState('Diwali Festival Bonus');
+  const [bonusAmount, setBonusAmount] = useState('');
+  const [bonusDate, setBonusDate] = useState(getIstDateKey());
+  const [bonusNotes, setBonusNotes] = useState('');
+  const [savingBonus, setSavingBonus] = useState(false);
+
   const loadTeam = useCallback(async () => {
     try {
       const res = await fetch(
@@ -96,22 +123,147 @@ export default function AdminTeamPage() {
     loadTeam();
   }, [loadTeam, refreshTick]);
 
-  const overrideAttendance = async (
-    staffName: string,
-    mode: 'CHECK_IN' | 'CHECK_OUT' | 'CLEAR'
-  ) => {
+  const selectedSummary = useMemo(
+    () => summaries.find((s) => s.member.id === selectedStaffId) || null,
+    [summaries, selectedStaffId]
+  );
+
+  useEffect(() => {
+    if (!selectedSummary) return;
+    setSalaryInput(String(selectedSummary.profile?.monthlySalary || ''));
+    setJoiningInput(selectedSummary.member.joinedDateKey || getIstDateKey());
+    setPhoneInput(selectedSummary.profile?.phone || '');
+    setAadhaarLast4Input(selectedSummary.profile?.aadhaarLast4 || '');
+    setNotesInput(selectedSummary.profile?.personalNotes || '');
+  }, [selectedSummary]);
+
+  const saveEmployeeDetails = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedSummary || savingProfile) return;
+    setSavingProfile(true);
+    try {
+      const m = selectedSummary.member;
+      const tasksReqs: Promise<Response>[] = [
+        fetch('/api/admin/team', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'saveStaffProfile',
+            staffId: m.id,
+            monthlySalary: Math.max(0, Number(salaryInput || 0)),
+            phone: phoneInput.trim(),
+            aadhaarLast4: aadhaarLast4Input.trim().slice(0, 4),
+            personalNotes: notesInput.trim(),
+          }),
+        }),
+      ];
+      if (joiningInput.trim() && joiningInput.trim() !== m.joinedDateKey) {
+        tasksReqs.push(
+          fetch('/api/admin/team', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'upsertRosterMember',
+              member: { ...m, joinedDateKey: joiningInput.trim() },
+            }),
+          })
+        );
+      }
+      const resps = await Promise.all(tasksReqs);
+      if (resps.every((r) => r.ok)) {
+        pushToast(`Saved salary & details for ${m.name}`, 'success');
+        loadTeam();
+      } else {
+        pushToast('Failed to save some employee details', 'error');
+      }
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleAadhaarUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !selectedSummary) return;
+    setUploadingAadhaar(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+      const res = await fetch('/api/admin/team', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'uploadStaffAadhaar',
+          staffId: selectedSummary.member.id,
+          imageBase64: dataUrl,
+          mimeType: file.type || 'image/jpeg',
+        }),
+      });
+      if (res.ok) {
+        pushToast(`Uploaded Aadhaar/ID photo for ${selectedSummary.member.name}`, 'success');
+        loadTeam();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        pushToast(d.error || 'Aadhaar upload failed', 'error');
+      }
+    } finally {
+      setUploadingAadhaar(false);
+      e.target.value = '';
+    }
+  };
+
+  const addBonusRecord = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedSummary || savingBonus) return;
+    const amt = Number(bonusAmount || 0);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      pushToast('Enter a positive bonus amount', 'error');
+      return;
+    }
+    setSavingBonus(true);
+    try {
+      const res = await fetch('/api/admin/team', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'addStaffBonus',
+          staffId: selectedSummary.member.id,
+          title: bonusTitle.trim() || 'Festival Bonus',
+          amount: amt,
+          dateKey: bonusDate || getIstDateKey(),
+          notes: bonusNotes.trim(),
+        }),
+      });
+      if (res.ok) {
+        pushToast(`Recorded ₹${amt} bonus for ${selectedSummary.member.name}`, 'success');
+        setBonusAmount('');
+        setBonusNotes('');
+        loadTeam();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        pushToast(d.error || 'Failed to add bonus', 'error');
+      }
+    } finally {
+      setSavingBonus(false);
+    }
+  };
+
+  const deleteBonusRecord = async (bonusId: string) => {
+    if (!selectedSummary) return;
     const res = await fetch('/api/admin/team', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        action: 'adminAttendanceOverride',
-        staffName,
-        dateKey,
-        mode,
+        action: 'deleteStaffBonus',
+        staffId: selectedSummary.member.id,
+        bonusId,
       }),
     });
     if (res.ok) {
-      pushToast(`Attendance updated for ${staffName}`, 'success');
+      pushToast('Removed bonus record', 'success');
       loadTeam();
     }
   };
@@ -210,8 +362,6 @@ export default function AdminTeamPage() {
     return Array.from(map.entries());
   }, [tasks]);
 
-  const monthDaysCount = summaries[0]?.monthlySummary.days.length || 30;
-
   return (
     <div className="space-y-5">
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -224,7 +374,7 @@ export default function AdminTeamPage() {
         <KpiCard
           label={`Present / On Duty (${dateKey})`}
           value={String(teamStats.presentToday)}
-          subtitle="GPS check-in or admin override"
+          subtitle="Live staff check-in status (Staff Mode only)"
           badgeColor="success"
           icon={<Clock className="h-4 w-4" />}
         />
@@ -247,7 +397,7 @@ export default function AdminTeamPage() {
           <Tabs.ListContainer>
             <Tabs.List aria-label="Team and checklist sections">
               <Tabs.Tab id="ATTENDANCE" className="text-xs px-3.5">
-                Attendance Matrix & Geofence
+                Staff Directory & Payroll
                 <Tabs.Indicator />
               </Tabs.Tab>
               <Tabs.Tab id="ROSTER" className="text-xs px-3.5">
@@ -304,187 +454,519 @@ export default function AdminTeamPage() {
           ))}
         </div>
       ) : tab === 'ATTENDANCE' ? (
-        <div className="space-y-5">
-          {/* Monthly Day-by-Day Attendance Matrix */}
-          {summaries.length > 0 && (
+        selectedSummary ? (
+          <div className="space-y-5">
+            {/* Back + Employee Header */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onPress={() => setSelectedStaffId(null)}
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <span>All Staff</span>
+                </Button>
+                <div className="flex items-center gap-2">
+                  <span
+                    className="h-3.5 w-3.5 rounded-full"
+                    style={{ backgroundColor: selectedSummary.member.colorHex || '#f59e0b' }}
+                  />
+                  <div>
+                    <h3 className="text-base font-bold leading-tight">
+                      {selectedSummary.member.name}
+                    </h3>
+                    <p className="text-xs text-muted">
+                      {selectedSummary.member.roleTitle} • {selectedSummary.member.shiftLabel} • Joined{' '}
+                      {selectedSummary.member.joinedDateKey || '—'} • Off:{' '}
+                      {formatDayOfWeekShort(selectedSummary.member.weeklyOffDayOfWeek)}
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <Chip
+                size="sm"
+                variant="soft"
+                color={
+                  selectedSummary.todayStatus === 'PRESENT' || selectedSummary.todayStatus === 'ON_DUTY'
+                    ? 'success'
+                    : selectedSummary.todayStatus === 'WEEKLY_OFF'
+                      ? 'default'
+                      : 'danger'
+                }
+              >
+                Today: {selectedSummary.todayStatus}
+                {selectedSummary.todayLog
+                  ? ` (${formatIstTime(selectedSummary.todayLog.checkInTimestamp)}${selectedSummary.todayLog.checkOutTimestamp ? ` - ${formatIstTime(selectedSummary.todayLog.checkOutTimestamp)}` : ' On Duty'})`
+                  : ''}
+              </Chip>
+            </div>
+
+            {/* Daily-Divided Salary & Attendance KPIs */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <Card className="border border-border/80">
+                <Card.Content className="p-4">
+                  <p className="text-[11px] font-medium text-muted">Per-Day Salary</p>
+                  <p className="text-lg font-bold tabular-nums mt-0.5">
+                    ₹{selectedSummary.payroll.perDaySalary.toLocaleString('en-IN')}/day
+                  </p>
+                  <p className="text-[11px] text-muted mt-0.5">
+                    ₹{selectedSummary.payroll.monthlySalary.toLocaleString('en-IN')} ÷ {selectedSummary.payroll.daysInMonth} days
+                  </p>
+                </Card.Content>
+              </Card>
+              <Card className="border border-success/30 bg-success/5">
+                <Card.Content className="p-4">
+                  <p className="text-[11px] font-medium text-muted">Earned Till Date ({monthKey})</p>
+                  <p className="text-lg font-bold text-success tabular-nums mt-0.5">
+                    ₹{selectedSummary.payroll.earnedTillDate.toLocaleString('en-IN')}
+                  </p>
+                  <p className="text-[11px] text-muted mt-0.5">
+                    {selectedSummary.monthlySummary.presentDays} present + {selectedSummary.payroll.weeklyOffDays} off ({selectedSummary.payroll.paidDaysTillDate} paid days)
+                  </p>
+                </Card.Content>
+              </Card>
+              <Card className="border border-danger/30 bg-danger/5">
+                <Card.Content className="p-4">
+                  <p className="text-[11px] font-medium text-muted">Leave Deduction</p>
+                  <p className="text-lg font-bold text-danger tabular-nums mt-0.5">
+                    −₹{selectedSummary.payroll.leaveDeductionAmount.toLocaleString('en-IN')}
+                  </p>
+                  <p className="text-[11px] text-muted mt-0.5">
+                    {selectedSummary.payroll.leaveDays} leave day(s) • {selectedSummary.monthlySummary.attendancePercent}% attendance
+                  </p>
+                </Card.Content>
+              </Card>
+              <Card className="border border-accent/30 bg-accent/5">
+                <Card.Content className="p-4">
+                  <p className="text-[11px] font-medium text-muted">Net Payable (+Bonus)</p>
+                  <p className="text-lg font-bold text-accent tabular-nums mt-0.5">
+                    ₹{selectedSummary.payroll.netPayableTillDate.toLocaleString('en-IN')}
+                  </p>
+                  <p className="text-[11px] text-muted mt-0.5">
+                    Month Bonus: ₹{selectedSummary.payroll.bonusThisMonth.toLocaleString('en-IN')} • Hours: {formatWorkedDuration(selectedSummary.monthlySummary.totalWorkedMinutes)}
+                  </p>
+                </Card.Content>
+              </Card>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Salary, Joining Date & Personal Details Form */}
+              <Card className="border border-border/80">
+                <Card.Header className="px-5 pt-5 pb-2">
+                  <Card.Title className="text-sm font-bold flex items-center gap-2">
+                    <IndianRupee className="h-4 w-4 text-accent" />
+                    Salary, Joining Date & Personal Details
+                  </Card.Title>
+                  <Card.Description className="text-xs">
+                    Divides monthly salary by days in {monthKey} automatically as staff checks in
+                  </Card.Description>
+                </Card.Header>
+                <Card.Content className="px-5 pb-5">
+                  <form onSubmit={saveEmployeeDetails} className="space-y-3">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <Label className="text-xs font-medium">Monthly Salary (₹)</Label>
+                        <Input
+                          type="number"
+                          min="0"
+                          step="100"
+                          variant="secondary"
+                          value={salaryInput}
+                          onChange={(e) => setSalaryInput(e.target.value)}
+                          placeholder="e.g. 15000"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs font-medium">Joining Date</Label>
+                        <Input
+                          type="date"
+                          variant="secondary"
+                          value={joiningInput}
+                          onChange={(e) => setJoiningInput(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <Label className="text-xs font-medium">Phone / Contact</Label>
+                        <Input
+                          type="text"
+                          variant="secondary"
+                          value={phoneInput}
+                          onChange={(e) => setPhoneInput(e.target.value)}
+                          placeholder="+91 ..."
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs font-medium">Aadhaar Last 4 Digits</Label>
+                        <Input
+                          type="text"
+                          maxLength={4}
+                          variant="secondary"
+                          value={aadhaarLast4Input}
+                          onChange={(e) => setAadhaarLast4Input(e.target.value)}
+                          placeholder="e.g. 4821"
+                        />
+                      </div>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs font-medium">Address / Personal Notes</Label>
+                      <Input
+                        type="text"
+                        variant="secondary"
+                        value={notesInput}
+                        onChange={(e) => setNotesInput(e.target.value)}
+                        placeholder="Emergency contact, address, shift notes..."
+                      />
+                    </div>
+                    <Button type="submit" variant="primary" size="sm" isDisabled={savingProfile}>
+                      {savingProfile ? 'Saving...' : 'Save Salary & Personal Details'}
+                    </Button>
+                  </form>
+                </Card.Content>
+              </Card>
+
+              {/* Aadhaar Card Photo Upload & KYC Preview */}
+              <Card className="border border-border/80">
+                <Card.Header className="px-5 pt-5 pb-2">
+                  <Card.Title className="text-sm font-bold flex items-center gap-2">
+                    <FileCheck2 className="h-4 w-4 text-success" />
+                    Aadhaar / ID Card Document
+                  </Card.Title>
+                  <Card.Description className="text-xs">
+                    Upload & preview employee Aadhaar photo stored securely in Supabase
+                  </Card.Description>
+                </Card.Header>
+                <Card.Content className="px-5 pb-5 space-y-3">
+                  {selectedSummary.profile?.aadhaarPhotoUrl ? (
+                    <a
+                      href={selectedSummary.profile.aadhaarPhotoUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="block rounded-xl overflow-hidden border border-border bg-surface-secondary"
+                    >
+                      <img
+                        src={selectedSummary.profile.aadhaarPhotoUrl}
+                        alt={`${selectedSummary.member.name} Aadhaar ID`}
+                        className="w-full h-44 object-contain bg-black/5"
+                      />
+                    </a>
+                  ) : (
+                    <div className="h-44 rounded-xl border border-dashed border-border flex flex-col items-center justify-center text-xs text-muted">
+                      <FileCheck2 className="h-8 w-8 mb-1.5 opacity-40" />
+                      <span>No Aadhaar / ID photo uploaded yet</span>
+                    </div>
+                  )}
+
+                  <label className="inline-flex items-center gap-2 cursor-pointer rounded-xl border border-border bg-surface-secondary px-3.5 py-2 text-xs font-semibold hover:bg-surface-tertiary transition-colors">
+                    <Upload className="h-3.5 w-3.5 text-accent" />
+                    <span>
+                      {uploadingAadhaar
+                        ? 'Uploading Aadhaar...'
+                        : selectedSummary.profile?.aadhaarPhotoUrl
+                          ? 'Replace Aadhaar Photo'
+                          : 'Upload Aadhaar Photo'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      disabled={uploadingAadhaar}
+                      onChange={handleAadhaarUpload}
+                      className="hidden"
+                    />
+                  </label>
+                </Card.Content>
+              </Card>
+            </div>
+
+            {/* Festival Bonus Tracker */}
             <Card className="border border-border/80">
               <Card.Header className="flex flex-row items-center justify-between px-5 pt-5 pb-2">
                 <div>
-                  <Card.Title className="text-sm font-bold">
-                    Monthly Attendance Matrix ({monthKey})
+                  <Card.Title className="text-sm font-bold flex items-center gap-2">
+                    <Award className="h-4 w-4 text-warning" />
+                    Festival & Extra Bonus Record
                   </Card.Title>
                   <Card.Description className="text-xs">
-                    P = Completed Shift • OD = On Duty • OFF = Weekly Off • A = Absent
+                    Track every festival bonus paid (Diwali, Holi, Eid, etc.) • All-time total: ₹
+                    {selectedSummary.payroll.totalBonusesAllTime.toLocaleString('en-IN')}
                   </Card.Description>
                 </div>
               </Card.Header>
-              <Card.Content className="p-3">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-[11px] text-left border-separate border-spacing-0">
-                    <thead>
-                      <tr className="border-b border-separator text-muted">
-                        <th className="py-2 px-3 font-semibold sticky left-0 bg-surface z-10">
-                          Staff
-                        </th>
-                        <th className="py-2 px-2 text-right font-semibold">%</th>
-                        {Array.from({ length: monthDaysCount }, (_, idx) => (
-                          <th key={idx} className="py-2 px-1 text-center font-mono">
-                            {idx + 1}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {summaries.map(({ member, monthlySummary }) => (
-                        <tr key={member.id} className="border-b border-separator/40">
-                          <td className="py-2 px-3 font-semibold sticky left-0 bg-surface whitespace-nowrap">
-                            <span
-                              className="inline-block h-2 w-2 rounded-full mr-1.5"
-                              style={{ backgroundColor: member.colorHex || '#f59e0b' }}
-                            />
-                            {member.name}
-                          </td>
-                          <td className="py-2 px-2 text-right font-bold tabular-nums text-accent">
-                            {monthlySummary.attendancePercent}%
-                          </td>
-                          {monthlySummary.days.map((d) => {
-                            const code =
-                              d.status === 'PRESENT'
-                                ? 'P'
-                                : d.status === 'ON_DUTY'
-                                  ? 'OD'
-                                  : d.status === 'WEEKLY_OFF'
-                                    ? 'O'
-                                    : d.status === 'ABSENT'
-                                      ? 'A'
-                                      : '·';
-                            const cls =
-                              d.status === 'PRESENT'
-                                ? 'bg-success-soft text-success'
-                                : d.status === 'ON_DUTY'
-                                  ? 'bg-accent-soft text-accent'
-                                  : d.status === 'WEEKLY_OFF'
-                                    ? 'bg-default text-muted'
-                                    : d.status === 'ABSENT'
-                                      ? 'bg-danger-soft text-danger'
-                                      : 'text-muted/40';
-                            return (
-                              <td key={d.dayOfMonth} className="py-1.5 px-0.5 text-center">
-                                <span
-                                  className={`inline-flex h-5 w-5 items-center justify-center rounded text-[10px] font-bold ${cls}`}
-                                  title={`${member.name} • ${d.dateKey}: ${d.status}`}
-                                >
-                                  {code}
-                                </span>
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+              <Card.Content className="px-5 pb-5 space-y-4">
+                <form onSubmit={addBonusRecord} className="grid grid-cols-1 sm:grid-cols-5 gap-2.5">
+                  <Input
+                    type="text"
+                    variant="secondary"
+                    value={bonusTitle}
+                    onChange={(e) => setBonusTitle(e.target.value)}
+                    placeholder="Festival (e.g. Diwali Bonus)"
+                    className="sm:col-span-2"
+                  />
+                  <Input
+                    type="number"
+                    min="1"
+                    step="50"
+                    variant="secondary"
+                    value={bonusAmount}
+                    onChange={(e) => setBonusAmount(e.target.value)}
+                    placeholder="Amount ₹"
+                  />
+                  <Input
+                    type="date"
+                    variant="secondary"
+                    value={bonusDate}
+                    onChange={(e) => setBonusDate(e.target.value)}
+                  />
+                  <Button type="submit" variant="primary" size="sm" isDisabled={savingBonus}>
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>{savingBonus ? 'Adding...' : 'Add Bonus'}</span>
+                  </Button>
+                </form>
+
+                {(selectedSummary.profile?.bonuses || []).length === 0 ? (
+                  <p className="text-xs text-muted">No bonuses recorded for {selectedSummary.member.name} yet.</p>
+                ) : (
+                  <div className="divide-y divide-separator rounded-xl border border-separator">
+                    {(selectedSummary.profile?.bonuses || []).map((b) => (
+                      <div
+                        key={b.id}
+                        className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                      >
+                        <div>
+                          <p className="font-semibold">{b.festivalName}</p>
+                          <p className="text-[11px] text-muted">
+                            {b.dateKey}
+                            {b.note ? ` • ${b.note}` : ''}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold text-success tabular-nums">
+                            +₹{b.amount.toLocaleString('en-IN')}
+                          </span>
+                          <Button
+                            size="sm"
+                            isIconOnly
+                            variant="ghost"
+                            className="text-danger"
+                            onPress={() => deleteBonusRecord(b.id)}
+                            aria-label="Delete bonus record"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card.Content>
+            </Card>
+
+            {/* Monthly Attendance Calendar Grid (Read-Only for Admin) */}
+            <Card className="border border-border/80">
+              <Card.Header className="px-5 pt-5 pb-2">
+                <Card.Title className="text-sm font-bold flex items-center gap-2">
+                  <Calendar className="h-4 w-4 text-accent" />
+                  Monthly Attendance Record ({monthKey})
+                </Card.Title>
+                <Card.Description className="text-xs">
+                  P = Present • OD = On Duty • OFF = Weekly Off • L = Leave / Absent (Punches happen in Staff Mode)
+                </Card.Description>
+              </Card.Header>
+              <Card.Content className="px-5 pb-5">
+                <div className="grid grid-cols-7 sm:grid-cols-11 gap-1.5">
+                  {selectedSummary.monthlySummary.days.map((d) => {
+                    const label =
+                      d.status === 'PRESENT'
+                        ? 'P'
+                        : d.status === 'ON_DUTY'
+                          ? 'OD'
+                          : d.status === 'WEEKLY_OFF'
+                            ? 'OFF'
+                            : d.status === 'ABSENT'
+                              ? 'L'
+                              : d.status === 'NOT_JOINED'
+                                ? '—'
+                                : '·';
+                    const cls =
+                      d.status === 'PRESENT'
+                        ? 'border-success/40 bg-success/10 text-success'
+                        : d.status === 'ON_DUTY'
+                          ? 'border-accent/40 bg-accent/10 text-accent'
+                          : d.status === 'WEEKLY_OFF'
+                            ? 'border-border bg-surface-secondary text-muted'
+                            : d.status === 'ABSENT'
+                              ? 'border-danger/40 bg-danger/10 text-danger'
+                              : 'border-border/40 text-muted/40';
+                    return (
+                      <div
+                        key={d.dayOfMonth}
+                        className={`rounded-lg border p-1.5 text-center ${cls}`}
+                        title={`${d.dateKey}: ${d.status}`}
+                      >
+                        <div className="text-[10px] font-mono opacity-80">{d.dayOfMonth}</div>
+                        <div className="text-xs font-bold">{label}</div>
+                      </div>
+                    );
+                  })}
                 </div>
               </Card.Content>
             </Card>
-          )}
-
-          {/* Individual Staff Override Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {summaries.map(({ member, monthlySummary, todayLog, todayStatus, linkedDevicesCount }) => (
-              <Card key={member.id} className="border border-border/80">
-                <Card.Content className="p-4 space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span
-                          className="h-3 w-3 rounded-full"
-                          style={{ backgroundColor: member.colorHex || '#f59e0b' }}
-                        />
-                        <h4 className="text-sm font-bold">{member.name}</h4>
-                        <Chip size="sm" variant="soft" color="default">
-                          {member.orgRole}
-                        </Chip>
-                      </div>
-                      <p className="text-xs text-muted mt-0.5">
-                        {member.roleTitle} • {member.shiftLabel} • Off:{' '}
-                        {formatDayOfWeekShort(member.weeklyOffDayOfWeek)} • {linkedDevicesCount}{' '}
-                        device(s)
-                      </p>
-                    </div>
-                    <Chip
-                      size="sm"
-                      variant="soft"
-                      color={
-                        todayStatus === 'PRESENT' || todayStatus === 'ON_DUTY'
-                          ? 'success'
-                          : todayStatus === 'WEEKLY_OFF'
-                            ? 'default'
-                            : 'danger'
-                      }
-                    >
-                      {todayStatus}
-                    </Chip>
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-2 text-center text-xs rounded-xl bg-surface-secondary p-2.5 tabular-nums">
-                    <div>
-                      <span className="text-[10px] text-muted block">Present</span>
-                      <span className="font-bold text-success">
-                        {monthlySummary.presentDays}d
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-[10px] text-muted block">Hours</span>
-                      <span className="font-bold">
-                        {formatWorkedDuration(monthlySummary.totalWorkedMinutes)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-[10px] text-muted block">Attendance</span>
-                      <span className="font-bold text-accent">
-                        {monthlySummary.attendancePercent}%
-                      </span>
-                    </div>
-                  </div>
-
-                  {todayLog ? (
-                    <p className="text-[11px] text-muted tabular-nums">
-                      In: {formatIstTime(todayLog.checkInTimestamp)}
-                      {todayLog.checkOutTimestamp
-                        ? ` • Out: ${formatIstTime(todayLog.checkOutTimestamp)}`
-                        : ' (On Duty)'}
-                    </p>
-                  ) : null}
-
-                  <div className="flex gap-2">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      fullWidth
-                      onPress={() => overrideAttendance(member.name, 'CHECK_IN')}
-                    >
-                      Check-In
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      fullWidth
-                      onPress={() => overrideAttendance(member.name, 'CHECK_OUT')}
-                    >
-                      Check-Out
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="danger-soft"
-                      onPress={() => overrideAttendance(member.name, 'CLEAR')}
-                    >
-                      Clear
-                    </Button>
-                  </div>
-                </Card.Content>
-              </Card>
-            ))}
           </div>
+        ) : (
+          <div className="space-y-4">
+            <Card className="border border-border/80 bg-surface-secondary/40">
+              <Card.Content className="p-4 flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-bold">Staff Directory</p>
+                  <p className="text-xs text-muted">
+                    Select any employee to view full attendance, daily-divided salary, leave loss, joining date, Aadhaar KYC & festival bonuses. (Check-In / Check-Out stays in Staff Mode.)
+                  </p>
+                </div>
+              </Card.Content>
+            </Card>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              {summaries.map(({ member, monthlySummary, payroll, todayStatus }) => (
+                <Card
+                  key={member.id}
+                  className="border border-border/80 hover:border-accent/50 transition-colors cursor-pointer"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStaffId(member.id)}
+                    className="w-full text-left"
+                  >
+                    <Card.Content className="p-4 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span
+                            className="h-3.5 w-3.5 rounded-full shrink-0"
+                            style={{ backgroundColor: member.colorHex || '#f59e0b' }}
+                          />
+                          <div className="min-w-0">
+                            <h4 className="text-sm font-bold truncate">{member.name}</h4>
+                            <p className="text-xs text-muted truncate">
+                              {member.roleTitle} • Joined {member.joinedDateKey || '—'}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <Chip
+                            size="sm"
+                            variant="soft"
+                            color={
+                              todayStatus === 'PRESENT' || todayStatus === 'ON_DUTY'
+                                ? 'success'
+                                : todayStatus === 'WEEKLY_OFF'
+                                  ? 'default'
+                                  : 'danger'
+                            }
+                          >
+                            {todayStatus}
+                          </Chip>
+                          <ChevronRight className="h-4 w-4 text-muted" />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2 text-center text-xs rounded-xl bg-surface-secondary p-2.5 tabular-nums">
+                        <div>
+                          <span className="text-[10px] text-muted block">Present / Leave</span>
+                          <span className="font-bold">
+                            <span className="text-success">{monthlySummary.presentDays}d</span> /{' '}
+                            <span className="text-danger">{payroll.leaveDays}L</span>
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] text-muted block">Daily Rate</span>
+                          <span className="font-bold">
+                            ₹{Math.round(payroll.perDaySalary).toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] text-muted block">Earned + Bonus</span>
+                          <span className="font-bold text-accent">
+                            ₹{Math.round(payroll.netPayableTillDate).toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                      </div>
+                    </Card.Content>
+                  </button>
+                </Card>
+              ))}
+            </div>
+          </div>
+        )
+      ) : tab === 'ROSTER' ? (
+        <div className="space-y-5">
+          <Card className="border border-border/80">
+          <Card.Content className="p-3">
+            <Table variant="secondary">
+              <Table.ScrollContainer>
+                <Table.Content aria-label="Staff roster table">
+                  <Table.Header>
+                    <Table.Column isRowHeader>Staff Member</Table.Column>
+                    <Table.Column>Title & Shift</Table.Column>
+                    <Table.Column>Weekly Off</Table.Column>
+                    <Table.Column>Org Role (RBAC)</Table.Column>
+                    <Table.Column>Status</Table.Column>
+                    <Table.Column className="text-right">Edit</Table.Column>
+                  </Table.Header>
+                  <Table.Body>
+                    {roster.map((m) => (
+                      <Table.Row key={m.id} id={m.id}>
+                        <Table.Cell className="font-semibold">
+                          <span
+                            className="inline-block h-2.5 w-2.5 rounded-full mr-2"
+                            style={{ backgroundColor: m.colorHex || '#f59e0b' }}
+                          />
+                          {m.name}
+                        </Table.Cell>
+                        <Table.Cell className="text-xs text-muted">
+                          {m.roleTitle} • {m.shiftLabel}
+                        </Table.Cell>
+                        <Table.Cell className="text-xs">
+                          {formatDayOfWeekShort(m.weeklyOffDayOfWeek)}
+                        </Table.Cell>
+                        <Table.Cell>
+                          <Chip
+                            size="sm"
+                            variant="soft"
+                            color={m.orgRole === 'ADMIN' ? 'accent' : 'default'}
+                          >
+                            {m.orgRole}
+                          </Chip>
+                        </Table.Cell>
+                        <Table.Cell>
+                          <Chip
+                            size="sm"
+                            variant="soft"
+                            color={m.isActive ? 'success' : 'danger'}
+                          >
+                            {m.isActive ? 'ACTIVE' : 'OFFBOARDED'}
+                          </Chip>
+                        </Table.Cell>
+                        <Table.Cell className="text-right">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onPress={() => {
+                              setEditMember(m);
+                              setMemberModal(true);
+                            }}
+                          >
+                            Edit
+                          </Button>
+                        </Table.Cell>
+                      </Table.Row>
+                    ))}
+                  </Table.Body>
+                </Table.Content>
+              </Table.ScrollContainer>
+            </Table>
+          </Card.Content>
+        </Card>
 
           <Card className="border border-border/80">
             <Card.Header className="px-5 pt-5 pb-2">
@@ -557,74 +1039,6 @@ export default function AdminTeamPage() {
             </Card.Content>
           </Card>
         </div>
-      ) : tab === 'ROSTER' ? (
-        <Card className="border border-border/80">
-          <Card.Content className="p-3">
-            <Table variant="secondary">
-              <Table.ScrollContainer>
-                <Table.Content aria-label="Staff roster table">
-                  <Table.Header>
-                    <Table.Column isRowHeader>Staff Member</Table.Column>
-                    <Table.Column>Title & Shift</Table.Column>
-                    <Table.Column>Weekly Off</Table.Column>
-                    <Table.Column>Org Role (RBAC)</Table.Column>
-                    <Table.Column>Status</Table.Column>
-                    <Table.Column className="text-right">Edit</Table.Column>
-                  </Table.Header>
-                  <Table.Body>
-                    {roster.map((m) => (
-                      <Table.Row key={m.id} id={m.id}>
-                        <Table.Cell className="font-semibold">
-                          <span
-                            className="inline-block h-2.5 w-2.5 rounded-full mr-2"
-                            style={{ backgroundColor: m.colorHex || '#f59e0b' }}
-                          />
-                          {m.name}
-                        </Table.Cell>
-                        <Table.Cell className="text-xs text-muted">
-                          {m.roleTitle} • {m.shiftLabel}
-                        </Table.Cell>
-                        <Table.Cell className="text-xs">
-                          {formatDayOfWeekShort(m.weeklyOffDayOfWeek)}
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Chip
-                            size="sm"
-                            variant="soft"
-                            color={m.orgRole === 'ADMIN' ? 'accent' : 'default'}
-                          >
-                            {m.orgRole}
-                          </Chip>
-                        </Table.Cell>
-                        <Table.Cell>
-                          <Chip
-                            size="sm"
-                            variant="soft"
-                            color={m.isActive ? 'success' : 'danger'}
-                          >
-                            {m.isActive ? 'ACTIVE' : 'OFFBOARDED'}
-                          </Chip>
-                        </Table.Cell>
-                        <Table.Cell className="text-right">
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onPress={() => {
-                              setEditMember(m);
-                              setMemberModal(true);
-                            }}
-                          >
-                            Edit
-                          </Button>
-                        </Table.Cell>
-                      </Table.Row>
-                    ))}
-                  </Table.Body>
-                </Table.Content>
-              </Table.ScrollContainer>
-            </Table>
-          </Card.Content>
-        </Card>
       ) : (
         <div className="space-y-4">
           <Card className="border border-border/80">
@@ -758,6 +1172,17 @@ export default function AdminTeamPage() {
 
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1">
+              <Label className="text-xs font-medium">Joining Date</Label>
+              <Input
+                type="date"
+                variant="secondary"
+                value={editMember.joinedDateKey || getIstDateKey()}
+                onChange={(e) =>
+                  setEditMember({ ...editMember, joinedDateKey: e.target.value })
+                }
+              />
+            </div>
+            <div className="space-y-1">
               <Label className="text-xs font-medium">Weekly Off</Label>
               <select
                 value={editMember.weeklyOffDayOfWeek ?? 0}
@@ -774,22 +1199,23 @@ export default function AdminTeamPage() {
                 ))}
               </select>
             </div>
-            <div className="space-y-1">
-              <Label className="text-xs font-medium">KDS Color</Label>
-              <div className="flex gap-1.5 pt-1.5">
-                {KDS_BARISTA_COLORS.map((hex) => (
-                  <button
-                    key={hex}
-                    type="button"
-                    onClick={() => setEditMember({ ...editMember, colorHex: hex })}
-                    style={{ backgroundColor: hex }}
-                    aria-label={`Select color ${hex}`}
-                    className={`h-6 w-6 rounded-full ${
-                      editMember.colorHex === hex ? 'ring-2 ring-foreground ring-offset-2 ring-offset-surface' : ''
-                    }`}
-                  />
-                ))}
-              </div>
+          </div>
+
+          <div className="space-y-1">
+            <Label className="text-xs font-medium">KDS Color</Label>
+            <div className="flex gap-1.5 pt-1">
+              {KDS_BARISTA_COLORS.map((hex) => (
+                <button
+                  key={hex}
+                  type="button"
+                  onClick={() => setEditMember({ ...editMember, colorHex: hex })}
+                  style={{ backgroundColor: hex }}
+                  aria-label={`Select color ${hex}`}
+                  className={`h-6 w-6 rounded-full ${
+                    editMember.colorHex === hex ? 'ring-2 ring-foreground ring-offset-2 ring-offset-surface' : ''
+                  }`}
+                />
+              ))}
             </div>
           </div>
 

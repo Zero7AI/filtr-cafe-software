@@ -14,6 +14,8 @@ import {
 } from '@heroui/react';
 import {
   AlertTriangle,
+  ArrowUpDown,
+  Bell,
   CheckCircle2,
   ClipboardCheck,
   Coffee,
@@ -33,6 +35,7 @@ import {
   buildKitchenAuditCsv,
   calculateTotalUsableQty,
   computeDiffSeverity,
+  defaultAlertRuleForItem,
   formatCompactQty,
   formatHumanUnitQty,
   formatSealedAndOpenedBreakdown,
@@ -45,6 +48,7 @@ import {
   usesSealedOpenedMode,
 } from '@/lib/domain/kitchen';
 import {
+  KitchenAlertRule,
   KitchenInternalCategory,
   KitchenInternalUsageEntry,
   KitchenInventoryItem,
@@ -98,6 +102,8 @@ export default function AdminKitchenPage() {
   const [purchasedInCount, setPurchasedInCount] = useState(0);
   const [varianceRows, setVarianceRows] = useState<KitchenVarianceRow[]>([]);
   const [reorders, setReorders] = useState<KitchenReorderRecommendation[]>([]);
+  const [alertRules, setAlertRules] = useState<Record<string, KitchenAlertRule>>({});
+  const [majorFirstSort, setMajorFirstSort] = useState(true);
   const [internalEntries, setInternalEntries] = useState<KitchenInternalUsageEntry[]>([]);
   const [stockInEvents, setStockInEvents] = useState<StockInEventRow[]>([]);
   const [recentStockInEvents, setRecentStockInEvents] = useState<StockInEventRow[]>([]);
@@ -116,7 +122,17 @@ export default function AdminKitchenPage() {
   const [openRemInput, setOpenRemInput] = useState('0');
   const [wastageInput, setWastageInput] = useState('0');
   const [wastageReasonInput, setWastageReasonInput] = useState('');
+  const [usedSubtractInput, setUsedSubtractInput] = useState('');
   const [savingCount, setSavingCount] = useState(false);
+
+  // Per-SKU Alert Threshold & Supplier Modal
+  const [alertModalRow, setAlertModalRow] = useState<KitchenVarianceRow | null>(null);
+  const [alertThresholdInput, setAlertThresholdInput] = useState('');
+  const [alertMinSealedInput, setAlertMinSealedInput] = useState('');
+  const [alertSupplierInput, setAlertSupplierInput] = useState('');
+  const [alertTierInput, setAlertTierInput] = useState<'1' | '2' | '3'>('2');
+  const [alertNotifyEnabled, setAlertNotifyEnabled] = useState(true);
+  const [savingAlert, setSavingAlert] = useState(false);
 
   // Stock IN (Received Stock) Modal
   const [stockInModal, setStockInModal] = useState(false);
@@ -153,6 +169,7 @@ export default function AdminKitchenPage() {
         setPurchasedInCount(Number(d.purchasedInCount || 0));
         setVarianceRows(d.varianceRows || []);
         setReorders(d.reorderRecommendations || []);
+        setAlertRules(d.alertRules || {});
         setInternalEntries(d.internalEntries || []);
         setStockInEvents(d.stockInEvents || []);
         setRecentStockInEvents(d.recentStockInEvents || d.stockInEvents || []);
@@ -166,6 +183,7 @@ export default function AdminKitchenPage() {
 
   const openPhysicalCountModal = (row: KitchenVarianceRow) => {
     setCountRow(row);
+    setUsedSubtractInput('');
     const usesPacks = usesSealedOpenedMode(row.item.countingMode);
     const cSize = row.cartonSize > 1 ? row.cartonSize : 0;
 
@@ -188,8 +206,8 @@ export default function AdminKitchenPage() {
       setWastageInput(String(row.wastageQty || 0));
       setWastageReasonInput(row.wastageReason || '');
     } else {
-      // Pre-fill from Algorithmic Expected Remaining (Carryover + Stock IN - POS - Self/Sample), never 0!
-      const prefillTotal = row.algoRemainingQty ?? row.availableQty ?? row.openingQty ?? 0;
+      // Pre-fill directly from Available Baseline (Opening Carryover + Stock IN) so staff simply subtract Used Today
+      const prefillTotal = row.availableQty ?? row.openingQty ?? row.algoRemainingQty ?? 0;
       if (usesPacks) {
         const b = formatSealedAndOpenedBreakdown(row.item, prefillTotal);
         if (cSize > 1) {
@@ -207,6 +225,83 @@ export default function AdminKitchenPage() {
       }
       setWastageInput('0');
       setWastageReasonInput('');
+    }
+  };
+
+  const applyUsedSubtraction = (row: KitchenVarianceRow, nextUsedStr: string) => {
+    setUsedSubtractInput(nextUsedStr);
+    const usedNum = Number(nextUsedStr);
+    if (!nextUsedStr.trim() || !Number.isFinite(usedNum) || usedNum < 0) return;
+    const usesPacks = usesSealedOpenedMode(row.item.countingMode);
+    const baselineQty = row.availableQty ?? row.openingQty ?? 0;
+    const cSize = row.cartonSize > 1 ? row.cartonSize : 0;
+    const packSz = row.item.packSize > 0 ? row.item.packSize : 1;
+    // When item uses packs with packSize > 1 and user types small pack delta or unit delta:
+    // If packMode, subtract in base units (unless unitLabel === 'tubs' etc.); provide pack quick pills separately!
+    const nextRemaining = Math.max(0, Math.round((baselineQty - usedNum) * 100) / 100);
+    if (usesPacks) {
+      const b = formatSealedAndOpenedBreakdown(row.item, nextRemaining);
+      if (cSize > 1) {
+        setCartonsCountInput(String(b.cartons));
+        setSealedInput(String(b.loosePacks));
+      } else {
+        setCartonsCountInput('0');
+        setSealedInput(String(b.sealed));
+      }
+      setOpenRemInput(String(b.openedRemaining));
+    } else {
+      setCartonsCountInput('0');
+      setSealedInput('0');
+      setOpenRemInput(String(nextRemaining));
+    }
+    void packSz;
+  };
+
+  const openAlertRuleModal = (row: KitchenVarianceRow) => {
+    const existing = alertRules[row.item.id];
+    const def = defaultAlertRuleForItem(row.item);
+    setAlertModalRow(row);
+    setAlertThresholdInput(String(existing?.alertThresholdQty ?? def.alertThresholdQty ?? row.item.minStockThreshold));
+    setAlertMinSealedInput(
+      existing?.alertMinSealedPacks !== undefined && existing?.alertMinSealedPacks !== null
+        ? String(existing.alertMinSealedPacks)
+        : def.alertMinSealedPacks !== null
+          ? String(def.alertMinSealedPacks)
+          : ''
+    );
+    setAlertSupplierInput(existing?.supplierName || row.supplierName || '');
+    setAlertTierInput(String(existing?.priorityTier ?? def.priorityTier ?? 2) as '1' | '2' | '3');
+    setAlertNotifyEnabled(existing?.notifyEnabled ?? true);
+  };
+
+  const saveAlertRule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!alertModalRow || savingAlert) return;
+    setSavingAlert(true);
+    try {
+      const res = await fetch('/api/admin/kitchen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'saveAlertRule',
+          kitchenItemId: alertModalRow.item.id,
+          alertThresholdQty: Math.max(0, Number(alertThresholdInput || 0)),
+          alertMinSealedPacks: alertMinSealedInput.trim() === '' ? null : Math.max(0, Math.round(Number(alertMinSealedInput))),
+          supplierName: alertSupplierInput.trim(),
+          priorityTier: Number(alertTierInput),
+          notifyEnabled: alertNotifyEnabled,
+        }),
+      });
+      if (res.ok) {
+        pushToast(`Saved alert rule & supplier for ${alertModalRow.item.name}`, 'success');
+        setAlertModalRow(null);
+        loadKitchen();
+      } else {
+        const d = await res.json().catch(() => ({}));
+        pushToast(d.error || 'Failed to save alert rule', 'error');
+      }
+    } finally {
+      setSavingAlert(false);
     }
   };
 
@@ -412,9 +507,23 @@ export default function AdminKitchenPage() {
   }, [loadKitchen, refreshTick]);
 
   const filteredVariance = useMemo(() => {
-    if (sectionFilter === 'ALL') return varianceRows;
-    return varianceRows.filter((r) => r.item.sectionId === sectionFilter);
-  }, [varianceRows, sectionFilter]);
+    const base =
+      sectionFilter === 'ALL'
+        ? [...varianceRows]
+        : varianceRows.filter((r) => r.item.sectionId === sectionFilter);
+    if (!majorFirstSort) return base;
+    return base.sort((a, b) => {
+      const aAlert = a.latestStatus === 'RED' ? 0 : a.latestStatus === 'ORANGE' ? 1 : 2;
+      const bAlert = b.latestStatus === 'RED' ? 0 : b.latestStatus === 'ORANGE' ? 1 : 2;
+      if (aAlert !== bAlert) return aAlert - bAlert;
+      if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
+      const aFlow = (a.purchasedInQty || 0) + (a.totalOutQty || 0) + (a.consumedQty || 0);
+      const bFlow = (b.purchasedInQty || 0) + (b.totalOutQty || 0) + (b.consumedQty || 0);
+      if ((aFlow > 0) !== (bFlow > 0)) return aFlow > 0 ? -1 : 1;
+      if (Math.abs(aFlow - bFlow) > 0.01) return bFlow - aFlow;
+      return a.item.orderIndex - b.item.orderIndex;
+    });
+  }, [varianceRows, sectionFilter, majorFirstSort]);
 
   const filteredCatalog = useMemo(() => {
     if (sectionFilter === 'ALL') return catalog;
@@ -610,26 +719,67 @@ export default function AdminKitchenPage() {
         </div>
       </div>
 
-      {/* Storage Zone Pills */}
-      <div className="flex flex-wrap gap-1.5">
+      {/* Storage Zone Pills + Major-First Sort Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-1.5">
+          <Button
+            size="sm"
+            variant={sectionFilter === 'ALL' ? 'primary' : 'outline'}
+            onPress={() => setSectionFilter('ALL')}
+          >
+            All Zones
+          </Button>
+          {KITCHEN_SECTIONS.map((s) => (
+            <Button
+              key={s.id}
+              size="sm"
+              variant={sectionFilter === s.id ? 'primary' : 'outline'}
+              onPress={() => setSectionFilter(s.id)}
+            >
+              {s.iconEmoji} {s.shortTitle}
+            </Button>
+          ))}
+        </div>
         <Button
           size="sm"
-          variant={sectionFilter === 'ALL' ? 'primary' : 'outline'}
-          onPress={() => setSectionFilter('ALL')}
+          variant={majorFirstSort ? 'primary' : 'outline'}
+          onPress={() => setMajorFirstSort((v) => !v)}
         >
-          All Zones
+          <ArrowUpDown className="h-3.5 w-3.5" />
+          <span>{majorFirstSort ? 'Major & IN/OUT First' : 'Sort: By Zone'}</span>
         </Button>
-        {KITCHEN_SECTIONS.map((s) => (
-          <Button
-            key={s.id}
-            size="sm"
-            variant={sectionFilter === s.id ? 'primary' : 'outline'}
-            onPress={() => setSectionFilter(s.id)}
-          >
-            {s.iconEmoji} {s.shortTitle}
-          </Button>
-        ))}
       </div>
+
+      {/* Red-Flag Order Alert Banner */}
+      {reorders.length > 0 ? (
+        <div className="rounded-2xl border border-danger/40 bg-danger/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="h-5 w-5 text-danger shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <p className="text-xs font-bold text-danger">
+                🚩 {reorders.filter((r) => r.status === 'RED').length} Urgent / {reorders.length} SKUs Need Ordering
+              </p>
+              <p className="text-xs text-foreground truncate">
+                {reorders
+                  .slice(0, 4)
+                  .map(
+                    (r) =>
+                      `${r.item.name}${r.supplierName ? ` (${r.supplierName})` : ''}: ${r.alertReason}`
+                  )
+                  .join(' • ')}
+                {reorders.length > 4 ? ` • +${reorders.length - 4} more` : ''}
+              </p>
+            </div>
+          </div>
+          <Button
+            size="sm"
+            variant="danger-soft"
+            onPress={() => setTab('REORDER')}
+          >
+            View Supplier Order List ({reorders.length})
+          </Button>
+        </div>
+      ) : null}
 
       {loading ? (
         <div className="space-y-3">
@@ -875,6 +1025,20 @@ export default function AdminKitchenPage() {
                                 <ClipboardCheck className="h-3.5 w-3.5 text-accent" />
                                 <span>Closing</span>
                               </Button>
+                              <Button
+                                size="sm"
+                                isIconOnly
+                                variant="outline"
+                                className={
+                                  r.latestStatus !== 'GREEN'
+                                    ? 'border-danger/50 text-danger'
+                                    : ''
+                                }
+                                onPress={() => openAlertRuleModal(r)}
+                                aria-label={`Alert & Supplier rule for ${r.item.name}`}
+                              >
+                                <Bell className="h-3.5 w-3.5" />
+                              </Button>
                             </div>
                           </Table.Cell>
                         </Table.Row>
@@ -1031,20 +1195,44 @@ export default function AdminKitchenPage() {
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
             {filteredReorders.map((rec) => (
-              <Card key={rec.item.id} className="border border-border/80">
+              <Card
+                key={rec.item.id}
+                className={`border ${rec.status === 'RED' ? 'border-danger/50 bg-danger/5' : 'border-warning/40 bg-warning/5'}`}
+              >
                 <Card.Content className="p-4 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-sm">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-sm truncate">
                       {rec.item.iconEmoji} {rec.item.name}
                     </span>
-                    <Chip
-                      size="sm"
-                      variant="soft"
-                      color={rec.status === 'RED' ? 'danger' : 'warning'}
-                    >
-                      {rec.status === 'RED' ? 'URGENT' : 'REORDER'}
-                    </Chip>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <Chip
+                        size="sm"
+                        variant="soft"
+                        color={rec.status === 'RED' ? 'danger' : 'warning'}
+                      >
+                        {rec.status === 'RED' ? 'URGENT' : 'REORDER'}
+                      </Chip>
+                      <Button
+                        size="sm"
+                        isIconOnly
+                        variant="ghost"
+                        onPress={() => {
+                          const matchRow = varianceRows.find((v) => v.item.id === rec.item.id);
+                          if (matchRow) openAlertRuleModal(matchRow);
+                        }}
+                        aria-label={`Edit alert for ${rec.item.name}`}
+                      >
+                        <Bell className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
                   </div>
+                  <p className="text-xs font-semibold text-danger">{rec.alertReason}</p>
+                  <p className="text-xs text-muted tabular-nums">
+                    Supplier:{' '}
+                    <strong className="text-foreground">
+                      {rec.supplierName || 'Assign in Bell Alert'}
+                    </strong>
+                  </p>
                   <p className="text-xs text-muted tabular-nums">
                     Current: <strong className="text-foreground">{rec.currentStock}</strong> / Min:{' '}
                     <strong className="text-foreground">
@@ -1052,9 +1240,9 @@ export default function AdminKitchenPage() {
                     </strong>
                   </p>
                   <p className="text-xs font-bold text-accent tabular-nums">
-                    Suggested Order: {rec.suggestedPurchaseQty} {rec.item.unitLabel}
+                    Order: {rec.suggestedPurchaseQty} {rec.item.unitLabel}
                     {rec.suggestedPacksToOrder > 0
-                      ? ` (${rec.suggestedPacksToOrder} packs)`
+                      ? ` (${rec.suggestedPacksToOrder} ${rec.item.containerLabel || 'packs'})`
                       : ''}
                   </p>
                 </Card.Content>
@@ -1291,8 +1479,14 @@ export default function AdminKitchenPage() {
         {countRow ? (
           <form onSubmit={savePhysicalCount} className="space-y-4">
             <div className="rounded-xl border border-separator bg-surface-secondary/50 p-3 text-xs space-y-1">
+              <p className="font-bold text-foreground">
+                Available Baseline (Carry + IN):{' '}
+                {countRow.availableQty !== null
+                  ? formatSealedAndOpenedBreakdown(countRow.item, countRow.availableQty).primaryLabel
+                  : '0'}
+              </p>
               <p className="text-muted">
-                Formula: Carryover{' '}
+                Carryover{' '}
                 <strong>
                   {countRow.openingQty !== null
                     ? formatHumanUnitQty(countRow.openingQty, countRow.item.unitLabel)
@@ -1302,21 +1496,63 @@ export default function AdminKitchenPage() {
                 <strong className="text-success">
                   {formatHumanUnitQty(countRow.purchasedInQty, countRow.item.unitLabel)}
                 </strong>
-                {' − POS '}
+                {' • POS '}
                 <strong className="text-accent">
                   {formatHumanUnitQty(countRow.posExpectedUsed ?? 0, countRow.item.unitLabel)}
                 </strong>
-                {' − Self/Sample '}
-                <strong className="text-warning">
-                  {formatHumanUnitQty(countRow.internalUsedQty, countRow.item.unitLabel)}
-                </strong>
               </p>
-              <p className="font-bold text-accent">
-                Expected Algorithmic Remaining:{' '}
-                {countRow.algoRemainingQty !== null
-                  ? formatSealedAndOpenedBreakdown(countRow.item, countRow.algoRemainingQty).primaryLabel
-                  : '—'}
-              </p>
+            </div>
+
+            {/* Quick Subtract Used Today from Available Baseline */}
+            <div className="rounded-xl border border-accent/30 bg-accent/5 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <Label className="text-xs font-bold text-accent">
+                  Quick Minus Used Today (−{countRow.item.unitLabel})
+                </Label>
+                <div className="flex items-center gap-1">
+                  {usesSealedOpenedMode(countRow.item.countingMode) && countRow.item.packSize > 1 ? (
+                    [1, 5, 10].map((pk) => (
+                      <Button
+                        key={pk}
+                        size="sm"
+                        variant="outline"
+                        onPress={() => {
+                          const prev = Number(usedSubtractInput || 0);
+                          applyUsedSubtraction(countRow, String(prev + pk * countRow.item.packSize));
+                        }}
+                      >
+                        −{pk} pk
+                      </Button>
+                    ))
+                  ) : (
+                    [1, 5, 10].map((n) => {
+                      const step = countRow.item.unitLabel.toLowerCase() === 'g' || countRow.item.unitLabel.toLowerCase() === 'ml' ? n * 100 : n;
+                      return (
+                        <Button
+                          key={n}
+                          size="sm"
+                          variant="outline"
+                          onPress={() => {
+                            const prev = Number(usedSubtractInput || 0);
+                            applyUsedSubtraction(countRow, String(prev + step));
+                          }}
+                        >
+                          −{step}
+                        </Button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+              <Input
+                type="number"
+                step="0.01"
+                min="0"
+                variant="secondary"
+                value={usedSubtractInput}
+                onChange={(e) => applyUsedSubtraction(countRow, e.target.value)}
+                placeholder={`Enter used ${countRow.item.unitLabel} (e.g. 10 -> subtracts from Stock IN baseline)`}
+              />
             </div>
 
             {usesSealedOpenedMode(countRow.item.countingMode) ? (
@@ -1800,6 +2036,90 @@ export default function AdminKitchenPage() {
             {savingInternal ? 'Logging...' : 'Log Self / Testing / Sample'}
           </Button>
         </form>
+      </AdminModal>
+
+      {/* Per-SKU Alert Rule & Supplier Configuration Modal */}
+      <AdminModal
+        isOpen={!!alertModalRow}
+        onClose={() => setAlertModalRow(null)}
+        title={alertModalRow ? `🔔 ${alertModalRow.item.name} — Reorder Alert & Supplier` : 'Alert Rule'}
+        subtitle="Configure red-flag trigger threshold, sealed-pack alert, and supplier"
+      >
+        {alertModalRow ? (
+          <form onSubmit={saveAlertRule} className="space-y-4">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label className="text-xs font-medium">
+                  Low Qty Alert ({alertModalRow.item.unitLabel})
+                </Label>
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  variant="secondary"
+                  value={alertThresholdInput}
+                  onChange={(e) => setAlertThresholdInput(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs font-medium">
+                  Sealed Pack Trigger (optional)
+                </Label>
+                <Input
+                  type="number"
+                  step="1"
+                  min="0"
+                  variant="secondary"
+                  value={alertMinSealedInput}
+                  onChange={(e) => setAlertMinSealedInput(e.target.value)}
+                  placeholder="e.g. 1 sealed left"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <Label className="text-xs font-medium">Preferred Supplier</Label>
+              <Input
+                type="text"
+                variant="secondary"
+                value={alertSupplierInput}
+                onChange={(e) => setAlertSupplierInput(e.target.value)}
+                placeholder="e.g. Amul Dairy / Metro Wholesale"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <Label className="text-xs font-medium">Priority (Major First Sort)</Label>
+                <select
+                  value={alertTierInput}
+                  onChange={(e) => setAlertTierInput(e.target.value as '1' | '2' | '3')}
+                  aria-label="Priority tier"
+                  className="w-full rounded-xl border border-border bg-surface-secondary px-3 py-2 text-xs text-foreground"
+                >
+                  <option value="1">Tier 1 — Major Core</option>
+                  <option value="2">Tier 2 — Standard</option>
+                  <option value="3">Tier 3 — Low / Misc</option>
+                </select>
+              </div>
+              <div className="flex items-end pb-1">
+                <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={alertNotifyEnabled}
+                    onChange={(e) => setAlertNotifyEnabled(e.target.checked)}
+                    className="h-4 w-4 rounded border-border"
+                  />
+                  <span>Enable Red Flag Alert</span>
+                </label>
+              </div>
+            </div>
+
+            <Button type="submit" variant="primary" fullWidth isDisabled={savingAlert}>
+              {savingAlert ? 'Saving...' : 'Save Alert Rule & Supplier'}
+            </Button>
+          </form>
+        ) : null}
       </AdminModal>
     </div>
   );

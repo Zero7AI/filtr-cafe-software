@@ -1,5 +1,5 @@
 import { getDaysInMonthKey, getIstDayOfWeek } from './ist';
-import { AttendanceLog, ChecklistTask } from './types';
+import { AttendanceLog, ChecklistTask, StaffMemberProfile } from './types';
 
 export type DayAttendanceStatus =
   | 'PRESENT'
@@ -157,6 +157,68 @@ export function buildMonthlySummary(
     completedShifts,
     totalWorkedMinutes,
     attendancePercent,
+  };
+}
+
+export interface MonthlyPayrollSummary {
+  monthKey: string;
+  monthlySalary: number;
+  daysInMonth: number;
+  perDaySalary: number;
+  presentDays: number;
+  weeklyOffDays: number;
+  leaveDays: number;
+  paidDaysTillDate: number;
+  earnedTillDate: number;
+  leaveDeductionAmount: number;
+  bonusThisMonth: number;
+  totalBonusesAllTime: number;
+  netPayableTillDate: number;
+}
+
+export function computeMonthlyPayroll(
+  monthKey: string,
+  summary: MonthlyAttendanceSummary,
+  profile?: StaffMemberProfile | null
+): MonthlyPayrollSummary {
+  const [yStr, mStr] = monthKey.split('-');
+  const year = Number(yStr) || 2026;
+  const month = Number(mStr) || 1;
+  const daysInMonth = Math.max(1, new Date(Date.UTC(year, month, 0)).getUTCDate());
+  const monthlySalary = Math.max(0, Number(profile?.monthlySalary || 0));
+  const perDaySalary = Math.round((monthlySalary / daysInMonth) * 100) / 100;
+  const weeklyOffDays = summary.days.filter((d) => d.status === 'WEEKLY_OFF').length;
+  const leaveDays = summary.absentDays;
+  const paidDaysTillDate = summary.presentDays + weeklyOffDays;
+  const earnedTillDate = Math.round(paidDaysTillDate * perDaySalary * 100) / 100;
+  const leaveDeductionAmount = Math.round(leaveDays * perDaySalary * 100) / 100;
+  const bonuses = profile?.bonuses || [];
+  const bonusThisMonth =
+    Math.round(
+      bonuses
+        .filter((b) => String(b.dateKey || '').startsWith(monthKey))
+        .reduce((acc, b) => acc + Math.max(0, Number(b.amount || 0)), 0) * 100
+    ) / 100;
+  const totalBonusesAllTime =
+    Math.round(
+      bonuses.reduce((acc, b) => acc + Math.max(0, Number(b.amount || 0)), 0) * 100
+    ) / 100;
+  const netPayableTillDate = Math.round((earnedTillDate + bonusThisMonth) * 100) / 100;
+
+  return {
+    monthKey,
+    monthlySalary,
+    daysInMonth,
+    perDaySalary,
+    presentDays: summary.presentDays,
+    weeklyOffDays,
+    leaveDays,
+    paidDaysTillDate,
+    earnedTillDate,
+    leaveDeductionAmount,
+    bonusThisMonth,
+    totalBonusesAllTime,
+    netPayableTillDate,
   };
 }
 

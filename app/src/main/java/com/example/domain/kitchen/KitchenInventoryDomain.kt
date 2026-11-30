@@ -95,6 +95,16 @@ enum class KitchenStockStatus(val id: String, val label: String) {
     }
 }
 
+data class KitchenAlertRule(
+    val itemId: String,
+    val alertThresholdQty: Double? = null,
+    val alertMinSealedPacks: Int? = null,
+    val supplierName: String = "",
+    val notifyEnabled: Boolean = true,
+    val priorityTier: Int = 2, // 1 = Major, 2 = Medium, 3 = Minor
+    val updatedAt: Long = 0L
+)
+
 data class KitchenReorderRecommendation(
     val item: KitchenInventoryItemEntity,
     val currentStock: Double,
@@ -102,7 +112,12 @@ data class KitchenReorderRecommendation(
     val suggestedPurchaseQty: Double,
     val suggestedPacksToOrder: Int,
     val status: KitchenStockStatus,
-    val orderStatusLabel: String
+    val orderStatusLabel: String,
+    val alertReason: String = "",
+    val supplierName: String = "",
+    val sealedPacksRemaining: Int = 0,
+    val priorityTier: Int = 2,
+    val notifyEnabled: Boolean = true
 )
 
 data class KitchenInternalUsageEntry(
@@ -148,7 +163,11 @@ data class KitchenVarianceRow(
     val presentStockQty: Double? = null,
     val presentStockSource: String = "UNSET",
     val doubleCheckDiff: Double? = null,
-    val diffSeverity: String = "NONE"
+    val diffSeverity: String = "NONE",
+    val totalOutQty: Double = 0.0,
+    val priorityTier: Int = 2,
+    val supplierName: String = "",
+    val alertReason: String = ""
 )
 
 object KitchenInventoryCalculator {
@@ -482,6 +501,114 @@ object KitchenInventoryCalculator {
         return "+$packStr $packWord ($humanQty$cartonPart)"
     }
 
+    fun defaultAlertRuleForItem(item: KitchenInventoryItemEntity): KitchenAlertRule {
+        val id = item.id
+        val n = item.name.lowercase(Locale.US)
+        return when {
+            id == "df_french_fries" || n.contains("french fries") -> KitchenAlertRule(
+                itemId = id, alertThresholdQty = item.minStockThreshold, alertMinSealedPacks = 1, priorityTier = 1
+            )
+            id == "rf_paneer" || n.contains("paneer") -> KitchenAlertRule(
+                itemId = id, alertThresholdQty = 200.0, alertMinSealedPacks = null, priorityTier = 1
+            )
+            id == "df_ice" || id == "df_ice_cubes" || Regex("\\bice\\b").containsMatchIn(n) -> KitchenAlertRule(
+                itemId = id, alertThresholdQty = 2000.0, alertMinSealedPacks = null, priorityTier = 1
+            )
+            id == "nt_condensed_milk" || n.contains("condensed milk") -> KitchenAlertRule(
+                itemId = id, alertThresholdQty = 2100.0, alertMinSealedPacks = null, priorityTier = 1
+            )
+            id == "custom_out_milk" || Regex("\\buht\\s*milk|\\bnandini\\b.*\\bmilk\\b|\\bmilk\\b").containsMatchIn(n) &&
+                !n.contains("condensed") -> KitchenAlertRule(
+                itemId = id, alertThresholdQty = 5000.0, alertMinSealedPacks = 1, priorityTier = 1
+            )
+            id in setOf("nt_hazelnut_monin_syrup", "nt_vanilla_monin_syrup", "nt_caramel_monin_syrup") ||
+                n.contains("syrup") -> KitchenAlertRule(
+                itemId = id, alertThresholdQty = 701.0, alertMinSealedPacks = 1, priorityTier = 1
+            )
+            id == "nt_coffee_packets" || n.contains("coffee packet") || n.contains("coffee beans") -> KitchenAlertRule(
+                itemId = id, alertThresholdQty = 6000.0, alertMinSealedPacks = null, priorityTier = 1
+            )
+            id in setOf("df_ice_cream", "df_whipped_cream", "df_mozzarella_cheese", "rf_butter", "nt_bread") -> KitchenAlertRule(
+                itemId = id, alertThresholdQty = item.minStockThreshold, alertMinSealedPacks = null, priorityTier = 1
+            )
+            item.countingMode == KitchenCountingMode.DIRECT_PIECES.id &&
+                (n.contains("cup") || n.contains("straw") || n.contains("spoon") || n.contains("tissue") || n.contains("bag") || n.contains("glove") || n.contains("cap") || n.contains("sachet")) -> KitchenAlertRule(
+                itemId = id, alertThresholdQty = item.minStockThreshold, alertMinSealedPacks = null, priorityTier = 3
+            )
+            else -> KitchenAlertRule(
+                itemId = id, alertThresholdQty = item.minStockThreshold, alertMinSealedPacks = null, priorityTier = 2
+            )
+        }
+    }
+
+    fun computeReorderWithRule(
+        item: KitchenInventoryItemEntity,
+        currentStock: Double,
+        customRule: KitchenAlertRule? = null,
+        explicitSealed: Int? = null,
+        fallbackSupplier: String = ""
+    ): KitchenReorderRecommendation? {
+        val defaultRule = defaultAlertRuleForItem(item)
+        val effMinQty = customRule?.alertThresholdQty ?: defaultRule.alertThresholdQty ?: item.minStockThreshold
+        val effMinSealed = customRule?.alertMinSealedPacks ?: defaultRule.alertMinSealedPacks
+        val effTier = customRule?.priorityTier ?: defaultRule.priorityTier
+        val effSupplier = customRule?.supplierName?.trim().orEmpty().ifBlank { fallbackSupplier.trim() }
+        val notifyEnabled = customRule?.notifyEnabled ?: true
+
+        val mode = KitchenCountingMode.fromId(item.countingMode)
+        val safeUsable = currentStock.coerceAtLeast(0.0)
+        val sealedCount = if (mode.usesSealedOpened) {
+            explicitSealed ?: decomposeUsableToSealedOpened(item, safeUsable).first
+        } else 0
+
+        val qtyStatus = evaluateStockStatus(safeUsable, effMinQty)
+        val sealedTriggered = mode.usesSealedOpened && effMinSealed != null && effMinSealed > 0 && sealedCount <= effMinSealed
+        val isZeroSealedUrgent = mode.usesSealedOpened && effMinSealed != null && effMinSealed > 0 && sealedCount == 0
+
+        val finalStatus = when {
+            safeUsable <= 0.0001 || (isZeroSealedUrgent && effTier == 1 && (item.name.contains("milk", ignoreCase = true) && !item.name.contains("condensed", ignoreCase = true))) -> KitchenStockStatus.RED
+            qtyStatus == KitchenStockStatus.RED -> KitchenStockStatus.RED
+            qtyStatus == KitchenStockStatus.ORANGE || sealedTriggered -> KitchenStockStatus.ORANGE
+            else -> KitchenStockStatus.GREEN
+        }
+        if (finalStatus == KitchenStockStatus.GREEN) return null
+
+        val reason = when {
+            safeUsable <= 0.0001 -> "Out of stock"
+            isZeroSealedUrgent -> "0 sealed ${item.containerLabel.ifBlank { "packs" }} left"
+            sealedTriggered -> "Only $sealedCount sealed ${item.containerLabel.ifBlank { "pack" }} left (order @ ≤$effMinSealed)"
+            else -> "Below ${formatHumanUnitQty(effMinQty, item.unitLabel)}"
+        }
+
+        val target = max(item.targetStockLevel, effMinQty * 1.5)
+        val deficit = max(target - safeUsable, effMinQty)
+        val safePack = if (item.packSize > 0.0) item.packSize else 1.0
+        val packsNeeded = if (mode.usesSealedOpened) {
+            max(1, ceil(deficit / safePack).toInt())
+        } else 0
+        val suggestedQty = if (packsNeeded > 0) {
+            roundTo2Decimals(packsNeeded * safePack)
+        } else {
+            roundTo2Decimals(deficit)
+        }
+        val orderStatus = if (finalStatus == KitchenStockStatus.RED) "URGENT — ORDER NOW" else "REORDER SOON"
+
+        return KitchenReorderRecommendation(
+            item = item,
+            currentStock = roundTo2Decimals(safeUsable),
+            minimumRequiredStock = roundTo2Decimals(effMinQty),
+            suggestedPurchaseQty = suggestedQty,
+            suggestedPacksToOrder = packsNeeded,
+            status = finalStatus,
+            orderStatusLabel = orderStatus,
+            alertReason = reason,
+            supplierName = effSupplier,
+            sealedPacksRemaining = sealedCount,
+            priorityTier = effTier,
+            notifyEnabled = notifyEnabled
+        )
+    }
+
     fun computeVarianceRows(
         items: List<KitchenInventoryItemEntity>,
         openingEntries: List<KitchenInventoryEntryEntity>,
@@ -489,7 +616,9 @@ object KitchenInventoryCalculator {
         posUsageByKitchenId: Map<String, Double> = emptyMap(),
         purchasedInByKitchenId: Map<String, Pair<Double, Double>> = emptyMap(),
         carryoverFromDate: String? = null,
-        internalUsageByKitchenId: Map<String, Double> = emptyMap()
+        internalUsageByKitchenId: Map<String, Double> = emptyMap(),
+        alertRulesById: Map<String, KitchenAlertRule> = emptyMap(),
+        lastSupplierByKitchenId: Map<String, String> = emptyMap()
     ): List<KitchenVarianceRow> {
         val openingByItem = openingEntries.associateBy { it.itemId }
         val closingByItem = closingEntries.associateBy { it.itemId }
@@ -552,9 +681,20 @@ object KitchenInventoryCalculator {
             } else null
             val diffSeverity = computeDiffSeverity(item, doubleCheckDiff, availableQty)
 
+            val totalOutQty = roundTo2Decimals((posExpectedUsed ?: 0.0) + internalUsedQty)
+            val customRule = alertRulesById[item.id]
+            val defaultRule = defaultAlertRuleForItem(item)
+            val effTier = customRule?.priorityTier ?: defaultRule.priorityTier
+            val effSupplier = customRule?.supplierName?.trim().orEmpty()
+                .ifBlank { lastSupplierByKitchenId[item.id].orEmpty() }
+            val explicitSealed = closeEntry?.sealedQty
+            val alertCheck = presentStockQty?.let {
+                computeReorderWithRule(item, it, customRule, explicitSealed, effSupplier)
+            }
             val status = when {
+                alertCheck != null -> alertCheck.status
                 closeEntry != null -> KitchenStockStatus.fromId(closeEntry.stockStatus)
-                algoRemainingQty != null -> evaluateStockStatus(algoRemainingQty, item.minStockThreshold)
+                algoRemainingQty != null -> evaluateStockStatus(algoRemainingQty, customRule?.alertThresholdQty ?: item.minStockThreshold)
                 openEntry != null -> KitchenStockStatus.fromId(openEntry.stockStatus)
                 else -> KitchenStockStatus.GREEN
             }
@@ -585,7 +725,11 @@ object KitchenInventoryCalculator {
                 presentStockQty = presentStockQty,
                 presentStockSource = presentStockSource,
                 doubleCheckDiff = doubleCheckDiff,
-                diffSeverity = diffSeverity
+                diffSeverity = diffSeverity,
+                totalOutQty = totalOutQty,
+                priorityTier = effTier,
+                supplierName = effSupplier,
+                alertReason = alertCheck?.alertReason.orEmpty()
             )
         }
     }
@@ -652,7 +796,7 @@ object KitchenInventorySeedCatalog {
         item("df_sweet_corn", "Sweet Corn", "🌽", KitchenSection.DEEP_FREEZER, KitchenCountingMode.SEALED_AND_GRAMS, "g", "packets", 1000.0, 1000.0, 2000.0, 6),
 
         // ==================== 2. REFRIGERATOR / FREEZER (8 items) ====================
-        item("rf_paneer", "Paneer", "🧈", KitchenSection.REFRIGERATOR_FREEZER, KitchenCountingMode.DIRECT_GRAMS, "g", "", 1.0, 500.0, 1500.0, 1),
+        item("rf_paneer", "Paneer", "🧈", KitchenSection.REFRIGERATOR_FREEZER, KitchenCountingMode.DIRECT_GRAMS, "g", "", 1.0, 200.0, 1000.0, 1),
         item("rf_thousand_island_sauce", "Thousand Island Sauce", "🥣", KitchenSection.REFRIGERATOR_FREEZER, KitchenCountingMode.SEALED_AND_ML, "ml", "bottles", 1000.0, 500.0, 2000.0, 2),
         item("rf_melted_cheese_sauce", "Melted Cheese Sauce", "🧀", KitchenSection.REFRIGERATOR_FREEZER, KitchenCountingMode.SEALED_AND_ML, "ml", "bottles", 1000.0, 500.0, 2000.0, 3),
         item("rf_butter", "Butter", "🧈", KitchenSection.REFRIGERATOR_FREEZER, KitchenCountingMode.SEALED_AND_GRAMS, "g", "packets", 500.0, 500.0, 1500.0, 4),
@@ -675,10 +819,10 @@ object KitchenInventorySeedCatalog {
         item("nt_hot_cups", "Hot Cups", "☕", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 50.0, 200.0, 9),
         item("nt_cold_cups", "Cold Cups", "🥤", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 50.0, 200.0, 10),
         item("nt_cinnamon", "Cinnamon", "🪵", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_GRAMS, "g", "packets", 100.0, 100.0, 300.0, 11),
-        item("nt_condensed_milk", "Condensed Milk", "🥛", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_GRAMS, "g", "packets", 210.0, 420.0, 1260.0, 12),
+        item("nt_condensed_milk", "Condensed Milk", "🥛", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_GRAMS, "g", "packets", 210.0, 2100.0, 6300.0, 12),
         item("nt_dustbin_bags", "Dustbin Bags", "🗑️", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 15.0, 50.0, 13),
         item("nt_bread", "Bread", "🍞", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 20.0, 60.0, 14),
-        item("nt_coffee_packets", "Coffee Packets", "☕", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_GRAMS, "g", "packets", 1000.0, 1000.0, 3000.0, 15),
+        item("nt_coffee_packets", "Coffee Packets", "☕", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_GRAMS, "g", "packets", 1000.0, 6000.0, 12000.0, 15),
         item("nt_tissue_paper", "Tissue Paper", "🧻", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 100.0, 500.0, 16),
         item("nt_sandwich_boxes", "Sandwich Boxes", "🥪", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 30.0, 100.0, 17),
         item("nt_fries_boxes", "Fries Boxes", "🍟", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 30.0, 100.0, 18),
@@ -686,9 +830,9 @@ object KitchenInventorySeedCatalog {
         item("nt_hand_sanitizer", "Hand Sanitizer", "🧴", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_ML, "ml", "bottles", 500.0, 300.0, 1000.0, 20),
         item("nt_cranberry_juice", "Cranberry Juice", "🧃", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_ML, "ml", "bottles", 1000.0, 1000.0, 3000.0, 21),
         item("nt_peri_peri_masala", "Peri Peri Masala", "🌶️", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_GRAMS, "g", "packets", 250.0, 200.0, 500.0, 22),
-        item("nt_hazelnut_monin_syrup", "Hazelnut Monin Syrup", "🌰", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_ML, "ml", "bottles", 700.0, 500.0, 1400.0, 23),
-        item("nt_vanilla_monin_syrup", "Vanilla Monin Syrup", "🌼", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_ML, "ml", "bottles", 700.0, 500.0, 1400.0, 24),
-        item("nt_caramel_monin_syrup", "Caramel Monin Syrup", "🍮", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_ML, "ml", "bottles", 700.0, 500.0, 1400.0, 25),
+        item("nt_hazelnut_monin_syrup", "Hazelnut Monin Syrup", "🌰", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_ML, "ml", "bottles", 700.0, 701.0, 2100.0, 23),
+        item("nt_vanilla_monin_syrup", "Vanilla Monin Syrup", "🌼", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_ML, "ml", "bottles", 700.0, 701.0, 2100.0, 24),
+        item("nt_caramel_monin_syrup", "Caramel Monin Syrup", "🍮", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_ML, "ml", "bottles", 700.0, 701.0, 2100.0, 25),
         item("nt_tomato_sauce_sachets", "Tomato Sauce Sachets", "🍅", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 50.0, 200.0, 26),
         item("nt_sugar_sachets", "Sugar Sachets", "🍬", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.DIRECT_PIECES, "pcs", "", 1.0, 50.0, 200.0, 27),
         item("nt_oil_packets", "Oil Packets", "🫗", KitchenSection.NORMAL_TEMPERATURE, KitchenCountingMode.SEALED_AND_ML, "ml", "packets", 1000.0, 1000.0, 3000.0, 28),

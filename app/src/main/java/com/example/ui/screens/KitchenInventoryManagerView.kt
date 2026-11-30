@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -57,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.entity.KitchenInventoryEntryEntity
 import com.example.data.entity.KitchenInventoryItemEntity
 import com.example.data.entity.KitchenInventoryShiftEntity
+import com.example.domain.kitchen.KitchenAlertRule
 import com.example.domain.kitchen.KitchenCountingMode
 import com.example.domain.kitchen.KitchenInventoryCalculator
 import com.example.domain.kitchen.KitchenSection
@@ -92,7 +94,16 @@ fun KitchenInventoryManagerView(
     ) -> Unit,
     onOpenStockIn: (preselectItemId: String?) -> Unit = {},
     onOpenInternalUsage: () -> Unit = {},
-    onDeleteInternalEntry: (String) -> Unit = {}
+    onDeleteInternalEntry: (String) -> Unit = {},
+    alertRules: Map<String, KitchenAlertRule> = emptyMap(),
+    onSaveAlertRule: (
+        itemId: String,
+        alertThresholdQty: Double?,
+        alertMinSealedPacks: Int?,
+        supplierName: String,
+        notifyEnabled: Boolean,
+        priorityTier: Int
+    ) -> Unit = { _, _, _, _, _, _ -> }
 ) {
     var selectedTab by remember { mutableStateOf(ManagerKitchenTab.COMPARISON) }
     var searchQuery by remember { mutableStateOf("") }
@@ -100,6 +111,7 @@ fun KitchenInventoryManagerView(
     var editingItem by remember { mutableStateOf<KitchenInventoryItemEntity?>(null) }
     var showAddDialog by remember { mutableStateOf(false) }
     var inspectingShift by remember { mutableStateOf<KitchenInventoryShiftEntity?>(null) }
+    var alertRuleItem by remember { mutableStateOf<KitchenInventoryItemEntity?>(null) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Manager Sub-Tab Row
@@ -149,12 +161,16 @@ fun KitchenInventoryManagerView(
                     sectionFilter = sectionFilter,
                     onSectionFilterChanged = { sectionFilter = it },
                     onOpenStockIn = onOpenStockIn,
-                    onOpenInternalUsage = onOpenInternalUsage
+                    onOpenInternalUsage = onOpenInternalUsage,
+                    onEditAlertRule = { alertRuleItem = it }
                 )
             }
 
             ManagerKitchenTab.REORDER -> {
-                ManagerReorderContent(summary = summary)
+                ManagerReorderContent(
+                    summary = summary,
+                    onEditAlertRule = { alertRuleItem = it }
+                )
             }
 
             ManagerKitchenTab.HISTORY -> {
@@ -269,6 +285,18 @@ fun KitchenInventoryManagerView(
             }
         )
     }
+
+    alertRuleItem?.let { targetItem ->
+        KitchenAlertRuleDialog(
+            item = targetItem,
+            existingRule = alertRules[targetItem.id],
+            onDismiss = { alertRuleItem = null },
+            onSave = { minQty, minSealed, supplier, notify, tier ->
+                onSaveAlertRule(targetItem.id, minQty, minSealed, supplier, notify, tier)
+                alertRuleItem = null
+            }
+        )
+    }
 }
 
 @Composable
@@ -279,12 +307,27 @@ private fun ManagerComparisonContent(
     sectionFilter: String,
     onSectionFilterChanged: (String) -> Unit,
     onOpenStockIn: (preselectItemId: String?) -> Unit = {},
-    onOpenInternalUsage: () -> Unit = {}
+    onOpenInternalUsage: () -> Unit = {},
+    onEditAlertRule: (KitchenInventoryItemEntity) -> Unit = {}
 ) {
-    val filteredRows = remember(summary.varianceRows, searchQuery, sectionFilter) {
-        summary.varianceRows.filter { row ->
+    var sortMajorFirst by remember { mutableStateOf(true) }
+    val filteredRows = remember(summary.varianceRows, searchQuery, sectionFilter, sortMajorFirst) {
+        val base = summary.varianceRows.filter { row ->
             (sectionFilter == "ALL" || row.item.sectionId == sectionFilter) &&
                 (searchQuery.isBlank() || row.item.name.contains(searchQuery, ignoreCase = true))
+        }
+        if (sortMajorFirst) {
+            base.sortedWith(
+                compareBy<com.example.domain.kitchen.KitchenVarianceRow> {
+                    if (it.latestStatus == KitchenStockStatus.RED) 0
+                    else if (it.latestStatus == KitchenStockStatus.ORANGE) 1
+                    else 2
+                }.thenBy { it.priorityTier }
+                    .thenByDescending { it.purchasedInQty + it.totalOutQty }
+                    .thenBy { it.item.orderIndex }
+            )
+        } else {
+            base
         }
     }
 
@@ -371,6 +414,60 @@ private fun ManagerComparisonContent(
             )
             Spacer(modifier = Modifier.height(8.dp))
             SectionFilterChipsRow(sectionFilter = sectionFilter, onSelect = onSectionFilterChanged)
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = if (sortMajorFirst) KitchenInk else Color(0xFFF1F5F9),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.clickable { sortMajorFirst = true }
+                ) {
+                    Text(
+                        text = "Major & IN/OUT First",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (sortMajorFirst) Color.White else KitchenInk,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+                Surface(
+                    color = if (!sortMajorFirst) KitchenInk else Color(0xFFF1F5F9),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.clickable { sortMajorFirst = false }
+                ) {
+                    Text(
+                        text = "By Storage Zone",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (!sortMajorFirst) Color.White else KitchenInk,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+            if (summary.reorderList.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    color = Color(0xFFFEF2F2),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, KitchenRed.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "🚨 ${summary.reorderList.size} SKU Alert(s): " +
+                            summary.reorderList.take(3).joinToString(" • ") { r ->
+                                val sup = if (r.supplierName.isNotBlank()) " [${r.supplierName}]" else ""
+                                "${r.item.name} (${r.alertReason}$sup)"
+                            },
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = KitchenRed,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
         }
 
         items(filteredRows) { row ->
@@ -421,22 +518,62 @@ private fun ManagerComparisonContent(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Text(
+                                    text = "${row.item.iconEmoji} ${row.item.name}",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = KitchenInk
+                                )
+                                if (row.priorityTier == 1) {
+                                    Surface(
+                                        color = Color(0xFFE0F2FE),
+                                        shape = RoundedCornerShape(4.dp)
+                                    ) {
+                                        Text(
+                                            text = "MAJOR",
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.Black,
+                                            color = KitchenSky,
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Text(
-                                text = "${row.item.iconEmoji} ${row.item.name}",
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = KitchenInk
-                            )
-                            Text(
-                                text = relationLabel,
+                                text = relationLabel + if (row.supplierName.isNotBlank()) " • Supplier: ${row.supplierName}" else "",
                                 fontSize = 10.sp,
                                 color = KitchenMuted
                             )
+                            if (row.alertReason.isNotBlank()) {
+                                Text(
+                                    text = "Alert: ${row.alertReason}",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = badgeColor
+                                )
+                            }
                         }
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Surface(
+                                color = Color(0xFFFFF7ED),
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, KitchenOrange.copy(alpha = 0.4f)),
+                                modifier = Modifier.clickable { onEditAlertRule(row.item) }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Notifications,
+                                    contentDescription = "Alert rule",
+                                    tint = KitchenOrange,
+                                    modifier = Modifier.padding(4.dp).size(14.dp)
+                                )
+                            }
                             Surface(
                                 color = Color(0xFFF0FDF4),
                                 shape = RoundedCornerShape(6.dp),
@@ -645,7 +782,10 @@ private fun ManagerShiftMiniCard(
 }
 
 @Composable
-private fun ManagerReorderContent(summary: KitchenInventoryDashboardSummary) {
+private fun ManagerReorderContent(
+    summary: KitchenInventoryDashboardSummary,
+    onEditAlertRule: (KitchenInventoryItemEntity) -> Unit = {}
+) {
     val context = LocalContext.current
 
     LazyColumn(
@@ -767,17 +907,165 @@ private fun ManagerReorderContent(summary: KitchenInventoryDashboardSummary) {
                         val packLabel = if (rec.suggestedPacksToOrder > 0) {
                             " (${rec.suggestedPacksToOrder} ${rec.item.containerLabel.ifBlank { "packs" }})"
                         } else ""
-                        Text(
-                            text = "Suggested Order: ${KitchenInventoryCalculator.formatQty(rec.suggestedPurchaseQty, rec.item.unitLabel)}$packLabel",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = KitchenSky
-                        )
+                        if (rec.alertReason.isNotBlank()) {
+                            Text(
+                                text = "Trigger: ${rec.alertReason}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = color
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Order: ${KitchenInventoryCalculator.formatQty(rec.suggestedPurchaseQty, rec.item.unitLabel)}$packLabel",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = KitchenSky
+                                )
+                                Text(
+                                    text = if (rec.supplierName.isNotBlank()) "Supplier: ${rec.supplierName}" else "Supplier: Tap Bell to set",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (rec.supplierName.isNotBlank()) KitchenInk else KitchenMuted
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { onEditAlertRule(rec.item) },
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Icon(Icons.Default.Notifications, contentDescription = null, modifier = Modifier.size(14.dp), tint = KitchenOrange)
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Alert / Supplier", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun KitchenAlertRuleDialog(
+    item: KitchenInventoryItemEntity,
+    existingRule: KitchenAlertRule?,
+    onDismiss: () -> Unit,
+    onSave: (
+        alertThresholdQty: Double?,
+        alertMinSealedPacks: Int?,
+        supplierName: String,
+        notifyEnabled: Boolean,
+        priorityTier: Int
+    ) -> Unit
+) {
+    val defRule = remember(item.id) { KitchenInventoryCalculator.defaultAlertRuleForItem(item) }
+    val initQty = existingRule?.alertThresholdQty ?: defRule.alertThresholdQty ?: item.minStockThreshold
+    val initSealed = existingRule?.alertMinSealedPacks ?: defRule.alertMinSealedPacks
+    var minQtyText by remember(item.id) {
+        mutableStateOf(if (initQty % 1.0 == 0.0) initQty.toLong().toString() else initQty.toString())
+    }
+    var minSealedText by remember(item.id) {
+        mutableStateOf(initSealed?.toString() ?: "")
+    }
+    var supplierText by remember(item.id) {
+        mutableStateOf(existingRule?.supplierName ?: "")
+    }
+    var notifyEnabled by remember(item.id) {
+        mutableStateOf(existingRule?.notifyEnabled ?: true)
+    }
+    var priorityTier by remember(item.id) {
+        mutableStateOf(existingRule?.priorityTier ?: defRule.priorityTier)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text("Alert & Supplier Rule — ${item.name}", fontWeight = FontWeight.Black, fontSize = 15.sp)
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = minQtyText,
+                    onValueChange = { raw -> minQtyText = raw.filter { it.isDigit() || it == '.' } },
+                    label = { Text("Notify if below (${item.unitLabel})") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (KitchenCountingMode.fromId(item.countingMode).usesSealedOpened) {
+                    OutlinedTextField(
+                        value = minSealedText,
+                        onValueChange = { raw -> minSealedText = raw.filter { it.isDigit() } },
+                        label = { Text("Notify if sealed ${item.containerLabel.ifBlank { "packs" }} ≤ (opt)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                OutlinedTextField(
+                    value = supplierText,
+                    onValueChange = { supplierText = it },
+                    label = { Text("Preferred Supplier") },
+                    placeholder = { Text("e.g. Metro Wholesale / Nandini Dairy") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(1 to "Major", 2 to "Medium", 3 to "Minor").forEach { (tier, label) ->
+                        val sel = priorityTier == tier
+                        Surface(
+                            color = if (sel) KitchenInk else Color(0xFFF1F5F9),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f).clickable { priorityTier = tier }
+                        ) {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 7.dp)) {
+                                Text(label, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (sel) Color.White else KitchenInk)
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Push Notification Enabled", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Switch(checked = notifyEnabled, onCheckedChange = { notifyEnabled = it })
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onSave(
+                        minQtyText.toDoubleOrNull(),
+                        minSealedText.toIntOrNull(),
+                        supplierText.trim(),
+                        notifyEnabled,
+                        priorityTier
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = KitchenGreen)
+            ) {
+                Text("Save Rule", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
 }
 
 @Composable

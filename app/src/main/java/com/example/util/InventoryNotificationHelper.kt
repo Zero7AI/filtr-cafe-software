@@ -13,6 +13,8 @@ import com.example.R
 import com.example.data.entity.InventoryItemEntity
 import com.example.data.entity.InventoryUsageEntity
 import com.example.data.entity.calculatePacksAndCost
+import com.example.domain.kitchen.KitchenReorderRecommendation
+import com.example.domain.kitchen.KitchenStockStatus
 
 object InventoryNotificationHelper {
 
@@ -120,6 +122,64 @@ object InventoryNotificationHelper {
         try {
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, builder.build())
             prefs.edit().putLong(KEY_LAST_ALERT_TIME, now).apply()
+        } catch (_: SecurityException) {
+            // Permission not granted on Android 13+
+        }
+    }
+
+    fun checkAndNotifyKitchenAlerts(
+        context: Context,
+        reorderList: List<KitchenReorderRecommendation>,
+        isAdmin: Boolean
+    ) {
+        if (!isAdmin) return
+        val alertItems = reorderList.filter { it.notifyEnabled }
+        if (alertItems.isEmpty()) return
+
+        val signature = alertItems.joinToString("|") { "${it.item.id}:${it.status.id}" }
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prevSig = prefs.getString("last_kitchen_alert_sig", "") ?: ""
+        val lastAt = prefs.getLong("last_kitchen_alert_time", 0L)
+        val now = System.currentTimeMillis()
+        if (signature == prevSig && (now - lastAt) < THROTTLE_INTERVAL_MS) {
+            return
+        }
+
+        val urgentCount = alertItems.count { it.status == KitchenStockStatus.RED }
+        val topNames = alertItems.take(3).joinToString(", ") {
+            val supplier = if (it.supplierName.isNotBlank()) " (${it.supplierName})" else ""
+            "${it.item.name}: ${it.alertReason}$supplier"
+        }
+        val body = if (alertItems.size > 3) "$topNames +${alertItems.size - 3} more" else topNames
+
+        initChannel(context)
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            1002,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(
+                if (urgentCount > 0) "🚨 Kitchen Reorder Flag ($urgentCount urgent, ${alertItems.size} total)"
+                else "⚠️ Kitchen Stock Alert (${alertItems.size} SKUs to order)"
+            )
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+
+        try {
+            NotificationManagerCompat.from(context).notify(1002, builder.build())
+            prefs.edit()
+                .putString("last_kitchen_alert_sig", signature)
+                .putLong("last_kitchen_alert_time", now)
+                .apply()
         } catch (_: SecurityException) {
             // Permission not granted on Android 13+
         }

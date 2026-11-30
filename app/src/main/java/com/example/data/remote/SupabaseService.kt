@@ -1682,6 +1682,25 @@ class SupabaseService private constructor() {
         saveSyncMetadata("kitchen_inv_internal_$dateKey", json)
     }
 
+    suspend fun fetchCloudKitchenAlertRules(): String? = withContext(Dispatchers.IO) {
+        fetchSyncMetadata("kitchen_alert_rules")
+    }
+
+    suspend fun saveCloudKitchenAlertRules(json: String): Result<String> = withContext(Dispatchers.IO) {
+        saveSyncMetadata("kitchen_alert_rules", json)
+    }
+
+    suspend fun fetchCloudStaffProfiles(): String? = withContext(Dispatchers.IO) {
+        fetchSyncMetadata("attendance_staff_profiles")
+    }
+
+    suspend fun saveCloudStaffProfiles(json: String): Result<String> = withContext(Dispatchers.IO) {
+        saveSyncMetadata("attendance_staff_profiles", json)
+    }
+
+    suspend fun uploadStaffKycPhoto(fileName: String, imageBytes: ByteArray): Result<String> =
+        uploadStoryPhoto(fileName, imageBytes)
+
     // ==================== STAFF ATTENDANCE CLOUD SYNC (via sync_metadata) ====================
 
     suspend fun fetchAttendanceStoreConfig(): String? = withContext(Dispatchers.IO) {

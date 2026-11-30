@@ -1034,6 +1034,7 @@ class MainActivity : ComponentActivity() {
                                         val menuItems by viewModel.filteredMenuItems.collectAsStateWithLifecycle()
                                         val allMenuItems by viewModel.activeMasterMenuItems.collectAsStateWithLifecycle()
                                         val archivedMenuItems by viewModel.archivedMenuItemEntities.collectAsStateWithLifecycle()
+                                        val menuCogsMap by viewModel.menuCogsMap.collectAsStateWithLifecycle()
                                         MenuMasterScreen(
                                             state = uiState,
                                             menuItems = menuItems,
@@ -1050,7 +1051,8 @@ class MainActivity : ComponentActivity() {
                                             onRestoreDefaultMenu = { viewModel.restoreDefaultMenu() },
                                             onSyncItemMasterToSheets = { viewModel.syncItemMasterToSheets() },
                                             archivedItems = archivedMenuItems,
-                                            onRestoreArchivedItem = { viewModel.restoreArchivedMenuItem(it) }
+                                            onRestoreArchivedItem = { viewModel.restoreArchivedMenuItem(it) },
+                                            menuCogsMap = menuCogsMap
                                         )
                                     }
                                 }
@@ -1254,6 +1256,7 @@ class MainActivity : ComponentActivity() {
                                     val prevClosingShift by viewModel.previousClosingShift.collectAsStateWithLifecycle()
                                     val prevClosingEntries by viewModel.previousClosingEntries.collectAsStateWithLifecycle()
                                     val menuItemsList by viewModel.activeMasterMenuItems.collectAsStateWithLifecycle()
+                                    val alertRulesMap by viewModel.kitchenAlertRules.collectAsStateWithLifecycle()
 
                                     KitchenInventoryScreen(
                                         isManager = !isStaffMode,
@@ -1326,6 +1329,17 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onDeleteInternalUsage = { entryId ->
                                             viewModel.deleteKitchenInternalUsage(entryId)
+                                        },
+                                        alertRules = alertRulesMap,
+                                        onSaveAlertRule = { itemId, minQty, minSealed, supplier, notify, tier ->
+                                            viewModel.saveKitchenAlertRule(
+                                                itemId = itemId,
+                                                alertThresholdQty = minQty,
+                                                alertMinSealedPacks = minSealed,
+                                                supplierName = supplier,
+                                                notifyEnabled = notify,
+                                                priorityTier = tier
+                                            )
                                         }
                                     )
                                 }
@@ -1346,6 +1360,7 @@ class MainActivity : ComponentActivity() {
                                     val teamRollCall by viewModel.teamRollCall.collectAsStateWithLifecycle()
                                     val selectedCheckInStaffName by viewModel.selectedCheckInStaffName.collectAsStateWithLifecycle()
                                     val onDutyStaffKeys by viewModel.onDutyStaffKeysToday.collectAsStateWithLifecycle()
+                                    val staffProfilesMap by viewModel.staffProfiles.collectAsStateWithLifecycle()
 
                                     AttendanceScreen(
                                         isManager = !isStaffMode,
@@ -1390,6 +1405,19 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onAdminSaveManualAttendance = { dateKey, staffName, checkInMs, checkOutMs, notes ->
                                             viewModel.saveAdminManualAttendance(dateKey, staffName, checkInMs, checkOutMs, notes)
+                                        },
+                                        staffProfiles = staffProfilesMap,
+                                        onSaveStaffProfile = { staffId, salary, phone, aadhaar, notes ->
+                                            viewModel.saveStaffMemberProfileDetails(staffId, salary, phone, aadhaar, notes)
+                                        },
+                                        onUploadStaffAadhaar = { staffId, jpegBytes ->
+                                            viewModel.uploadStaffAadhaarPhoto(staffId, jpegBytes)
+                                        },
+                                        onAddStaffBonus = { staffId, festival, amount, dateKey, note ->
+                                            viewModel.addStaffBonus(staffId, festival, amount, dateKey, note)
+                                        },
+                                        onDeleteStaffBonus = { staffId, bonusId ->
+                                            viewModel.deleteStaffBonus(staffId, bonusId)
                                         }
                                     )
                                 }

@@ -70,6 +70,7 @@ import com.example.data.entity.KitchenInventoryEntryEntity
 import com.example.data.entity.KitchenInventoryItemEntity
 import com.example.data.entity.KitchenInventoryShiftEntity
 import com.example.data.entity.MenuItemEntity
+import com.example.domain.kitchen.KitchenAlertRule
 import com.example.domain.kitchen.KitchenCountingMode
 import com.example.domain.kitchen.KitchenInventoryCalculator
 import com.example.domain.kitchen.KitchenSection
@@ -151,6 +152,15 @@ fun KitchenInventoryScreen(
         note: String
     ) -> Unit = { _, _, _, _, _, _, _ -> },
     onDeleteInternalUsage: (String) -> Unit = {},
+    alertRules: Map<String, KitchenAlertRule> = emptyMap(),
+    onSaveAlertRule: (
+        itemId: String,
+        alertThresholdQty: Double?,
+        alertMinSealedPacks: Int?,
+        supplierName: String,
+        notifyEnabled: Boolean,
+        priorityTier: Int
+    ) -> Unit = { _, _, _, _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     var showStockInDialog by remember { mutableStateOf(false) }
@@ -373,7 +383,9 @@ fun KitchenInventoryScreen(
                     onOpenInternalUsage = {
                         showInternalUsageDialog = true
                     },
-                    onDeleteInternalEntry = onDeleteInternalUsage
+                    onDeleteInternalEntry = onDeleteInternalUsage,
+                    alertRules = alertRules,
+                    onSaveAlertRule = onSaveAlertRule
                 )
             }
         }
@@ -1181,13 +1193,13 @@ private fun KitchenGuidedCountingView(
 
     val mode = KitchenCountingMode.fromId(currentItem.countingMode)
 
-    // Pre-fill existing entry OR Expected Remaining (Carryover + Stock IN - POS), NEVER 0!
+    // Pre-fill Closing from Stock IN / Available baseline (so staff simply subtracts Used Today, e.g. 60 - 10 = 50), NEVER 0!
     val defaultSeedTriple = remember(
         currentItem.id,
         shiftType,
         existingEntry?.checkedAt,
-        currentVarianceRow?.algoRemainingQty,
         currentVarianceRow?.availableQty,
+        currentVarianceRow?.algoRemainingQty,
         prevClosingEntry?.totalUsableQty,
         todayOpeningEntry?.totalUsableQty
     ) {
@@ -1199,12 +1211,12 @@ private fun KitchenGuidedCountingView(
                 ?: 0.0
             KitchenInventoryCalculator.decomposeUsableToSealedOpened(currentItem, qty)
         } else {
-            val expectedQty = currentVarianceRow?.algoRemainingQty
-                ?: currentVarianceRow?.availableQty
+            val baseAvailable = currentVarianceRow?.availableQty
                 ?: todayOpeningEntry?.totalUsableQty
                 ?: prevClosingEntry?.totalUsableQty
+                ?: currentVarianceRow?.algoRemainingQty
                 ?: 0.0
-            KitchenInventoryCalculator.decomposeUsableToSealedOpened(currentItem, expectedQty)
+            KitchenInventoryCalculator.decomposeUsableToSealedOpened(currentItem, baseAvailable)
         }
     }
 
@@ -1466,7 +1478,109 @@ private fun KitchenGuidedCountingView(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Closing Quick-Subtract ("Used Today" from Stock IN baseline)
+                    if (shiftType == KitchenShiftType.CLOSING) {
+                        val baselineQty = currentVarianceRow?.availableQty
+                            ?: todayOpeningEntry?.totalUsableQty
+                            ?: prevClosingEntry?.totalUsableQty
+                            ?: 0.0
+                        if (baselineQty > 0.0) {
+                            var usedTodayText by remember(currentItem.id, existingEntry?.checkedAt) {
+                                mutableStateOf("")
+                            }
+                            fun applyRemainingFromQty(remainingQty: Double) {
+                                val dec = KitchenInventoryCalculator.decomposeUsableToSealedOpened(
+                                    currentItem,
+                                    remainingQty.coerceAtLeast(0.0)
+                                )
+                                sealedQty = dec.first
+                                openedQty = dec.second
+                                val r = dec.third
+                                if (mode == KitchenCountingMode.SEALED_AND_PERCENTAGE) {
+                                    selectedPct = r
+                                } else {
+                                    openedRemainingText = if (r == 0.0) "" else if (r % 1.0 == 0.0) r.toLong().toString() else r.toString()
+                                }
+                            }
+                            Surface(
+                                color = Color(0xFFFFF7ED),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, KitchenOrange.copy(alpha = 0.35f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Quick Minus from Stock IN (${KitchenInventoryCalculator.formatCartonPackSummary(currentItem, baselineQty)})",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = KitchenOrange
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        OutlinedTextField(
+                                            value = usedTodayText,
+                                            onValueChange = { raw ->
+                                                val clean = raw.filter { ch -> ch.isDigit() || ch == '.' }
+                                                usedTodayText = clean
+                                                val uVal = clean.toDoubleOrNull() ?: 0.0
+                                                val deductAmount = if (mode.usesSealedOpened && currentItem.packSize > 1.0) {
+                                                    uVal * currentItem.packSize
+                                                } else {
+                                                    uVal
+                                                }
+                                                applyRemainingFromQty(baselineQty - deductAmount)
+                                            },
+                                            label = {
+                                                Text(
+                                                    if (mode.usesSealedOpened && currentItem.packSize > 1.0)
+                                                        "Used (${currentItem.containerLabel.ifBlank { "packs" }})"
+                                                    else
+                                                        "Used (${currentItem.unitLabel})"
+                                                )
+                                            },
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (mode.usesSealedOpened) {
+                                            listOf(1, 5, 10).forEach { n ->
+                                                Surface(
+                                                    color = Color.White,
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    border = BorderStroke(1.dp, KitchenOrange.copy(alpha = 0.5f)),
+                                                    modifier = Modifier.clickable {
+                                                        val curUsed = usedTodayText.toDoubleOrNull() ?: 0.0
+                                                        val nextUsed = curUsed + n
+                                                        usedTodayText = if (nextUsed % 1.0 == 0.0) nextUsed.toLong().toString() else nextUsed.toString()
+                                                        val deductAmt = if (currentItem.packSize > 1.0) nextUsed * currentItem.packSize else nextUsed
+                                                        applyRemainingFromQty(baselineQty - deductAmt)
+                                                    }
+                                                ) {
+                                                    Text(
+                                                        text = "−$n",
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Black,
+                                                        color = KitchenOrange,
+                                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 10.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                        }
+                    }
+
                     HorizontalDivider(color = KitchenBorder)
                     Spacer(modifier = Modifier.height(14.dp))
 

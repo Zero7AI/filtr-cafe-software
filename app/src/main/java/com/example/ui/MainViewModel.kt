@@ -41,14 +41,19 @@ import com.example.data.entity.KitchenInventoryEntryEntity
 import com.example.data.entity.KitchenInventoryItemEntity
 import com.example.data.entity.KitchenInventoryShiftEntity
 import com.example.data.entity.StaffRosterEntity
+import com.example.data.entity.calculatePacksAndCost
 import com.example.domain.attendance.AttendanceCalculator
 import com.example.domain.attendance.DayAttendanceStatus
 import com.example.domain.inventory.IngredientPriceMatrix
 import com.example.domain.inventory.InventoryAlertRow
 import com.example.domain.attendance.GeofenceCheckResult
 import com.example.domain.attendance.MonthlyAttendanceSummary
+import com.example.domain.attendance.StaffBonusRecord
+import com.example.domain.attendance.StaffMemberProfile
 import com.example.domain.attendance.StoreGeofenceConfig
 import com.example.domain.attendance.TeamRollCallRow
+import com.example.domain.kitchen.KitchenAlertRule
+import com.example.util.InventoryNotificationHelper
 import com.example.domain.inventory.IngredientPriceSummary
 import com.example.domain.inventory.InventoryUsageCalculator
 import com.example.domain.inventory.SkuPriceHistoryMatrix
@@ -443,6 +448,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val inventoryUsages: StateFlow<List<InventoryUsageEntity>> = repository.allInventoryUsages
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val menuCogsMap: StateFlow<Map<Int, Double>> = combine(
+        menuItems,
+        inventoryUsages,
+        inventoryItems
+    ) { menus, usages, invItems ->
+        if (menus.isEmpty() || usages.isEmpty() || invItems.isEmpty()) {
+            emptyMap()
+        } else {
+            menus.mapNotNull { m ->
+                val recipeRows = usages.filter { u ->
+                    u.menuItemId == m.id || u.menuItemName.trim().equals(m.name.trim(), ignoreCase = true)
+                }
+                if (recipeRows.isEmpty()) null
+                else {
+                    var totalCost = 0.0
+                    var matchedAny = false
+                    for (r in recipeRows) {
+                        val inv = invItems.firstOrNull { it.id == r.inventoryItemId }
+                            ?: invItems.firstOrNull { it.name.trim().equals(r.inventoryItemName.trim(), ignoreCase = true) }
+                        if (inv != null) {
+                            matchedAny = true
+                            totalCost += calculatePacksAndCost(r.quantityUsed, r.unit, inv).second
+                        }
+                    }
+                    if (matchedAny) m.id to (kotlin.math.round(totalCost * 100.0) / 100.0) else null
+                }
+            }.toMap()
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
     val inventoryAlerts: StateFlow<List<InventoryAlertRow>> = combine(
         inventoryItems,
         inventoryOrders,
@@ -605,6 +640,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _kitchenInternalEntries = MutableStateFlow<List<KitchenInternalUsageEntry>>(emptyList())
 
+    private fun loadKitchenAlertRulesFromPrefs(): Map<String, KitchenAlertRule> {
+        val raw = prefs.getString("kitchen_alert_rules_json", null) ?: return emptyMap()
+        return repository.parseKitchenAlertRulesJson(raw)
+    }
+
+    private fun saveKitchenAlertRulesToPrefs(rules: Map<String, KitchenAlertRule>) {
+        prefs.edit().putString("kitchen_alert_rules_json", repository.serializeKitchenAlertRulesJson(rules)).apply()
+    }
+
+    private val _kitchenAlertRules = MutableStateFlow(loadKitchenAlertRulesFromPrefs())
+    val kitchenAlertRules: StateFlow<Map<String, KitchenAlertRule>> = _kitchenAlertRules.asStateFlow()
+
+    private fun loadStaffProfilesFromPrefs(): Map<String, StaffMemberProfile> {
+        val raw = prefs.getString("attendance_staff_profiles_json", null) ?: return emptyMap()
+        return repository.parseStaffProfilesJson(raw)
+    }
+
+    private fun saveStaffProfilesToPrefs(profiles: Map<String, StaffMemberProfile>) {
+        prefs.edit().putString("attendance_staff_profiles_json", repository.serializeStaffProfilesJson(profiles)).apply()
+    }
+
+    private val _staffProfiles = MutableStateFlow(loadStaffProfilesFromPrefs())
+    val staffProfiles: StateFlow<Map<String, StaffMemberProfile>> = _staffProfiles.asStateFlow()
+
     private fun loadInternalEntriesFromPrefs(dateKey: String): List<KitchenInternalUsageEntry> {
         val raw = prefs.getString("kitchen_internal_$dateKey", null) ?: return emptyList()
         return repository.parseInternalUsageJson(raw)
@@ -632,6 +691,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private data class KitchenExtraInputs(
         val internalEntries: List<KitchenInternalUsageEntry>,
+        val alertRules: Map<String, KitchenAlertRule>,
         val staffName: String
     )
 
@@ -675,9 +735,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         },
         combine(
             _kitchenInternalEntries,
+            _kitchenAlertRules,
             _uiState.map { it.operatorName.ifBlank { it.currentRole } }.distinctUntilChanged()
-        ) { internalEntries, staffName ->
-            KitchenExtraInputs(internalEntries, staffName)
+        ) { internalEntries, alertRules, staffName ->
+            KitchenExtraInputs(internalEntries, alertRules, staffName)
         }
     ) { base, live, extra ->
         val dateKey = base.dateKey
@@ -833,6 +894,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val openingByItem = openingEntries.filter { it.itemId in activeIds }.associateBy { it.itemId }
         val closingByItem = closingEntries.filter { it.itemId in activeIds }.associateBy { it.itemId }
 
+        val lastSupplierByKitchenId = mutableMapOf<String, String>()
+        for (ev in sortedAllStockIn) {
+            if (ev.kitchenItemId !in lastSupplierByKitchenId &&
+                ev.supplierName.isNotBlank() &&
+                !ev.supplierName.equals("Kitchen Stock IN", ignoreCase = true)
+            ) {
+                lastSupplierByKitchenId[ev.kitchenItemId] = ev.supplierName
+            }
+        }
+
         val varianceRows = KitchenInventoryCalculator.computeVarianceRows(
             items = activeItems,
             openingEntries = effectiveOpeningEntries,
@@ -840,7 +911,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             posUsageByKitchenId = posUsageByKitchenId,
             purchasedInByKitchenId = purchasedInByKitchenId,
             carryoverFromDate = carryoverFromDate,
-            internalUsageByKitchenId = internalUsageByKitchenId
+            internalUsageByKitchenId = internalUsageByKitchenId,
+            alertRulesById = extra.alertRules,
+            lastSupplierByKitchenId = lastSupplierByKitchenId
         )
         val varianceById = varianceRows.associateBy { it.item.id }
 
@@ -848,16 +921,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var outCount = 0
         val reorderList = activeItems.mapNotNull { item ->
             val vr = varianceById[item.id]
-            val currentStock = vr?.closingQty ?: vr?.algoRemainingQty ?: vr?.availableQty ?: vr?.openingQty
+            val currentStock = vr?.presentStockQty ?: vr?.closingQty ?: vr?.algoRemainingQty ?: vr?.availableQty ?: vr?.openingQty
                 ?: return@mapNotNull null
-            val rec = KitchenInventoryCalculator.computeReorderRecommendation(item, currentStock)
+            val rec = KitchenInventoryCalculator.computeReorderWithRule(
+                item = item,
+                currentStock = currentStock,
+                customRule = extra.alertRules[item.id],
+                explicitSealed = vr?.closingSealedQty,
+                fallbackSupplier = lastSupplierByKitchenId[item.id].orEmpty()
+            )
             if (rec != null) {
                 if (rec.status == KitchenStockStatus.RED) outCount++ else if (rec.status == KitchenStockStatus.ORANGE) lowCount++
             }
             rec
-        }.sortedWith(compareBy<com.example.domain.kitchen.KitchenReorderRecommendation> {
-            if (it.status == KitchenStockStatus.RED) 0 else 1
-        }.thenBy { it.item.sectionId }.thenBy { it.item.orderIndex })
+        }.sortedWith(
+            compareBy<com.example.domain.kitchen.KitchenReorderRecommendation> {
+                if (it.status == KitchenStockStatus.RED) 0 else 1
+            }.thenBy { it.priorityTier }.thenBy { it.item.orderIndex }
+        )
+
+        InventoryNotificationHelper.checkAndNotifyKitchenAlerts(
+            context = getApplication(),
+            reorderList = reorderList,
+            isAdmin = _uiState.value.currentRole == "ADMIN"
+        )
 
         val openingPending = KitchenSection.entries.filter { sec ->
             val secItems = activeItems.filter { it.sectionId == sec.id }
@@ -1355,10 +1442,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     repository.startSupabaseListeners(viewModelScope)
                     repository.reconcileChecklistFromCloud(todayDateKey)
                     repository.reconcileKitchenInventoryFromCloud(todayDateKey)
+                    reconcileKitchenAlertRulesFromCloud()
                     refreshPreviousClosingReferenceInternal(todayDateKey)
                     reconcileAttendanceStoreConfigFromCloud()
                     repository.reconcileAttendanceFromCloud(todayDateKey.substring(0, 7))
                     repository.reconcileStaffRosterFromCloud()
+                    reconcileStaffProfilesFromCloud()
                     repository.reconcileKdsClaimsFromCloud()
                 } else {
                     Log.w("MainViewModel", "Supabase init failed — falling back to Firestore")
@@ -5299,6 +5388,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _kitchenInternalEntries.value = loadInternalEntriesFromPrefs(key)
         viewModelScope.launch(Dispatchers.IO) {
             repository.reconcileKitchenInventoryFromCloud(key)
+            reconcileKitchenAlertRulesFromCloud()
             refreshPreviousClosingReferenceInternal(key)
             val cloudInternal = repository.fetchCloudKitchenInternalUsage(key)
             if (cloudInternal != null) {
@@ -5402,6 +5492,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun reconcileKitchenAlertRulesFromCloud() {
+        try {
+            val raw = SupabaseService.getInstance().fetchCloudKitchenAlertRules() ?: return
+            if (raw.isNotBlank() && raw.startsWith("{")) {
+                val cloud = repository.parseKitchenAlertRulesJson(raw)
+                val merged = _kitchenAlertRules.value.toMutableMap()
+                for ((id, cr) in cloud) {
+                    val local = merged[id]
+                    if (local == null || cr.updatedAt >= local.updatedAt) {
+                        merged[id] = cr
+                    }
+                }
+                saveKitchenAlertRulesToPrefs(merged)
+                _kitchenAlertRules.value = merged
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "reconcileKitchenAlertRulesFromCloud failed: ${e.message}")
+        }
+    }
+
+    fun saveKitchenAlertRule(
+        itemId: String,
+        alertThresholdQty: Double?,
+        alertMinSealedPacks: Int?,
+        supplierName: String,
+        notifyEnabled: Boolean,
+        priorityTier: Int
+    ) {
+        if (!requireAdmin("Configuring Kitchen SKU alerts")) return
+        val updatedRule = KitchenAlertRule(
+            itemId = itemId,
+            alertThresholdQty = alertThresholdQty?.takeIf { it >= 0.0 },
+            alertMinSealedPacks = alertMinSealedPacks?.takeIf { it > 0 },
+            supplierName = supplierName.trim(),
+            notifyEnabled = notifyEnabled,
+            priorityTier = priorityTier.coerceIn(1, 3),
+            updatedAt = System.currentTimeMillis()
+        )
+        val nextMap = _kitchenAlertRules.value.toMutableMap().apply {
+            put(itemId, updatedRule)
+        }
+        saveKitchenAlertRulesToPrefs(nextMap)
+        _kitchenAlertRules.value = nextMap
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                SupabaseService.getInstance().saveCloudKitchenAlertRules(
+                    repository.serializeKitchenAlertRulesJson(nextMap)
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "saveKitchenAlertRule sync failed: ${e.message}")
+            }
+            _uiState.update { it.copy(snackbarMessage = "Alert & supplier settings saved") }
+        }
+    }
+
     // ==========================================
     // STAFF ATTENDANCE ACTIONS
     // ==========================================
@@ -5457,6 +5602,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 repository.reconcileAttendanceFromCloud(todayMonth)
             }
             repository.reconcileStaffRosterFromCloud()
+            reconcileStaffProfilesFromCloud()
         }
     }
 
@@ -5755,6 +5901,124 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectManagerAttendanceStaff(staffName: String) {
         _selectedManagerAttendanceStaff.value = staffName
+    }
+
+    private suspend fun reconcileStaffProfilesFromCloud() {
+        try {
+            val raw = SupabaseService.getInstance().fetchCloudStaffProfiles() ?: return
+            if (raw.isNotBlank() && raw.startsWith("{")) {
+                val cloud = repository.parseStaffProfilesJson(raw)
+                val merged = _staffProfiles.value.toMutableMap()
+                for ((id, cp) in cloud) {
+                    val local = merged[id]
+                    if (local == null || cp.updatedAt >= local.updatedAt) {
+                        merged[id] = cp
+                    }
+                }
+                saveStaffProfilesToPrefs(merged)
+                _staffProfiles.value = merged
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "reconcileStaffProfilesFromCloud failed: ${e.message}")
+        }
+    }
+
+    private fun persistAndSyncStaffProfiles(nextMap: Map<String, StaffMemberProfile>) {
+        saveStaffProfilesToPrefs(nextMap)
+        _staffProfiles.value = nextMap
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                SupabaseService.getInstance().saveCloudStaffProfiles(
+                    repository.serializeStaffProfilesJson(nextMap)
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "persistAndSyncStaffProfiles failed: ${e.message}")
+            }
+        }
+    }
+
+    fun saveStaffMemberProfileDetails(
+        staffId: String,
+        monthlySalary: Double,
+        phone: String,
+        aadhaarLast4: String,
+        personalNotes: String
+    ) {
+        if (!requireAdmin("Updating staff payroll & profile")) return
+        val existing = _staffProfiles.value[staffId] ?: StaffMemberProfile(staffId = staffId)
+        val updated = existing.copy(
+            monthlySalary = monthlySalary.coerceAtLeast(0.0),
+            phone = phone.trim(),
+            aadhaarLast4 = aadhaarLast4.trim().take(16),
+            personalNotes = personalNotes.trim(),
+            updatedAt = System.currentTimeMillis()
+        )
+        val nextMap = _staffProfiles.value.toMutableMap().apply { put(staffId, updated) }
+        persistAndSyncStaffProfiles(nextMap)
+        _uiState.update { it.copy(snackbarMessage = "Staff payroll & KYC details saved") }
+    }
+
+    fun uploadStaffAadhaarPhoto(staffId: String, jpegBytes: ByteArray) {
+        if (!requireAdmin("Uploading staff Aadhaar / ID photo")) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val fileName = "staff_aadhaar_${AttendanceCalculator.normalizeStaffKey(staffId)}_${System.currentTimeMillis()}.jpg"
+            val res = SupabaseService.getInstance().uploadStaffKycPhoto(fileName, jpegBytes)
+            res.onSuccess { url ->
+                val existing = _staffProfiles.value[staffId] ?: StaffMemberProfile(staffId = staffId)
+                val updated = existing.copy(
+                    aadhaarPhotoFileName = fileName,
+                    aadhaarPhotoUrl = url,
+                    updatedAt = System.currentTimeMillis()
+                )
+                val nextMap = _staffProfiles.value.toMutableMap().apply { put(staffId, updated) }
+                persistAndSyncStaffProfiles(nextMap)
+                _uiState.update { it.copy(snackbarMessage = "Aadhaar / ID document uploaded") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(snackbarMessage = "Photo upload failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun addStaffBonus(
+        staffId: String,
+        festivalName: String,
+        amount: Double,
+        dateKey: String,
+        note: String
+    ) {
+        if (!requireAdmin("Adding festival bonus")) return
+        if (festivalName.isBlank() || amount <= 0.0) {
+            _uiState.update { it.copy(snackbarMessage = "Enter festival name and valid bonus amount") }
+            return
+        }
+        val existing = _staffProfiles.value[staffId] ?: StaffMemberProfile(staffId = staffId)
+        val rec = StaffBonusRecord(
+            id = "bonus_${System.currentTimeMillis()}",
+            festivalName = festivalName.trim(),
+            amount = amount,
+            dateKey = dateKey.trim().ifBlank { _activeDateKey.value },
+            note = note.trim(),
+            createdAt = System.currentTimeMillis()
+        )
+        val updated = existing.copy(
+            bonuses = listOf(rec) + existing.bonuses,
+            updatedAt = System.currentTimeMillis()
+        )
+        val nextMap = _staffProfiles.value.toMutableMap().apply { put(staffId, updated) }
+        persistAndSyncStaffProfiles(nextMap)
+        _uiState.update { it.copy(snackbarMessage = "Added ₹${amount.toInt()} ${rec.festivalName} bonus") }
+    }
+
+    fun deleteStaffBonus(staffId: String, bonusId: String) {
+        if (!requireAdmin("Removing bonus entry")) return
+        val existing = _staffProfiles.value[staffId] ?: return
+        val updated = existing.copy(
+            bonuses = existing.bonuses.filterNot { it.id == bonusId },
+            updatedAt = System.currentTimeMillis()
+        )
+        val nextMap = _staffProfiles.value.toMutableMap().apply { put(staffId, updated) }
+        persistAndSyncStaffProfiles(nextMap)
+        _uiState.update { it.copy(snackbarMessage = "Bonus record removed") }
     }
 
     // ==================== KDS QUEUE ACTIONS ====================

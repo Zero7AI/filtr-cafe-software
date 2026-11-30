@@ -317,10 +317,12 @@ class DatabaseMigrationAndUiCrashTest {
             TeamRollCallRow(ashaRoster, null, DayAttendanceStatus.ABSENT, ashaSummary)
         )
 
+        var managerMode by androidx.compose.runtime.mutableStateOf(false)
+
         composeTestRule.setContent {
             FiltrTheme {
                 AttendanceScreen(
-                    isManager = true,
+                    isManager = managerMode,
                     currentStaffName = "Rohan",
                     storeConfig = StoreGeofenceConfig(12.9716, 77.5946, 100.0, "FILTR Coffee", 1000L),
                     hasLocationPermission = true,
@@ -351,13 +353,21 @@ class DatabaseMigrationAndUiCrashTest {
             }
         }
 
-        // Staff View renders Check-Out + shared-phone switcher cleanly
+        // Staff View renders Check-Out cleanly
         composeTestRule.onNodeWithText("CHECK OUT (END SHIFT)").assertExists()
 
-        // Manager View -> Roll Call -> Roster & GPS -> Add Staff Dialog
-        composeTestRule.onNodeWithText("Manager View").performClick()
-        composeTestRule.onNodeWithText("Roll Call").assertExists()
-        composeTestRule.onNodeWithText("Roster & GPS").performClick()
+        // Admin Mode opens Staff Directory directly (no My Attendance or Check-In/Out clutter)
+        composeTestRule.runOnUiThread { managerMode = true }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("CHECK OUT (END SHIFT)").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Staff Team (2)").assertExists()
+
+        // Tap Staff Name -> Opens Employee Full Performance & Daily Payroll Detail
+        composeTestRule.onNodeWithText("Rohan").performClick()
+        composeTestRule.onNodeWithText("Earned Till Date").assertExists()
+
+        // Return to directory & verify Add Staff dialog opens cleanly
+        composeTestRule.onNodeWithText("All Staff").performClick()
         composeTestRule.onNodeWithText("Add Staff").performClick()
         composeTestRule.onNodeWithText("Add / Edit Staff Member").assertExists()
     }

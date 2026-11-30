@@ -89,6 +89,7 @@ fun MenuMasterScreen(
     onSyncItemMasterToSheets: () -> Unit = {},
     archivedItems: List<MenuItemEntity> = emptyList(),
     onRestoreArchivedItem: (MenuItemEntity) -> Unit = {},
+    menuCogsMap: Map<Int, Double> = emptyMap(),
     modifier: Modifier = Modifier
 ) {
     val uniqueMenuItems = menuItems.distinctBy { it.name.trim().lowercase() }
@@ -258,6 +259,7 @@ fun MenuMasterScreen(
                             index = index,
                             totalCount = uniqueMenuItems.size,
                             menuItem = menuItem,
+                            cogsCost = menuCogsMap[menuItem.id],
                             onEdit = { onOpenAddEditDialog(menuItem) },
                             onToggleAvailability = { onToggleAvailability(menuItem) },
                             onDelete = { onDeleteItem(menuItem) },
@@ -392,6 +394,7 @@ fun ItemMasterRow(
     index: Int,
     totalCount: Int,
     menuItem: MenuItemEntity,
+    cogsCost: Double? = null,
     onEdit: () -> Unit,
     onToggleAvailability: () -> Unit,
     onDelete: () -> Unit,
@@ -542,6 +545,15 @@ fun ItemMasterRow(
                     fontSize = 13.sp,
                     color = CoffeeBrownPrimary
                 )
+                if (cogsCost != null) {
+                    val marginPct = if (menuItem.price > 0.0) ((menuItem.price - cogsCost) / menuItem.price) * 100.0 else 0.0
+                    Text(
+                        text = "COGS: ₹${String.format(java.util.Locale.US, "%.2f", cogsCost)} • ${String.format(java.util.Locale.US, "%.0f", marginPct)}% margin",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (marginPct >= 60.0) Color(0xFF16A34A) else Color(0xFFD97706)
+                    )
+                }
             }
 
             // Availability & Action Buttons

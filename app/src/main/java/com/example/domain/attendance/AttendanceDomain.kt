@@ -63,6 +63,44 @@ data class TeamRollCallRow(
     val monthlySummary: MonthlyAttendanceSummary
 )
 
+data class StaffBonusRecord(
+    val id: String,
+    val festivalName: String,
+    val amount: Double,
+    val dateKey: String,
+    val note: String = "",
+    val createdAt: Long = 0L
+)
+
+data class StaffMemberProfile(
+    val staffId: String,
+    val monthlySalary: Double = 0.0,
+    val phone: String = "",
+    val aadhaarLast4: String = "",
+    val aadhaarPhotoFileName: String = "",
+    val aadhaarPhotoUrl: String = "",
+    val emergencyContact: String = "",
+    val personalNotes: String = "",
+    val bonuses: List<StaffBonusRecord> = emptyList(),
+    val updatedAt: Long = 0L
+)
+
+data class MonthlyPayrollSummary(
+    val monthKey: String,
+    val monthlySalary: Double,
+    val daysInMonth: Int,
+    val perDaySalary: Double,
+    val presentDays: Int,
+    val weeklyOffDays: Int,
+    val leaveDays: Int,
+    val paidDaysTillDate: Int,
+    val earnedTillDate: Double,
+    val leaveDeductionAmount: Double,
+    val bonusThisMonth: Double,
+    val totalBonusesAllTime: Double,
+    val netPayableTillDate: Double
+)
+
 fun formatDayOfWeekShort(dayOfWeek: Int): String = AttendanceCalculator.formatDayOfWeekShort(dayOfWeek)
 
 object AttendanceCalculator {
@@ -312,5 +350,47 @@ object AttendanceCalculator {
         return sorted.ifEmpty {
             listOf(loggedInOperatorName.trim().takeIf { isRealStaffName(it) } ?: "Staff")
         }
+    }
+
+    fun computeMonthlyPayroll(
+        monthKey: String,
+        summary: MonthlyAttendanceSummary,
+        profile: StaffMemberProfile?
+    ): MonthlyPayrollSummary {
+        val parts = monthKey.split("-")
+        val year = parts.getOrNull(0)?.toIntOrNull() ?: 2026
+        val month = (parts.getOrNull(1)?.toIntOrNull() ?: 1).coerceIn(1, 12)
+        val cal = GregorianCalendar(year, month - 1, 1)
+        val daysInMonth = cal.getActualMaximum(Calendar.DAY_OF_MONTH).coerceAtLeast(1)
+
+        val monthlySalary = (profile?.monthlySalary ?: 0.0).coerceAtLeast(0.0)
+        val perDay = kotlin.math.round((monthlySalary / daysInMonth.toDouble()) * 100.0) / 100.0
+        val weeklyOffDays = summary.days.count { it.status == DayAttendanceStatus.WEEKLY_OFF }
+        val leaveDays = summary.absentDays
+        val paidDaysTillDate = summary.presentDays + weeklyOffDays
+        val earnedTillDate = kotlin.math.round((paidDaysTillDate * perDay) * 100.0) / 100.0
+        val leaveDeduction = kotlin.math.round((leaveDays * perDay) * 100.0) / 100.0
+        val bonuses = profile?.bonuses.orEmpty()
+        val bonusMonth = kotlin.math.round(
+            bonuses.filter { it.dateKey.startsWith(monthKey) }.sumOf { it.amount.coerceAtLeast(0.0) } * 100.0
+        ) / 100.0
+        val bonusAllTime = kotlin.math.round(bonuses.sumOf { it.amount.coerceAtLeast(0.0) } * 100.0) / 100.0
+        val netPayable = kotlin.math.round((earnedTillDate + bonusMonth) * 100.0) / 100.0
+
+        return MonthlyPayrollSummary(
+            monthKey = monthKey,
+            monthlySalary = monthlySalary,
+            daysInMonth = daysInMonth,
+            perDaySalary = perDay,
+            presentDays = summary.presentDays,
+            weeklyOffDays = weeklyOffDays,
+            leaveDays = leaveDays,
+            paidDaysTillDate = paidDaysTillDate,
+            earnedTillDate = earnedTillDate,
+            leaveDeductionAmount = leaveDeduction,
+            bonusThisMonth = bonusMonth,
+            totalBonusesAllTime = bonusAllTime,
+            netPayableTillDate = netPayable
+        )
     }
 }

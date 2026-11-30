@@ -78,6 +78,7 @@ import com.example.domain.attendance.AttendanceCalendarDay
 import com.example.domain.attendance.DayAttendanceStatus
 import com.example.domain.attendance.GeofenceCheckResult
 import com.example.domain.attendance.MonthlyAttendanceSummary
+import com.example.domain.attendance.StaffMemberProfile
 import com.example.domain.attendance.StoreGeofenceConfig
 import com.example.domain.attendance.TeamRollCallRow
 import com.example.domain.attendance.formatDayOfWeekShort
@@ -91,19 +92,19 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val AttendanceBg = Color(0xFFF8FAFC)
-private val AttendanceInk = Color(0xFF09090B)
-private val AttendanceMuted = Color(0xFF64748B)
-private val AttendanceBorder = Color(0xFFE2E8F0)
-private val AttendanceGreen = Color(0xFF16A34A)
-private val AttendanceGreenBg = Color(0xFFDCFCE7)
-private val AttendanceRed = Color(0xFFDC2626)
-private val AttendanceRedBg = Color(0xFFFEE2E2)
-private val AttendanceAmber = Color(0xFFD97706)
-private val AttendanceAmberBg = Color(0xFFFEF3C7)
-private val AttendanceOff = Color(0xFF0284C7)
-private val AttendanceOffBg = Color(0xFFE0F2FE)
-private val AttendanceNeutralBg = Color(0xFFF1F5F9)
+internal val AttendanceBg = Color(0xFFF8FAFC)
+internal val AttendanceInk = Color(0xFF09090B)
+internal val AttendanceMuted = Color(0xFF64748B)
+internal val AttendanceBorder = Color(0xFFE2E8F0)
+internal val AttendanceGreen = Color(0xFF16A34A)
+internal val AttendanceGreenBg = Color(0xFFDCFCE7)
+internal val AttendanceRed = Color(0xFFDC2626)
+internal val AttendanceRedBg = Color(0xFFFEE2E2)
+internal val AttendanceAmber = Color(0xFFD97706)
+internal val AttendanceAmberBg = Color(0xFFFEF3C7)
+internal val AttendanceOff = Color(0xFF0284C7)
+internal val AttendanceOffBg = Color(0xFFE0F2FE)
+internal val AttendanceNeutralBg = Color(0xFFF1F5F9)
 
 private enum class ManagerAttendanceTab(val label: String) {
     ROLL_CALL("Roll Call"),
@@ -169,12 +170,16 @@ fun AttendanceScreen(
         checkOutTimestamp: Long,
         notes: String
     ) -> Unit)? = null,
+    staffProfiles: Map<String, StaffMemberProfile> = emptyMap(),
+    onSaveStaffProfile: (staffId: String, salary: Double, phone: String, aadhaarLast4: String, notes: String) -> Unit = { _, _, _, _, _ -> },
+    onUploadStaffAadhaar: (staffId: String, jpegBytes: ByteArray) -> Unit = { _, _ -> },
+    onAddStaffBonus: (staffId: String, festival: String, amount: Double, dateKey: String, note: String) -> Unit = { _, _, _, _, _ -> },
+    onDeleteStaffBonus: (staffId: String, bonusId: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
-    var isManagerView by remember { mutableStateOf(false) }
-    val effectiveManagerView = isManager && isManagerView
+    // Admin mode NEVER shows personal Check-In / Check-Out or "My Attendance"; staff mode ONLY has check-in/out.
+    val effectiveManagerView = isManager
 
-    var selectedManagerTab by remember { mutableStateOf(ManagerAttendanceTab.ROLL_CALL) }
     var selectedStaffDateKey by remember(selectedMonthKey) { mutableStateOf<String?>(null) }
     var selectedManagerDateKey by remember(selectedMonthKey, selectedManagerStaffName) {
         mutableStateOf<String?>(null)
@@ -188,10 +193,8 @@ fun AttendanceScreen(
     ) {
         AttendanceHeaderCard(
             isManager = isManager,
-            isManagerView = effectiveManagerView,
             currentStaffName = currentStaffName,
             isFetchingLocation = isFetchingLocation,
-            onToggleView = { isManagerView = it },
             onRefreshLocationAndSync = onRefreshLocationAndSync
         )
 
@@ -227,19 +230,17 @@ fun AttendanceScreen(
                     onSelectMonth = onSelectMonth
                 )
             } else {
-                ManagerAttendanceView(
-                    selectedTab = selectedManagerTab,
-                    onSelectTab = { selectedManagerTab = it },
+                ManagerStaffDirectoryAndPayrollView(
                     storeConfig = storeConfig,
                     hasLocationPermission = hasLocationPermission,
                     isFetchingLocation = isFetchingLocation,
                     locationError = locationError,
                     selectedMonthKey = selectedMonthKey,
-                    availableStaffNames = availableStaffNames,
                     selectedManagerStaffName = selectedManagerStaffName,
                     managerSummary = managerSummary,
                     staffRoster = staffRoster,
                     teamRollCall = teamRollCall,
+                    staffProfiles = staffProfiles,
                     selectedDateKey = selectedManagerDateKey,
                     onSelectDateKey = { selectedManagerDateKey = it },
                     onRequestLocationPermission = onRequestLocationPermission,
@@ -273,7 +274,11 @@ fun AttendanceScreen(
                     },
                     onOpenManualAttendanceEdit = if (onAdminSaveManualAttendance != null) {
                         { staffName, day -> editingAttendanceTarget = staffName to day }
-                    } else null
+                    } else null,
+                    onSaveStaffProfile = onSaveStaffProfile,
+                    onUploadStaffAadhaar = onUploadStaffAadhaar,
+                    onAddStaffBonus = onAddStaffBonus,
+                    onDeleteStaffBonus = onDeleteStaffBonus
                 )
             }
 
@@ -302,10 +307,8 @@ fun AttendanceScreen(
 @Composable
 private fun AttendanceHeaderCard(
     isManager: Boolean,
-    isManagerView: Boolean,
     currentStaffName: String,
     isFetchingLocation: Boolean,
-    onToggleView: (Boolean) -> Unit,
     onRefreshLocationAndSync: () -> Unit
 ) {
     Surface(
@@ -325,7 +328,7 @@ private fun AttendanceHeaderCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "FILTR COFFEE • ATTENDANCE",
+                        text = if (isManager) "FILTR COFFEE • STAFF DIRECTORY & PAYROLL" else "FILTR COFFEE • ATTENDANCE",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 0.8.sp,
@@ -333,7 +336,7 @@ private fun AttendanceHeaderCard(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = currentStaffName.ifBlank { "Staff Member" },
+                        text = if (isManager) "Team Performance & Payroll" else currentStaffName.ifBlank { "Staff Member" },
                         fontSize = 20.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = AttendanceInk,
@@ -359,96 +362,17 @@ private fun AttendanceHeaderCard(
                     } else {
                         Icon(
                             imageVector = Icons.Filled.Refresh,
-                            contentDescription = "Refresh GPS and sync",
+                            contentDescription = "Refresh sync",
                             tint = AttendanceInk,
                             modifier = Modifier.size(18.dp)
                         )
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (isFetchingLocation) "Locating" else "Refresh",
+                        text = if (isFetchingLocation) "Syncing" else "Refresh",
                         color = AttendanceInk,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-
-            if (isManager) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilterChip(
-                        selected = !isManagerView,
-                        onClick = { onToggleView(false) },
-                        label = {
-                            Text(
-                                text = "My Attendance",
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 13.sp
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Filled.Person,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = AttendanceInk,
-                            selectedLabelColor = Color.White,
-                            selectedLeadingIconColor = Color.White,
-                            containerColor = AttendanceNeutralBg,
-                            labelColor = AttendanceInk,
-                            iconColor = AttendanceMuted
-                        ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = !isManagerView,
-                            borderColor = AttendanceBorder,
-                            selectedBorderColor = AttendanceInk
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(44.dp)
-                    )
-
-                    FilterChip(
-                        selected = isManagerView,
-                        onClick = { onToggleView(true) },
-                        label = {
-                            Text(
-                                text = "Manager View",
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 13.sp
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Filled.AdminPanelSettings,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = AttendanceInk,
-                            selectedLabelColor = Color.White,
-                            selectedLeadingIconColor = Color.White,
-                            containerColor = AttendanceNeutralBg,
-                            labelColor = AttendanceInk,
-                            iconColor = AttendanceMuted
-                        ),
-                        border = FilterChipDefaults.filterChipBorder(
-                            enabled = true,
-                            selected = isManagerView,
-                            borderColor = AttendanceBorder,
-                            selectedBorderColor = AttendanceInk
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(44.dp)
                     )
                 }
             }
@@ -1029,7 +953,7 @@ private fun ShiftMetricColumn(
 }
 
 @Composable
-private fun MonthlyKpiStrip(summary: MonthlyAttendanceSummary) {
+internal fun MonthlyKpiStrip(summary: MonthlyAttendanceSummary) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1110,7 +1034,7 @@ private fun KpiCard(
 }
 
 @Composable
-private fun MonthlyCalendarAndDetailSection(
+internal fun MonthlyCalendarAndDetailSection(
     monthKey: String,
     summary: MonthlyAttendanceSummary,
     selectedDateKey: String?,
@@ -2008,7 +1932,7 @@ private fun RollCallEmployeeCard(
 }
 
 @Composable
-private fun StaffRosterManagementCard(
+internal fun StaffRosterManagementCard(
     staffRoster: List<StaffRosterEntity>,
     onSaveStaffRosterMember: (
         existingId: String?,
@@ -2211,7 +2135,7 @@ private fun StaffRosterManagementCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun StaffRosterEditorDialog(
+internal fun StaffRosterEditorDialog(
     existingMember: StaffRosterEntity?,
     onDismiss: () -> Unit,
     onSave: (
@@ -2492,7 +2416,7 @@ private fun RosterDialogChip(
 }
 
 @Composable
-private fun StoreGeofenceSettingsCard(
+internal fun StoreGeofenceSettingsCard(
     storeConfig: StoreGeofenceConfig,
     hasLocationPermission: Boolean,
     isFetchingLocation: Boolean,
@@ -2775,7 +2699,7 @@ private fun StaffSelectorRow(
 }
 
 @Composable
-private fun DailyLogsCard(
+internal fun DailyLogsCard(
     staffName: String,
     days: List<AttendanceCalendarDay>
 ) {
