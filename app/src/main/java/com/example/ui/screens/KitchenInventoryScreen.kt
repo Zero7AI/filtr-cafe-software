@@ -70,12 +70,19 @@ import com.example.data.entity.KitchenInventoryEntryEntity
 import com.example.data.entity.KitchenInventoryItemEntity
 import com.example.data.entity.KitchenInventoryShiftEntity
 import com.example.data.entity.MenuItemEntity
+import com.example.domain.kitchen.DailyClosingV2Submission
 import com.example.domain.kitchen.KitchenAlertRule
+import com.example.domain.kitchen.KitchenAuditEntryV2
+import com.example.domain.kitchen.KitchenBalanceV2
+import com.example.domain.kitchen.KitchenClosingRecordV2
+import com.example.domain.kitchen.KitchenClosingStatus
 import com.example.domain.kitchen.KitchenCountingMode
 import com.example.domain.kitchen.KitchenInventoryCalculator
+import com.example.domain.kitchen.KitchenInventoryLedger
 import com.example.domain.kitchen.KitchenSection
 import com.example.domain.kitchen.KitchenShiftType
 import com.example.domain.kitchen.KitchenStockStatus
+import com.example.domain.kitchen.KitchenTrackingType
 import com.example.domain.kitchen.KitchenVarianceRow
 import kotlin.math.abs
 import com.example.ui.KitchenInventoryDashboardSummary
@@ -161,11 +168,37 @@ fun KitchenInventoryScreen(
         notifyEnabled: Boolean,
         priorityTier: Int
     ) -> Unit = { _, _, _, _, _, _ -> },
+    v2Balances: Map<String, KitchenBalanceV2> = emptyMap(),
+    v2Closings: List<KitchenClosingRecordV2> = emptyList(),
+    v2AuditLog: List<KitchenAuditEntryV2> = emptyList(),
+    onRecordStockInV2: (
+        item: KitchenInventoryItemEntity,
+        sealedReceived: Int,
+        unsealedReceived: Int,
+        weightReceived: Double,
+        inputUnit: String,
+        supplierName: String,
+        idempotencyKey: String
+    ) -> Unit = { _, _, _, _, _, _, _ -> },
+    onSubmitDailyClosingV2: (
+        submissions: List<DailyClosingV2Submission>,
+        status: KitchenClosingStatus,
+        idempotencyKey: String
+    ) -> Unit = { _, _, _ -> },
+    onRecordAdminCorrectionV2: (
+        item: KitchenInventoryItemEntity,
+        sealedQty: Int?,
+        hasUnsealed: Boolean?,
+        weightQty: Double?,
+        reason: String,
+        idempotencyKey: String
+    ) -> Unit = { _, _, _, _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     var showStockInDialog by remember { mutableStateOf(false) }
     var stockInPreselectId by remember { mutableStateOf<String?>(null) }
     var showInternalUsageDialog by remember { mutableStateOf(false) }
+    var showDailyClosingV2Dialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
@@ -315,6 +348,9 @@ fun KitchenInventoryScreen(
                     },
                     onOpenInternalUsage = {
                         showInternalUsageDialog = true
+                    },
+                    onOpenDailyClosingV2 = {
+                        showDailyClosingV2Dialog = true
                     }
                 )
             }
@@ -385,7 +421,11 @@ fun KitchenInventoryScreen(
                     },
                     onDeleteInternalEntry = onDeleteInternalUsage,
                     alertRules = alertRules,
-                    onSaveAlertRule = onSaveAlertRule
+                    onSaveAlertRule = onSaveAlertRule,
+                    v2Balances = v2Balances,
+                    v2Closings = v2Closings,
+                    v2AuditLog = v2AuditLog,
+                    onRecordAdminCorrectionV2 = onRecordAdminCorrectionV2
                 )
             }
         }
@@ -400,6 +440,23 @@ fun KitchenInventoryScreen(
             onSubmit = { item, sealedIn, looseIn, rate, supplier ->
                 onRecordStockIn(item, sealedIn, looseIn, rate, supplier)
                 showStockInDialog = false
+            },
+            onSubmitV2 = { item, sealedIn, unsealedIn, weightIn, unit, supplier, idem ->
+                onRecordStockInV2(item, sealedIn, unsealedIn, weightIn, unit, supplier, idem)
+            }
+        )
+    }
+
+    if (showDailyClosingV2Dialog) {
+        KitchenDailyClosingV2Dialog(
+            activeItems = activeItems,
+            v2Balances = v2Balances,
+            varianceRows = summary.varianceRows,
+            v2Closings = v2Closings,
+            onDismiss = { showDailyClosingV2Dialog = false },
+            onSubmit = { submissions, status, idemKey ->
+                onSubmitDailyClosingV2(submissions, status, idemKey)
+                showDailyClosingV2Dialog = false
             }
         )
     }
@@ -425,7 +482,8 @@ private fun KitchenEmployeeDashboard(
     onStartOrResumeShift: (KitchenShiftType) -> Unit,
     onOpenSection: (KitchenShiftType, String) -> Unit,
     onOpenStockIn: (preselectItemId: String?) -> Unit = {},
-    onOpenInternalUsage: () -> Unit = {}
+    onOpenInternalUsage: () -> Unit = {},
+    onOpenDailyClosingV2: () -> Unit = {}
 ) {
     val activeShiftType = remember(summary.openingShift, summary.closingShift) {
         if (summary.openingShift?.status == "IN_PROGRESS" && summary.closingShift == null) {
@@ -567,6 +625,16 @@ private fun KitchenEmployeeDashboard(
                     accentColor = KitchenGreen,
                     icon = Icons.Default.Add,
                     onClick = { onOpenStockIn(null) }
+                )
+
+                ShiftActionButtonCard(
+                    title = "DAILY CLOSING (Quick Count V2)",
+                    subtitle = "Enter remaining sealed + unsealed packets or remaining weight with Draft & Final submit",
+                    isSubmitted = false,
+                    isInProgress = false,
+                    accentColor = KitchenSky,
+                    icon = Icons.Default.CheckCircle,
+                    onClick = onOpenDailyClosingV2
                 )
 
                 ShiftActionButtonCard(
@@ -2141,7 +2209,16 @@ private fun KitchenStockInDialog(
         looseInQty: Double,
         ratePerPack: Double,
         supplierName: String
-    ) -> Unit
+    ) -> Unit,
+    onSubmitV2: (
+        item: KitchenInventoryItemEntity,
+        sealedReceived: Int,
+        unsealedReceived: Int,
+        weightReceived: Double,
+        inputUnit: String,
+        supplierName: String,
+        idempotencyKey: String
+    ) -> Unit = { _, _, _, _, _, _, _ -> }
 ) {
     var search by remember { mutableStateOf("") }
     val filteredItems = remember(activeItems, search) {
@@ -2161,16 +2238,18 @@ private fun KitchenStockInDialog(
     val usesPacks = mode?.usesSealedOpened == true
 
     var sealedIn by remember(selectedId) { mutableIntStateOf(if (usesPacks) 1 else 0) }
+    var addUnsealed by remember(selectedId) { mutableStateOf(false) }
     var looseText by remember(selectedId) { mutableStateOf(if (usesPacks) "0" else "1") }
     var rateText by remember(selectedId) { mutableStateOf("") }
     var supplierText by remember { mutableStateOf("Kitchen Stock IN") }
+    var idemKey by remember(selectedId) { mutableStateOf("si_and_${System.currentTimeMillis()}") }
 
     val safePack = if ((selectedItem?.packSize ?: 1.0) > 0.0) (selectedItem?.packSize ?: 1.0) else 1.0
     val totalSealedIn = sealedIn
 
     val looseVal = looseText.toDoubleOrNull() ?: 0.0
     val addedTotal = if (selectedItem == null) 0.0 else if (usesPacks) {
-        (totalSealedIn * safePack) + looseVal
+        (totalSealedIn * safePack) + looseVal + (if (addUnsealed) safePack else 0.0)
     } else if (looseVal > 0.0) {
         looseVal
     } else {
@@ -2238,14 +2317,32 @@ private fun KitchenStockInDialog(
                             value = sealedIn,
                             onChange = { sealedIn = it.coerceAtLeast(0) }
                         )
-                        OutlinedTextField(
-                            value = looseText,
-                            onValueChange = { raw -> looseText = raw.filter { ch -> ch.isDigit() || ch == '.' } },
-                            label = { Text("+ Extra Loose (${item.unitLabel})") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { addUnsealed = false },
+                                border = BorderStroke(1.dp, if (!addUnsealed) KitchenGreen else KitchenBorder),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Unsealed: NO", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                            Button(
+                                onClick = { addUnsealed = true },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (addUnsealed) KitchenGreen else Color(0xFFE2E8F0)
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    "Unsealed: +1",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (addUnsealed) Color.White else KitchenInk
+                                )
+                            }
+                        }
                     } else {
                         OutlinedTextField(
                             value = looseText,
@@ -2311,6 +2408,27 @@ private fun KitchenStockInDialog(
             Button(
                 onClick = {
                     selectedItem?.let { item ->
+                        if (usesPacks) {
+                            onSubmitV2(
+                                item,
+                                totalSealedIn,
+                                if (addUnsealed) 1 else 0,
+                                0.0,
+                                item.unitLabel,
+                                supplierText.trim(),
+                                idemKey
+                            )
+                        } else {
+                            onSubmitV2(
+                                item,
+                                0,
+                                0,
+                                looseVal,
+                                item.unitLabel,
+                                supplierText.trim(),
+                                idemKey
+                            )
+                        }
                         onSubmit(
                             item,
                             totalSealedIn,
@@ -2320,10 +2438,10 @@ private fun KitchenStockInDialog(
                         )
                     }
                 },
-                enabled = selectedItem != null && addedTotal > 0.0,
+                enabled = selectedItem != null && (addedTotal > 0.0 || (usesPacks && (totalSealedIn > 0 || addUnsealed))),
                 colors = ButtonDefaults.buttonColors(containerColor = KitchenGreen)
             ) {
-                Text("Add Stock IN", fontWeight = FontWeight.Bold)
+                Text("SUBMIT STOCK", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
@@ -2558,4 +2676,197 @@ internal fun formatKitchenTime(ms: Long): String {
     } catch (_: Exception) {
         "--:--"
     }
+}
+
+@Composable
+private fun KitchenDailyClosingV2Dialog(
+    activeItems: List<KitchenInventoryItemEntity>,
+    v2Balances: Map<String, KitchenBalanceV2>,
+    varianceRows: List<KitchenVarianceRow>,
+    v2Closings: List<KitchenClosingRecordV2>,
+    onDismiss: () -> Unit,
+    onSubmit: (
+        submissions: List<DailyClosingV2Submission>,
+        status: KitchenClosingStatus,
+        idempotencyKey: String
+    ) -> Unit
+) {
+    var search by remember { mutableStateOf("") }
+    var sealedInputs by remember { mutableStateOf(mapOf<String, String>()) }
+    var unsealedInputs by remember { mutableStateOf(mapOf<String, Boolean>()) }
+    var weightInputs by remember { mutableStateOf(mapOf<String, String>()) }
+    var idemKey by remember { mutableStateOf("dc_and_${System.currentTimeMillis()}") }
+
+    val closingBySku = remember(v2Closings) { v2Closings.associateBy { it.skuId } }
+
+    val filtered = remember(activeItems, search) {
+        if (search.isBlank()) activeItems
+        else activeItems.filter { it.name.contains(search, ignoreCase = true) }
+    }
+
+    val validationErrors = remember(activeItems, v2Balances, varianceRows, sealedInputs, unsealedInputs, weightInputs) {
+        val errs = mutableMapOf<String, String>()
+        activeItems.forEach { item ->
+            val tType = KitchenInventoryLedger.getTrackingType(item.countingMode)
+            val bal = v2Balances[item.id] ?: KitchenInventoryLedger.createEmptyBalance(item)
+            if (tType == KitchenTrackingType.PACKET) {
+                val raw = sealedInputs[item.id].orEmpty().trim()
+                val hasUn = unsealedInputs[item.id] == true
+                if (raw.isNotEmpty() || hasUn) {
+                    val sVal = if (raw.isEmpty()) 0 else raw.toIntOrNull()
+                    if (sVal == null || sVal < 0) {
+                        errs[item.id] = "Sealed count must be 0 or more."
+                    } else if (v2Balances.containsKey(item.id) && sVal + (if (hasUn) 1 else 0) > bal.totalPackets) {
+                        errs[item.id] = "Exceeds available (${bal.totalPackets} pkts)."
+                    }
+                }
+            } else {
+                val raw = weightInputs[item.id].orEmpty().trim()
+                if (raw.isNotEmpty()) {
+                    val wVal = raw.toDoubleOrNull()
+                    if (wVal == null || wVal < 0.0) {
+                        errs[item.id] = "Remaining weight cannot be negative."
+                    } else if (v2Balances.containsKey(item.id) && wVal > bal.weightQty + 0.001) {
+                        errs[item.id] = "Exceeds available (${bal.weightQty} ${item.unitLabel})."
+                    }
+                }
+            }
+        }
+        errs
+    }
+
+    val preparedSubmissions = remember(activeItems, sealedInputs, unsealedInputs, weightInputs, closingBySku) {
+        activeItems.mapNotNull { item ->
+            if (closingBySku[item.id]?.status == KitchenClosingStatus.FINAL) return@mapNotNull null
+            val tType = KitchenInventoryLedger.getTrackingType(item.countingMode)
+            if (tType == KitchenTrackingType.PACKET) {
+                val raw = sealedInputs[item.id].orEmpty().trim()
+                val hasUn = unsealedInputs[item.id] == true
+                if (raw.isEmpty() && !hasUn) return@mapNotNull null
+                val sVal = if (raw.isEmpty()) 0 else (raw.toIntOrNull() ?: return@mapNotNull null)
+                DailyClosingV2Submission(item = item, closingSealed = sVal, hasUnsealed = hasUn)
+            } else {
+                val raw = weightInputs[item.id].orEmpty().trim()
+                if (raw.isEmpty()) return@mapNotNull null
+                val wVal = raw.toDoubleOrNull() ?: return@mapNotNull null
+                DailyClosingV2Submission(item = item, closingWeight = wVal)
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Daily Closing Count", fontWeight = FontWeight.Black, fontSize = 16.sp) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    label = { Text("Filter SKUs") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                filtered.forEach { item ->
+                    val tType = KitchenInventoryLedger.getTrackingType(item.countingMode)
+                    val bal = v2Balances[item.id]
+                    val rec = closingBySku[item.id]
+                    val isFinal = rec?.status == KitchenClosingStatus.FINAL
+                    val err = validationErrors[item.id]
+                    Surface(
+                        color = if (err != null) Color(0xFFFEF2F2) else Color.White,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, if (err != null) KitchenRed else KitchenBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("${item.iconEmoji} ${item.name}", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = KitchenInk)
+                            if (bal != null) {
+                                Text(
+                                    text = "Available: ${KitchenInventoryLedger.formatBalanceSummary(bal)}",
+                                    fontSize = 11.sp,
+                                    color = KitchenMuted
+                                )
+                            }
+                            if (rec != null && rec.status == KitchenClosingStatus.FINAL) {
+                                Text(
+                                    text = if (tType == KitchenTrackingType.PACKET) {
+                                        "Finalized (${rec.closingSealed} sealed + ${rec.closingUnsealed} unsealed) • Consumed: ${rec.consumption.toInt()} pkts"
+                                    } else {
+                                        "Finalized (${rec.closingWeight} ${item.unitLabel}) • Consumed: ${rec.consumption} ${item.unitLabel}"
+                                    },
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = KitchenGreen
+                                )
+                            } else if (tType == KitchenTrackingType.PACKET) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    OutlinedTextField(
+                                        value = sealedInputs[item.id].orEmpty(),
+                                        onValueChange = { raw ->
+                                            val clean = raw.filter { it.isDigit() }
+                                            sealedInputs = sealedInputs + (item.id to clean)
+                                        },
+                                        label = { Text("Sealed Left") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    val unsealedOn = unsealedInputs[item.id] == true
+                                    OutlinedButton(
+                                        onClick = { unsealedInputs = unsealedInputs + (item.id to !unsealedOn) }
+                                    ) {
+                                        Text(if (unsealedOn) "Unsealed: YES" else "Unsealed: NO", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            } else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    OutlinedTextField(
+                                        value = weightInputs[item.id].orEmpty(),
+                                        onValueChange = { raw ->
+                                            val clean = raw.filter { it.isDigit() || it == '.' }
+                                            weightInputs = weightInputs + (item.id to clean)
+                                        },
+                                        label = { Text("Remaining (${item.unitLabel})") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(item.unitLabel, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = KitchenInk)
+                                }
+                            }
+                            if (err != null) {
+                                Text(err, fontSize = 11.sp, fontWeight = FontWeight.Bold, color = KitchenRed)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { onSubmit(preparedSubmissions, KitchenClosingStatus.DRAFT, idemKey) },
+                    enabled = preparedSubmissions.isNotEmpty() && validationErrors.isEmpty()
+                ) {
+                    Text("Save Draft", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = { onSubmit(preparedSubmissions, KitchenClosingStatus.FINAL, idemKey) },
+                    enabled = preparedSubmissions.isNotEmpty() && validationErrors.isEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = KitchenSky)
+                ) {
+                    Text("Submit (${preparedSubmissions.size})", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
 }

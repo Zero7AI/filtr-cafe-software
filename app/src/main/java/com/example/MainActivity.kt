@@ -1257,6 +1257,9 @@ class MainActivity : ComponentActivity() {
                                     val prevClosingEntries by viewModel.previousClosingEntries.collectAsStateWithLifecycle()
                                     val menuItemsList by viewModel.activeMasterMenuItems.collectAsStateWithLifecycle()
                                     val alertRulesMap by viewModel.kitchenAlertRules.collectAsStateWithLifecycle()
+                                    val v2Balances by viewModel.kitchenV2Balances.collectAsStateWithLifecycle()
+                                    val v2Closings by viewModel.kitchenV2Closings.collectAsStateWithLifecycle()
+                                    val v2AuditLog by viewModel.kitchenV2AuditLog.collectAsStateWithLifecycle()
 
                                     KitchenInventoryScreen(
                                         isManager = !isStaffMode,
@@ -1339,6 +1342,37 @@ class MainActivity : ComponentActivity() {
                                                 supplierName = supplier,
                                                 notifyEnabled = notify,
                                                 priorityTier = tier
+                                            )
+                                        },
+                                        v2Balances = v2Balances,
+                                        v2Closings = v2Closings,
+                                        v2AuditLog = v2AuditLog,
+                                        onRecordStockInV2 = { item, sealedRec, unsealedRec, weightRec, inputUnit, supplier, idemKey ->
+                                            viewModel.recordKitchenStockInV2(
+                                                item = item,
+                                                sealedReceived = sealedRec,
+                                                unsealedReceived = unsealedRec,
+                                                weightReceived = weightRec,
+                                                inputUnit = inputUnit,
+                                                supplierName = supplier,
+                                                idempotencyKey = idemKey
+                                            )
+                                        },
+                                        onSubmitDailyClosingV2 = { submissions, status, idemKey ->
+                                            viewModel.submitKitchenDailyClosingV2(
+                                                submissions = submissions,
+                                                status = status,
+                                                idempotencyKey = idemKey
+                                            )
+                                        },
+                                        onRecordAdminCorrectionV2 = { item, sealedQty, hasUnsealed, weightQty, reason, idemKey ->
+                                            viewModel.recordAdminStockCorrectionV2(
+                                                item = item,
+                                                sealedQty = sealedQty,
+                                                hasUnsealed = hasUnsealed,
+                                                weightQty = weightQty,
+                                                reason = reason,
+                                                idempotencyKey = idemKey
                                             )
                                         }
                                     )

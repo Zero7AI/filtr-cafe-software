@@ -399,3 +399,70 @@ export interface AppUpdatePolicy {
   apk_file_name: string;
   apk_size_bytes: number;
 }
+
+export type KitchenTrackingType = 'PACKET' | 'WEIGHT';
+
+export interface KitchenBalanceRecord {
+  skuId: string;
+  trackingType: KitchenTrackingType;
+  sealedQty: number;
+  unsealedQty: 0 | 1;
+  weightQty: number;
+  unitLabel: string;
+  lastUpdatedAt: number;
+  lastUpdatedBy: string;
+}
+
+export interface KitchenStockInTx {
+  id: string;
+  idempotencyKey: string;
+  skuId: string;
+  skuName: string;
+  businessDate: string;
+  trackingType: KitchenTrackingType;
+  sealedReceived: number;
+  unsealedReceived: 0 | 1;
+  weightReceived: number;
+  unitLabel: string;
+  supplierName: string;
+  staffName: string;
+  timestamp: number;
+}
+
+export interface KitchenClosingRecord {
+  id: string;
+  idempotencyKey: string;
+  skuId: string;
+  skuName: string;
+  businessDate: string;
+  trackingType: KitchenTrackingType;
+  openingSealed: number;
+  openingUnsealed: 0 | 1;
+  openingWeight: number;
+  receivedSealed: number;
+  receivedUnsealed: number;
+  receivedWeight: number;
+  closingSealed: number;
+  closingUnsealed: 0 | 1;
+  closingWeight: number;
+  consumptionQty: number;
+  status: 'DRAFT' | 'FINAL';
+  staffName: string;
+  timestamp: number;
+}
+
+export interface KitchenAuditEntry {
+  id: string;
+  idempotencyKey?: string;
+  skuId: string;
+  skuName: string;
+  businessDate: string;
+  actionType: 'STOCK_IN' | 'DAILY_CLOSING' | 'ADMIN_CORRECTION';
+  previousBalance: KitchenBalanceRecord;
+  newBalance: KitchenBalanceRecord;
+  deltaSummary: string;
+  reason: string;
+  actorName: string;
+  actorRole: 'STAFF' | 'ADMIN';
+  timestamp: number;
+}

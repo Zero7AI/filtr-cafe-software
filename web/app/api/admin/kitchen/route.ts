@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/admin-auth';
 import {
+  loadKitchenV2StateServer,
+  recordAdminCorrectionV2Server,
+  recordStockInV2Server,
+  submitDailyClosingV2Server,
+} from '@/lib/domain/kitchen-store';
+import {
   calculatePacksAndCost,
   computeIngredientUsage,
   extractExplicitPackUnit,
@@ -403,6 +409,7 @@ export async function GET(request: NextRequest) {
     const archivedMenuSet = new Set(
       (archivedMenuNames || []).map((n) => String(n).trim().toLowerCase())
     );
+    const v2State = await loadKitchenV2StateServer(dateKey);
 
     return NextResponse.json({
       dateKey,
@@ -424,6 +431,7 @@ export async function GET(request: NextRequest) {
         (m) => !archivedMenuSet.has(String(m.name || '').trim().toLowerCase())
       ),
       relationsSummary,
+      v2State,
     });
   } catch (err) {
     return NextResponse.json(
@@ -1104,6 +1112,92 @@ export async function POST(request: NextRequest) {
         createdCount: result.created.length,
         createdNames: result.created.map((c) => c.name),
         skipped: result.skipped,
+      });
+    }
+
+    if (action === 'recordStockInV2') {
+      const result = await recordStockInV2Server({
+        skuId: String(body?.skuId || '').trim(),
+        businessDate: body?.businessDate ? String(body.businessDate).trim() : undefined,
+        idempotencyKey: String(body?.idempotencyKey || '').trim(),
+        sealedReceived:
+          body?.sealedReceived !== undefined ? Number(body.sealedReceived) : undefined,
+        unsealedReceived:
+          body?.unsealedReceived !== undefined ? Number(body.unsealedReceived) : undefined,
+        weightReceived:
+          body?.weightReceived !== undefined ? Number(body.weightReceived) : undefined,
+        inputUnit: body?.inputUnit ? String(body.inputUnit).trim() : undefined,
+        supplierName: body?.supplierName ? String(body.supplierName).trim() : '',
+        staffName: String(body?.staffName || auth.session.operatorName || 'Admin').trim(),
+        actorRole: 'ADMIN',
+      });
+      if (!result.ok) {
+        return NextResponse.json(
+          { error: result.error || 'Stock In failed' },
+          { status: result.status || 400 }
+        );
+      }
+      return NextResponse.json({
+        success: true,
+        duplicate: Boolean(result.duplicate),
+        balance: result.balance,
+        tx: result.tx,
+      });
+    }
+
+    if (action === 'submitDailyClosingV2' || action === 'saveClosingDraftV2') {
+      const items = Array.isArray(body?.items) ? body.items : [];
+      const result = await submitDailyClosingV2Server({
+        businessDate: body?.businessDate ? String(body.businessDate).trim() : undefined,
+        idempotencyKey: String(body?.idempotencyKey || '').trim(),
+        status: action === 'saveClosingDraftV2' ? 'DRAFT' : 'FINAL',
+        staffName: String(body?.staffName || auth.session.operatorName || 'Admin').trim(),
+        actorRole: 'ADMIN',
+        items: items.map((entry: Record<string, unknown>) => ({
+          skuId: String(entry?.skuId || '').trim(),
+          sealed: entry?.sealed !== undefined ? Number(entry.sealed) : undefined,
+          hasUnsealed:
+            entry?.hasUnsealed !== undefined ? Boolean(entry.hasUnsealed) : undefined,
+          weight: entry?.weight !== undefined ? Number(entry.weight) : undefined,
+        })),
+      });
+      if (!result.ok) {
+        return NextResponse.json(
+          { error: result.error || 'Daily Closing failed' },
+          { status: result.status || 400 }
+        );
+      }
+      return NextResponse.json({
+        success: true,
+        duplicate: Boolean(result.duplicate),
+        savedCount: result.savedCount || 0,
+        records: result.records || [],
+      });
+    }
+
+    if (action === 'adminStockCorrectionV2') {
+      const result = await recordAdminCorrectionV2Server({
+        skuId: String(body?.skuId || '').trim(),
+        businessDate: body?.businessDate ? String(body.businessDate).trim() : undefined,
+        idempotencyKey: String(body?.idempotencyKey || '').trim(),
+        sealedQty: body?.sealedQty !== undefined ? Number(body.sealedQty) : undefined,
+        hasUnsealed:
+          body?.hasUnsealed !== undefined ? Boolean(body.hasUnsealed) : undefined,
+        weightQty: body?.weightQty !== undefined ? Number(body.weightQty) : undefined,
+        reason: String(body?.reason || '').trim(),
+        adminName: String(body?.adminName || auth.session.operatorName || 'Admin').trim(),
+      });
+      if (!result.ok) {
+        return NextResponse.json(
+          { error: result.error || 'Admin correction failed' },
+          { status: result.status || 400 }
+        );
+      }
+      return NextResponse.json({
+        success: true,
+        duplicate: Boolean(result.duplicate),
+        balance: result.balance,
+        audit: result.audit,
       });
     }
 

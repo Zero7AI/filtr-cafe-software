@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
 import {
   Button,
   Card,
@@ -21,11 +22,15 @@ import {
   Coffee,
   Download,
   Edit2,
+  History,
   Link2,
   Plus,
   RefreshCw,
+  ShieldCheck,
+  Smartphone,
   Trash2,
 } from 'lucide-react';
+import type { KitchenV2DailyRow, KitchenV2StatePayload } from '@/lib/domain/kitchen-store';
 import AdminModal from '@/components/admin/AdminModal';
 import { useAdminContext } from '@/components/admin/AdminShell';
 import KpiCard from '@/components/admin/KpiCard';
@@ -145,10 +150,20 @@ export default function AdminKitchenPage() {
   const [stockInModal, setStockInModal] = useState(false);
   const [stockInItemId, setStockInItemId] = useState('');
   const [stockInSealed, setStockInSealed] = useState('1');
+  const [stockInUnsealed, setStockInUnsealed] = useState(false);
   const [stockInLoose, setStockInLoose] = useState('0');
   const [stockInRate, setStockInRate] = useState('');
   const [stockInSupplier, setStockInSupplier] = useState('Kitchen Stock IN');
   const [savingStockIn, setSavingStockIn] = useState(false);
+
+  // V2 Authoritative Ledger + Admin Stock Correction Modal
+  const [v2State, setV2State] = useState<KitchenV2StatePayload | null>(null);
+  const [correctionRow, setCorrectionRow] = useState<KitchenV2DailyRow | null>(null);
+  const [corrSealed, setCorrSealed] = useState('0');
+  const [corrHasUnsealed, setCorrHasUnsealed] = useState(false);
+  const [corrWeight, setCorrWeight] = useState('0');
+  const [corrReason, setCorrReason] = useState('');
+  const [savingCorrection, setSavingCorrection] = useState(false);
 
   // Self / Testing / Sample Modal
   const [internalModal, setInternalModal] = useState(false);
@@ -182,6 +197,7 @@ export default function AdminKitchenPage() {
         setRecentStockInEvents(d.recentStockInEvents || d.stockInEvents || []);
         setMenuItems(d.menuItems || []);
         setRelationsSummary(d.relationsSummary || []);
+        setV2State(d.v2State || null);
       }
     } finally {
       setLoading(false);
@@ -289,6 +305,7 @@ export default function AdminKitchenPage() {
     const firstId = row?.item.id || varianceRows[0]?.item.id || catalog[0]?.id || '';
     const item = catalog.find((c) => c.id === firstId);
     setStockInItemId(firstId);
+    setStockInUnsealed(false);
     if (item && usesSealedOpenedMode(item.countingMode)) {
       setStockInSealed('1');
       setStockInLoose('0');
@@ -301,35 +318,125 @@ export default function AdminKitchenPage() {
     setStockInModal(true);
   };
 
+  const openV2StockInModal = (v2Row: KitchenV2DailyRow) => {
+    setStockInItemId(v2Row.item.id);
+    setStockInUnsealed(false);
+    if (v2Row.trackingType === 'PACKET') {
+      setStockInSealed('1');
+      setStockInLoose('0');
+    } else {
+      setStockInSealed('0');
+      setStockInLoose('1');
+    }
+    setStockInRate('');
+    setStockInSupplier('Kitchen Stock IN');
+    setStockInModal(true);
+  };
+
+  const openCorrectionModal = (v2Row: KitchenV2DailyRow) => {
+    setCorrectionRow(v2Row);
+    setCorrSealed(String(v2Row.currentBalance.sealedQty));
+    setCorrHasUnsealed(v2Row.currentBalance.unsealedQty === 1);
+    setCorrWeight(String(v2Row.currentBalance.weightQty));
+    setCorrReason('');
+  };
+
+  const saveAdminCorrection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!correctionRow || savingCorrection) return;
+    if (!corrReason.trim()) {
+      pushToast('Reason is mandatory for Admin Stock Correction.', 'error');
+      return;
+    }
+    setSavingCorrection(true);
+    try {
+      const idemKey = `adm_corr_${correctionRow.item.id}_${Date.now()}`;
+      const res = await fetch('/api/admin/kitchen', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'adminStockCorrectionV2',
+          skuId: correctionRow.item.id,
+          businessDate: dateKey,
+          idempotencyKey: idemKey,
+          sealedQty:
+            correctionRow.trackingType === 'PACKET'
+              ? Math.max(0, Math.floor(Number(corrSealed || 0)))
+              : undefined,
+          hasUnsealed:
+            correctionRow.trackingType === 'PACKET' ? corrHasUnsealed : undefined,
+          weightQty:
+            correctionRow.trackingType === 'WEIGHT'
+              ? Math.max(0, Number(corrWeight || 0))
+              : undefined,
+          reason: corrReason.trim(),
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) {
+        pushToast(`Stock corrected for ${correctionRow.item.name}`, 'success');
+        setCorrectionRow(null);
+        loadKitchen();
+      } else {
+        pushToast(d.error || 'Correction failed', 'error');
+      }
+    } finally {
+      setSavingCorrection(false);
+    }
+  };
+
   const saveStockIn = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!stockInItemId || savingStockIn) return;
     setSavingStockIn(true);
     try {
-      const res = await fetch('/api/admin/kitchen', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'addStockIn',
-          dateKey,
-          itemId: stockInItemId,
-          cartonsInQty: 0,
-          sealedInQty: Math.max(0, Number(stockInSealed || 0)),
-          looseInQty: Math.max(0, Number(stockInLoose || 0)),
-          ratePerPack: Math.max(0, Number(stockInRate || 0)),
-          supplierName: stockInSupplier.trim() || 'Kitchen Stock IN',
+      const item = catalog.find((c) => c.id === stockInItemId);
+      const isPacket = item ? usesSealedOpenedMode(item.countingMode) : false;
+      const sealedVal = isPacket ? Math.max(0, Math.floor(Number(stockInSealed || 0))) : 0;
+      const looseVal = Math.max(0, Number(stockInLoose || 0));
+
+      const [resV2, resLegacy] = await Promise.all([
+        fetch('/api/admin/kitchen', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'recordStockInV2',
+            skuId: stockInItemId,
+            businessDate: dateKey,
+            idempotencyKey: `adm_si_${stockInItemId}_${Date.now()}`,
+            sealedReceived: isPacket ? sealedVal : 0,
+            unsealedReceived: isPacket && stockInUnsealed ? 1 : 0,
+            weightReceived: !isPacket ? looseVal : 0,
+            inputUnit: item?.unitLabel || 'pcs',
+            supplierName: stockInSupplier.trim() || 'Kitchen Stock IN',
+          }),
         }),
-      });
-      const d = await res.json().catch(() => ({}));
-      if (res.ok) {
+        fetch('/api/admin/kitchen', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'addStockIn',
+            dateKey,
+            itemId: stockInItemId,
+            cartonsInQty: 0,
+            sealedInQty: sealedVal,
+            looseInQty: looseVal + (isPacket && stockInUnsealed && item ? item.packSize : 0),
+            ratePerPack: Math.max(0, Number(stockInRate || 0)),
+            supplierName: stockInSupplier.trim() || 'Kitchen Stock IN',
+          }),
+        }),
+      ]);
+      const dV2 = await resV2.json().catch(() => ({}));
+      const d = await resLegacy.json().catch(() => ({}));
+      if (resV2.ok || resLegacy.ok) {
         pushToast(
-          `Added +${formatHumanUnitQty(Number(d.addedQty || 0), d.unit || 'pcs')} to ${d.itemName || 'Kitchen Stock'} (${d.orderId})`,
+          `Stock IN saved for ${item?.name || 'Kitchen Stock'}`,
           'success'
         );
         setStockInModal(false);
         loadKitchen();
       } else {
-        pushToast(d.error || 'Failed to log stock IN', 'error');
+        pushToast(dV2.error || d.error || 'Failed to log stock IN', 'error');
       }
     } finally {
       setSavingStockIn(false);
@@ -626,6 +733,27 @@ export default function AdminKitchenPage() {
     };
   }, [filteredVariance]);
 
+  const filteredV2Rows = useMemo(() => {
+    if (!v2State?.rows) return [];
+    const q = overviewSearch.trim().toLowerCase();
+    return v2State.rows.filter((r) => {
+      if (sectionFilter !== 'ALL' && r.item.sectionId !== sectionFilter) return false;
+      if (q && !r.item.name.toLowerCase().includes(q) && !r.item.id.toLowerCase().includes(q)) {
+        return false;
+      }
+      if (overviewFilter === 'HAS_SEALED') {
+        return r.trackingType === 'PACKET' && r.currentBalance.sealedQty > 0;
+      }
+      if (overviewFilter === 'NO_SEALED') {
+        return r.trackingType === 'PACKET' && r.currentBalance.sealedQty <= 0;
+      }
+      if (overviewFilter === 'LOW_OUT') {
+        return r.isLowStock;
+      }
+      return true;
+    });
+  }, [v2State, sectionFilter, overviewSearch, overviewFilter]);
+
   const filteredCatalog = useMemo(() => {
     if (sectionFilter === 'ALL') return catalog;
     return catalog.filter((c) => c.sectionId === sectionFilter);
@@ -766,6 +894,13 @@ export default function AdminKitchenPage() {
             aria-label="Kitchen shift date"
             className="text-xs h-9"
           />
+          <Link
+            href="/staff/kitchen"
+            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-accent/40 bg-accent/10 text-xs font-semibold text-accent hover:bg-accent/20"
+          >
+            <Smartphone className="h-3.5 w-3.5" />
+            <span>Staff Kitchen UI</span>
+          </Link>
           <Button
             size="sm"
             variant="primary"
@@ -940,6 +1075,123 @@ export default function AdminKitchenPage() {
 
             <Table variant="secondary">
               <Table.ScrollContainer>
+                <Table.Content aria-label="Authoritative kitchen inventory ledger">
+                  <Table.Header>
+                    <Table.Column isRowHeader>SKU</Table.Column>
+                    <Table.Column>Type</Table.Column>
+                    <Table.Column>Sealed</Table.Column>
+                    <Table.Column>Unsealed</Table.Column>
+                    <Table.Column>Available</Table.Column>
+                    <Table.Column>Status</Table.Column>
+                    <Table.Column className="text-right">Actions</Table.Column>
+                  </Table.Header>
+                  <Table.Body>
+                    {(filteredV2Rows.length > 0 ? filteredV2Rows : []).map((vr) => {
+                      const availTotal = vr.currentBalance.sealedQty + vr.currentBalance.unsealedQty;
+                      return (
+                        <Table.Row key={vr.item.id} id={`v2-${vr.item.id}`}>
+                          <Table.Cell>
+                            <p className="font-semibold whitespace-nowrap">
+                              {vr.item.iconEmoji} {vr.item.name}
+                            </p>
+                            <p className="text-[11px] text-muted">
+                              {vr.lastUpdatedBy ? `Updated by ${vr.lastUpdatedBy}` : vr.item.unitLabel}
+                            </p>
+                          </Table.Cell>
+
+                          <Table.Cell className="whitespace-nowrap">
+                            <Chip
+                              size="sm"
+                              variant="soft"
+                              color={vr.trackingType === 'PACKET' ? 'accent' : 'default'}
+                            >
+                              {vr.display.typeLabel}
+                            </Chip>
+                          </Table.Cell>
+
+                          <Table.Cell className="whitespace-nowrap tabular-nums text-xs font-bold">
+                            {vr.trackingType === 'PACKET' ? (
+                              <span className={vr.currentBalance.sealedQty === 0 ? 'text-danger' : 'text-foreground'}>
+                                {vr.display.sealedLabel}
+                              </span>
+                            ) : (
+                              <span className="text-muted">—</span>
+                            )}
+                          </Table.Cell>
+
+                          <Table.Cell className="whitespace-nowrap tabular-nums text-xs">
+                            {vr.trackingType === 'PACKET' ? (
+                              <Chip
+                                size="sm"
+                                variant="soft"
+                                color={vr.currentBalance.unsealedQty === 1 ? 'warning' : 'default'}
+                              >
+                                {vr.display.unsealedLabel}
+                              </Chip>
+                            ) : (
+                              <span className="text-muted">—</span>
+                            )}
+                          </Table.Cell>
+
+                          <Table.Cell className="whitespace-nowrap tabular-nums text-xs font-bold text-foreground">
+                            {vr.trackingType === 'PACKET'
+                              ? `${availTotal} pkts (${vr.currentBalance.sealedQty} sealed + ${vr.currentBalance.unsealedQty} unsealed)`
+                              : vr.display.availableLabel}
+                          </Table.Cell>
+
+                          <Table.Cell className="whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              <Chip
+                                size="sm"
+                                variant="soft"
+                                color={vr.isLowStock ? 'danger' : 'success'}
+                              >
+                                {vr.isLowStock ? 'LOW STOCK' : 'OK'}
+                              </Chip>
+                              {vr.closingRecord?.status === 'FINAL' && (
+                                <Chip size="sm" variant="soft" color="accent">
+                                  CLOSED
+                                </Chip>
+                              )}
+                            </div>
+                          </Table.Cell>
+
+                          <Table.Cell className="text-right whitespace-nowrap">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 px-2.5 text-[11px] text-success border-success/40"
+                                onPress={() => openV2StockInModal(vr)}
+                              >
+                                + IN
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 px-2.5 text-[11px] text-warning border-warning/40"
+                                onPress={() => openCorrectionModal(vr)}
+                              >
+                                <ShieldCheck className="h-3 w-3" />
+                                <span>Correct</span>
+                              </Button>
+                            </div>
+                          </Table.Cell>
+                        </Table.Row>
+                      );
+                    })}
+                  </Table.Body>
+                </Table.Content>
+              </Table.ScrollContainer>
+            </Table>
+
+            <details className="mt-4 pt-3 border-t border-separator">
+              <summary className="cursor-pointer text-xs font-semibold text-muted hover:text-foreground">
+                Show Detailed Physical Shift Breakdown (Legacy View — {overviewRows.length} SKUs)
+              </summary>
+              <div className="mt-3">
+            <Table variant="secondary">
+              <Table.ScrollContainer>
                 <Table.Content aria-label="Simple admin kitchen stock overview">
                   <Table.Header>
                     <Table.Column isRowHeader>Item</Table.Column>
@@ -1068,6 +1320,8 @@ export default function AdminKitchenPage() {
                 </Table.Content>
               </Table.ScrollContainer>
             </Table>
+              </div>
+            </details>
           </Card.Content>
         </Card>
       ) : tab === 'VARIANCE' ? (
@@ -1456,6 +1710,128 @@ export default function AdminKitchenPage() {
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
+                  </div>
+                ))
+              )}
+            </Card.Content>
+          </Card>
+
+          {/* V2 Daily Consumption Report */}
+          <Card className="border border-border/80 lg:col-span-2">
+            <Card.Header className="pb-2 flex flex-row items-center justify-between">
+              <div>
+                <p className="text-sm font-bold flex items-center gap-1.5">
+                  <ClipboardCheck className="h-4 w-4 text-accent" />
+                  Daily Consumption Summary ({dateKey})
+                </p>
+                <p className="text-[11px] text-muted">
+                  Opening + Stock In - Closing = Daily Consumption (auto carry-forward active)
+                </p>
+              </div>
+            </Card.Header>
+            <Card.Content className="p-3">
+              <Table variant="secondary">
+                <Table.ScrollContainer>
+                  <Table.Content aria-label="V2 daily consumption summary">
+                    <Table.Header>
+                      <Table.Column isRowHeader>SKU</Table.Column>
+                      <Table.Column>Opening</Table.Column>
+                      <Table.Column>Stock In (+)</Table.Column>
+                      <Table.Column>Closing</Table.Column>
+                      <Table.Column>Consumed</Table.Column>
+                      <Table.Column>Current Balance</Table.Column>
+                    </Table.Header>
+                    <Table.Body>
+                      {(v2State?.rows || []).map((vr) => (
+                        <Table.Row key={`cons-${vr.item.id}`} id={`cons-${vr.item.id}`}>
+                          <Table.Cell className="font-semibold text-xs whitespace-nowrap">
+                            {vr.item.iconEmoji} {vr.item.name}
+                          </Table.Cell>
+                          <Table.Cell className="text-xs tabular-nums whitespace-nowrap">
+                            {vr.trackingType === 'PACKET'
+                              ? `${vr.openingBalance.sealedQty}s + ${vr.openingBalance.unsealedQty}u`
+                              : `${vr.openingBalance.weightQty} ${vr.item.unitLabel}`}
+                          </Table.Cell>
+                          <Table.Cell className="text-xs tabular-nums whitespace-nowrap text-success font-semibold">
+                            {vr.trackingType === 'PACKET'
+                              ? `+${vr.received.sealed}s${vr.received.unsealed ? ' +1u' : ''}`
+                              : `+${vr.received.weight} ${vr.item.unitLabel}`}
+                          </Table.Cell>
+                          <Table.Cell className="text-xs tabular-nums whitespace-nowrap">
+                            {vr.closingRecord ? (
+                              <span className="font-semibold">
+                                {vr.trackingType === 'PACKET'
+                                  ? `${vr.closingRecord.closingSealed}s + ${vr.closingRecord.closingUnsealed}u`
+                                  : `${vr.closingRecord.closingWeight} ${vr.item.unitLabel}`}{' '}
+                                <span className="text-[10px] text-muted">({vr.closingRecord.status})</span>
+                              </span>
+                            ) : (
+                              <span className="text-muted">Pending</span>
+                            )}
+                          </Table.Cell>
+                          <Table.Cell className="text-xs tabular-nums whitespace-nowrap font-bold text-warning">
+                            {vr.consumptionQty !== null
+                              ? vr.trackingType === 'PACKET'
+                                ? `${vr.consumptionQty} pkts`
+                                : `${vr.consumptionQty} ${vr.item.unitLabel}`
+                              : '—'}
+                          </Table.Cell>
+                          <Table.Cell className="text-xs tabular-nums whitespace-nowrap font-bold">
+                            {vr.display.availableLabel}
+                          </Table.Cell>
+                        </Table.Row>
+                      ))}
+                    </Table.Body>
+                  </Table.Content>
+                </Table.ScrollContainer>
+              </Table>
+            </Card.Content>
+          </Card>
+
+          {/* V2 Immutable Audit History */}
+          <Card className="border border-border/80 lg:col-span-2">
+            <Card.Header className="pb-2">
+              <p className="text-sm font-bold flex items-center gap-1.5">
+                <History className="h-4 w-4 text-accent" />
+                Stock Audit Trail ({v2State?.auditLog.length || 0} entries on {dateKey})
+              </p>
+              <p className="text-[11px] text-muted">
+                Every Stock In, Daily Closing, and Admin Correction is recorded with actor and reason.
+              </p>
+            </Card.Header>
+            <Card.Content className="p-3 space-y-2 max-h-96 overflow-y-auto">
+              {!v2State || v2State.auditLog.length === 0 ? (
+                <p className="text-xs text-muted py-4 text-center">No audit movements recorded on {dateKey} yet.</p>
+              ) : (
+                v2State.auditLog.map((aud) => (
+                  <div
+                    key={aud.id}
+                    className="rounded-xl border border-separator bg-surface-secondary/40 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div>
+                      <p className="font-bold text-foreground">
+                        {aud.skuName}{' '}
+                        <Chip
+                          size="sm"
+                          variant="soft"
+                          color={
+                            aud.actionType === 'STOCK_IN'
+                              ? 'success'
+                              : aud.actionType === 'ADMIN_CORRECTION'
+                                ? 'warning'
+                                : 'accent'
+                          }
+                        >
+                          {aud.actionType}
+                        </Chip>
+                      </p>
+                      <p className="text-[11px] text-muted mt-0.5">
+                        {formatIstTime(aud.timestamp)} • {aud.actorName} ({aud.actorRole}) • {aud.reason}
+                      </p>
+                    </div>
+                    <span className="font-mono text-xs font-bold text-foreground">
+                      {aud.deltaSummary}
+                    </span>
                   </div>
                 ))
               )}
@@ -2096,34 +2472,35 @@ export default function AdminKitchenPage() {
               </div>
 
               {selItem && usesPacks ? (
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <Label className="text-xs font-medium">
-                      Sealed {(selItem.containerLabel || 'Packs').trim()}
-                    </Label>
-                    <Input
-                      type="number"
-                      step="1"
-                      min="0"
-                      variant="secondary"
-                      value={stockInSealed}
-                      onChange={(e) => setStockInSealed(e.target.value)}
-                      className="font-bold tabular-nums"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-xs font-medium">
-                      + Extra Loose ({selItem.unitLabel})
-                    </Label>
-                    <Input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      variant="secondary"
-                      value={stockInLoose}
-                      onChange={(e) => setStockInLoose(e.target.value)}
-                      className="font-bold tabular-nums"
-                    />
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label className="text-xs font-medium">
+                        Sealed {(selItem.containerLabel || 'Packs').trim()}
+                      </Label>
+                      <Input
+                        type="number"
+                        step="1"
+                        min="0"
+                        variant="secondary"
+                        value={stockInSealed}
+                        onChange={(e) => setStockInSealed(e.target.value)}
+                        className="font-bold tabular-nums"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs font-medium">
+                        Unsealed Packet (+1 Optional)
+                      </Label>
+                      <Button
+                        type="button"
+                        variant={stockInUnsealed ? 'primary' : 'outline'}
+                        fullWidth
+                        onPress={() => setStockInUnsealed((prev) => !prev)}
+                      >
+                        {stockInUnsealed ? 'YES (+1 Unsealed)' : 'NO (Sealed Only)'}
+                      </Button>
+                    </div>
                   </div>
                 </div>
               ) : (
@@ -2409,6 +2786,82 @@ export default function AdminKitchenPage() {
 
             <Button type="submit" variant="primary" fullWidth isDisabled={savingAlert}>
               {savingAlert ? 'Saving...' : 'Save Alert Rule & Supplier'}
+            </Button>
+          </form>
+        ) : null}
+      </AdminModal>
+
+      {/* Admin Stock Correction Modal (Reason Mandatory) */}
+      <AdminModal
+        isOpen={Boolean(correctionRow)}
+        onClose={() => setCorrectionRow(null)}
+        title={correctionRow ? `Admin Stock Correction — ${correctionRow.item.name}` : 'Admin Stock Correction'}
+        subtitle="Directly sets authoritative live balance and writes an immutable audit log entry."
+      >
+        {correctionRow ? (
+          <form onSubmit={saveAdminCorrection} className="space-y-4">
+            <div className="rounded-xl border border-separator bg-surface-secondary/50 p-3 text-xs">
+              <p className="text-muted">Current Balance</p>
+              <p className="font-bold text-foreground mt-0.5">{correctionRow.display.availableLabel}</p>
+            </div>
+
+            {correctionRow.trackingType === 'PACKET' ? (
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">Corrected Sealed Packets</Label>
+                  <Input
+                    type="number"
+                    min="0"
+                    step="1"
+                    variant="secondary"
+                    value={corrSealed}
+                    onChange={(e) => setCorrSealed(e.target.value)}
+                    className="font-bold tabular-nums"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">Unsealed Packet Present?</Label>
+                  <Button
+                    type="button"
+                    variant={corrHasUnsealed ? 'primary' : 'outline'}
+                    fullWidth
+                    onPress={() => setCorrHasUnsealed((prev) => !prev)}
+                  >
+                    {corrHasUnsealed ? 'YES (1 Unsealed)' : 'NO (0 Unsealed)'}
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-1">
+                <Label className="text-xs font-medium">
+                  Corrected Weight / Quantity ({correctionRow.item.unitLabel})
+                </Label>
+                <Input
+                  type="number"
+                  min="0"
+                  step="any"
+                  variant="secondary"
+                  value={corrWeight}
+                  onChange={(e) => setCorrWeight(e.target.value)}
+                  className="font-bold tabular-nums"
+                />
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <Label className="text-xs font-medium">Mandatory Correction Reason *</Label>
+              <Input
+                type="text"
+                variant="secondary"
+                value={corrReason}
+                onChange={(e) => setCorrReason(e.target.value)}
+                placeholder="e.g. Audit recount — 1 spilled oat milk packet damaged"
+                required
+              />
+            </div>
+
+            <Button type="submit" variant="primary" fullWidth isDisabled={savingCorrection}>
+              {savingCorrection ? 'Saving Correction...' : 'Confirm Admin Correction'}
             </Button>
           </form>
         ) : null}

@@ -60,10 +60,15 @@ import com.example.data.entity.KitchenInventoryEntryEntity
 import com.example.data.entity.KitchenInventoryItemEntity
 import com.example.data.entity.KitchenInventoryShiftEntity
 import com.example.domain.kitchen.KitchenAlertRule
+import com.example.domain.kitchen.KitchenAuditEntryV2
+import com.example.domain.kitchen.KitchenBalanceV2
+import com.example.domain.kitchen.KitchenClosingRecordV2
 import com.example.domain.kitchen.KitchenCountingMode
 import com.example.domain.kitchen.KitchenInventoryCalculator
+import com.example.domain.kitchen.KitchenInventoryLedger
 import com.example.domain.kitchen.KitchenSection
 import com.example.domain.kitchen.KitchenStockStatus
+import com.example.domain.kitchen.KitchenTrackingType
 import com.example.ui.KitchenInventoryDashboardSummary
 import com.example.ui.KitchenStockInEvent
 
@@ -112,6 +117,17 @@ fun KitchenInventoryManagerView(
         supplierName: String,
         notifyEnabled: Boolean,
         priorityTier: Int
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    v2Balances: Map<String, KitchenBalanceV2> = emptyMap(),
+    v2Closings: List<KitchenClosingRecordV2> = emptyList(),
+    v2AuditLog: List<KitchenAuditEntryV2> = emptyList(),
+    onRecordAdminCorrectionV2: (
+        item: KitchenInventoryItemEntity,
+        sealedQty: Int?,
+        hasUnsealed: Boolean?,
+        weightQty: Double?,
+        reason: String,
+        idempotencyKey: String
     ) -> Unit = { _, _, _, _, _, _ -> }
 ) {
     var selectedTab by remember { mutableStateOf(ManagerKitchenTab.OVERVIEW) }
@@ -122,6 +138,7 @@ fun KitchenInventoryManagerView(
     var showAddDialog by remember { mutableStateOf(false) }
     var inspectingShift by remember { mutableStateOf<KitchenInventoryShiftEntity?>(null) }
     var alertRuleItem by remember { mutableStateOf<KitchenInventoryItemEntity?>(null) }
+    var correctingItem by remember { mutableStateOf<KitchenInventoryItemEntity?>(null) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Manager Sub-Tab Row
@@ -171,7 +188,9 @@ fun KitchenInventoryManagerView(
                     quickFilter = stockQuickFilter,
                     onQuickFilterChanged = { stockQuickFilter = it },
                     onOpenStockIn = onOpenStockIn,
-                    onOpenLedger = { selectedTab = ManagerKitchenTab.COMPARISON }
+                    onOpenLedger = { selectedTab = ManagerKitchenTab.COMPARISON },
+                    v2Balances = v2Balances,
+                    onOpenCorrection = { correctingItem = it }
                 )
             }
 
@@ -203,7 +222,9 @@ fun KitchenInventoryManagerView(
                     recentStockInEvents = summary.recentStockInEvents,
                     internalEntriesToday = summary.internalEntriesToday,
                     onDeleteInternalEntry = onDeleteInternalEntry,
-                    onSelectShift = { inspectingShift = it }
+                    onSelectShift = { inspectingShift = it },
+                    v2Closings = v2Closings,
+                    v2AuditLog = v2AuditLog
                 )
             }
 
@@ -243,6 +264,18 @@ fun KitchenInventoryManagerView(
                 )
                 showAddDialog = false
                 editingItem = null
+            }
+        )
+    }
+
+    correctingItem?.let { item ->
+        AdminStockCorrectionV2Dialog(
+            item = item,
+            currentBalance = v2Balances[item.id],
+            onDismiss = { correctingItem = null },
+            onConfirm = { sealedQty, hasUnsealed, weightQty, reason, idemKey ->
+                onRecordAdminCorrectionV2(item, sealedQty, hasUnsealed, weightQty, reason, idemKey)
+                correctingItem = null
             }
         )
     }
@@ -331,7 +364,9 @@ private fun ManagerSimpleStockContent(
     quickFilter: AdminStockQuickFilter,
     onQuickFilterChanged: (AdminStockQuickFilter) -> Unit,
     onOpenStockIn: (preselectItemId: String?) -> Unit = {},
-    onOpenLedger: () -> Unit = {}
+    onOpenLedger: () -> Unit = {},
+    v2Balances: Map<String, KitchenBalanceV2> = emptyMap(),
+    onOpenCorrection: (KitchenInventoryItemEntity) -> Unit = {}
 ) {
     data class AdminSimpleRow(
         val row: com.example.domain.kitchen.KitchenVarianceRow,
@@ -590,19 +625,35 @@ private fun ManagerSimpleStockContent(
                             }
                         }
 
-                        Surface(
-                            color = Color(0xFFF0FDF4),
-                            shape = RoundedCornerShape(6.dp),
-                            border = BorderStroke(1.dp, KitchenGreen.copy(alpha = 0.4f)),
-                            modifier = Modifier.clickable { onOpenStockIn(item.id) }
-                        ) {
-                            Text(
-                                text = "+ IN",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = KitchenGreen,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Surface(
+                                color = Color(0xFFF0FDF4),
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, KitchenGreen.copy(alpha = 0.4f)),
+                                modifier = Modifier.clickable { onOpenStockIn(item.id) }
+                            ) {
+                                Text(
+                                    text = "+ IN",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = KitchenGreen,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                            Surface(
+                                color = Color(0xFFFFFBEB),
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, KitchenOrange.copy(alpha = 0.45f)),
+                                modifier = Modifier.clickable { onOpenCorrection(item) }
+                            ) {
+                                Text(
+                                    text = "Correct",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = KitchenOrange,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -1386,6 +1437,85 @@ private fun KitchenAlertRuleDialog(
 }
 
 @Composable
+private fun AdminStockCorrectionV2Dialog(
+    item: KitchenInventoryItemEntity,
+    currentBalance: KitchenBalanceV2?,
+    onDismiss: () -> Unit,
+    onConfirm: (sealedQty: Int?, hasUnsealed: Boolean?, weightQty: Double?, reason: String, idempotencyKey: String) -> Unit
+) {
+    val tType = KitchenInventoryLedger.getTrackingType(item.countingMode)
+    val baseBal = currentBalance ?: KitchenInventoryLedger.createEmptyBalance(item)
+    var sealedText by remember { mutableStateOf(baseBal.sealedQty.toString()) }
+    var hasUnsealed by remember { mutableStateOf(baseBal.unsealedQty == 1) }
+    var weightText by remember { mutableStateOf(baseBal.weightQty.toString()) }
+    var reason by remember { mutableStateOf("") }
+    var idemKey by remember { mutableStateOf("adm_corr_${item.id}_${System.currentTimeMillis()}") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Admin Correction: ${item.name}", fontWeight = FontWeight.Black, fontSize = 15.sp) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Current: ${KitchenInventoryLedger.formatBalanceSummary(baseBal)}",
+                    fontSize = 12.sp,
+                    color = KitchenMuted
+                )
+                if (tType == KitchenTrackingType.PACKET) {
+                    OutlinedTextField(
+                        value = sealedText,
+                        onValueChange = { raw -> sealedText = raw.filter { it.isDigit() } },
+                        label = { Text("Sealed Packets") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedButton(onClick = { hasUnsealed = !hasUnsealed }, modifier = Modifier.fillMaxWidth()) {
+                        Text(if (hasUnsealed) "Unsealed Packet: YES (1)" else "Unsealed Packet: NO (0)", fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = weightText,
+                        onValueChange = { raw -> weightText = raw.filter { it.isDigit() || it == '.' } },
+                        label = { Text("Corrected Weight (${item.unitLabel})") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                OutlinedTextField(
+                    value = reason,
+                    onValueChange = { reason = it },
+                    label = { Text("Mandatory Correction Reason *") },
+                    singleLine = false,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (tType == KitchenTrackingType.PACKET) {
+                        val s = sealedText.toIntOrNull() ?: return@Button
+                        onConfirm(s, hasUnsealed, null, reason.trim(), idemKey)
+                    } else {
+                        val w = weightText.toDoubleOrNull() ?: return@Button
+                        onConfirm(null, null, w, reason.trim(), idemKey)
+                    }
+                },
+                enabled = reason.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = KitchenOrange)
+            ) {
+                Text("Confirm Correction", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
 private fun ManagerHistoryContent(
     allShifts: List<KitchenInventoryShiftEntity>,
     allEntries: List<KitchenInventoryEntryEntity>,
@@ -1393,13 +1523,82 @@ private fun ManagerHistoryContent(
     recentStockInEvents: List<KitchenStockInEvent> = emptyList(),
     internalEntriesToday: List<com.example.domain.kitchen.KitchenInternalUsageEntry> = emptyList(),
     onDeleteInternalEntry: (String) -> Unit = {},
-    onSelectShift: (KitchenInventoryShiftEntity) -> Unit
+    onSelectShift: (KitchenInventoryShiftEntity) -> Unit,
+    v2Closings: List<KitchenClosingRecordV2> = emptyList(),
+    v2AuditLog: List<KitchenAuditEntryV2> = emptyList()
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (v2AuditLog.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Audit Trail & Corrections (${v2AuditLog.size})",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = KitchenInk
+                )
+            }
+            items(v2AuditLog.take(30), key = { it.id }) { aud ->
+                Surface(
+                    color = Color.White,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, KitchenBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "${aud.skuName} • ${aud.actionType.id}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = KitchenInk
+                        )
+                        Text(
+                            text = aud.deltaSummary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = KitchenSky
+                        )
+                        Text(
+                            text = "${formatKitchenTime(aud.timestamp)} • ${aud.actorName} (${aud.actorRole}) • ${aud.reason}",
+                            fontSize = 10.sp,
+                            color = KitchenMuted
+                        )
+                    }
+                }
+            }
+        }
+        if (v2Closings.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Daily Consumption Records (${v2Closings.size})",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = KitchenInk
+                )
+            }
+            items(v2Closings, key = { it.id }) { rec ->
+                Surface(
+                    color = Color.White,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, KitchenBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("${rec.skuName} (${rec.status.id})", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = KitchenInk)
+                            Text("Consumed: ${rec.consumption} • By ${rec.staffName}", fontSize = 11.sp, color = KitchenMuted)
+                        }
+                    }
+                }
+            }
+        }
         if (recentStockInEvents.isNotEmpty() || stockInEventsToday.isNotEmpty()) {
             val stockLogsToShow = if (recentStockInEvents.isNotEmpty()) recentStockInEvents else stockInEventsToday
             item {

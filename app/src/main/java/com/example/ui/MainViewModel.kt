@@ -52,7 +52,16 @@ import com.example.domain.attendance.StaffBonusRecord
 import com.example.domain.attendance.StaffMemberProfile
 import com.example.domain.attendance.StoreGeofenceConfig
 import com.example.domain.attendance.TeamRollCallRow
+import com.example.domain.kitchen.DailyClosingV2Submission
 import com.example.domain.kitchen.KitchenAlertRule
+import com.example.domain.kitchen.KitchenAuditEntryV2
+import com.example.domain.kitchen.KitchenBalanceV2
+import com.example.domain.kitchen.KitchenClosingRecordV2
+import com.example.domain.kitchen.KitchenClosingStatus
+import com.example.domain.kitchen.KitchenInventoryLedger
+import com.example.domain.kitchen.KitchenTrackingType
+import com.example.domain.kitchen.KitchenV2Engine
+import com.example.domain.kitchen.KitchenV2JsonCodec
 import com.example.util.InventoryNotificationHelper
 import com.example.domain.inventory.IngredientPriceSummary
 import com.example.domain.inventory.InventoryUsageCalculator
@@ -747,6 +756,97 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _kitchenAlertRules = MutableStateFlow(loadKitchenAlertRulesFromPrefs())
     val kitchenAlertRules: StateFlow<Map<String, KitchenAlertRule>> = _kitchenAlertRules.asStateFlow()
+
+    private val kitchenV2Engine = KitchenV2Engine()
+    private val _kitchenV2Balances = MutableStateFlow<Map<String, KitchenBalanceV2>>(emptyMap())
+    val kitchenV2Balances: StateFlow<Map<String, KitchenBalanceV2>> = _kitchenV2Balances.asStateFlow()
+    private val _kitchenV2Closings = MutableStateFlow<List<KitchenClosingRecordV2>>(emptyList())
+    val kitchenV2Closings: StateFlow<List<KitchenClosingRecordV2>> = _kitchenV2Closings.asStateFlow()
+    private val _kitchenV2AuditLog = MutableStateFlow<List<KitchenAuditEntryV2>>(emptyList())
+    val kitchenV2AuditLog: StateFlow<List<KitchenAuditEntryV2>> = _kitchenV2AuditLog.asStateFlow()
+
+    private fun hydrateKitchenV2FromPrefs(dateKey: String) {
+        val rawBal = prefs.getString("kitchen_inv_v2_balances", null)
+        val rawSi = prefs.getString("kitchen_inv_v2_stock_in_$dateKey", null)
+        val rawDc = prefs.getString("kitchen_inv_v2_closing_$dateKey", null)
+        val rawAud = prefs.getString("kitchen_inv_v2_audit_$dateKey", null)
+        val rawIdem = prefs.getString("kitchen_inv_v2_idempotency", null)
+
+        val decodedBal = KitchenV2JsonCodec.decodeBalancesMap(rawBal)
+        if (decodedBal.isNotEmpty()) {
+            kitchenV2Engine.balances.clear()
+            kitchenV2Engine.balances.putAll(decodedBal)
+        }
+        val active = kitchenActiveItems.value
+        val latestEntries = kitchenAllEntries.value
+        active.forEach { item ->
+            if (!kitchenV2Engine.balances.containsKey(item.id)) {
+                val latest = latestEntries
+                    .filter { it.itemId == item.id && (it.sealedQty > 0 || it.totalUsableQty > 0.0 || it.isChecked) }
+                    .maxByOrNull { it.checkedAt }
+                kitchenV2Engine.balances[item.id] = if (latest != null) {
+                    KitchenInventoryLedger.balanceFromLegacyEntry(item, latest)
+                } else {
+                    KitchenInventoryLedger.createEmptyBalance(item)
+                }
+            }
+        }
+        val decodedSi = KitchenV2JsonCodec.decodeStockInList(rawSi)
+        kitchenV2Engine.stockInTxs.clear()
+        kitchenV2Engine.stockInTxs.addAll(decodedSi)
+        val decodedDc = KitchenV2JsonCodec.decodeClosingList(rawDc)
+        kitchenV2Engine.closingRecords.clear()
+        kitchenV2Engine.closingRecords.addAll(decodedDc)
+        val decodedAud = KitchenV2JsonCodec.decodeAuditList(rawAud)
+        kitchenV2Engine.auditLog.clear()
+        kitchenV2Engine.auditLog.addAll(decodedAud)
+        if (!rawIdem.isNullOrBlank()) {
+            runCatching {
+                val arr = JSONArray(rawIdem)
+                for (i in 0 until arr.length()) {
+                    arr.optString(i)?.takeIf { it.isNotBlank() }?.let {
+                        kitchenV2Engine.processedIdempotencyKeys.add(it)
+                    }
+                }
+            }
+        }
+        _kitchenV2Balances.value = kitchenV2Engine.balances.toMap()
+        _kitchenV2Closings.value = kitchenV2Engine.closingRecords.toList()
+        _kitchenV2AuditLog.value = kitchenV2Engine.auditLog.toList()
+    }
+
+    private suspend fun persistAndSyncKitchenV2(dateKey: String) {
+        val balJson = KitchenV2JsonCodec.encodeBalancesMap(kitchenV2Engine.balances)
+        val siJson = KitchenV2JsonCodec.encodeStockInList(
+            kitchenV2Engine.stockInTxs.filter { it.businessDate == dateKey }
+        )
+        val dcJson = KitchenV2JsonCodec.encodeClosingList(
+            kitchenV2Engine.closingRecords.filter { it.businessDate == dateKey }
+        )
+        val audJson = KitchenV2JsonCodec.encodeAuditList(
+            kitchenV2Engine.auditLog.filter { it.businessDate == dateKey }
+        )
+        val idemArr = JSONArray().apply {
+            kitchenV2Engine.processedIdempotencyKeys.take(400).forEach { put(it) }
+        }
+        prefs.edit()
+            .putString("kitchen_inv_v2_balances", balJson)
+            .putString("kitchen_inv_v2_stock_in_$dateKey", siJson)
+            .putString("kitchen_inv_v2_closing_$dateKey", dcJson)
+            .putString("kitchen_inv_v2_audit_$dateKey", audJson)
+            .putString("kitchen_inv_v2_idempotency", idemArr.toString())
+            .apply()
+
+        _kitchenV2Balances.value = kitchenV2Engine.balances.toMap()
+        _kitchenV2Closings.value = kitchenV2Engine.closingRecords.toList()
+        _kitchenV2AuditLog.value = kitchenV2Engine.auditLog.toList()
+
+        val supabase = SupabaseService.getInstance()
+        supabase.saveCloudKitchenV2Metadata("kitchen_inv_v2_balances", balJson)
+        supabase.saveCloudKitchenV2Metadata("kitchen_inv_v2_stock_in_$dateKey", siJson)
+        supabase.saveCloudKitchenV2Metadata("kitchen_inv_v2_closing_$dateKey", dcJson)
+        supabase.saveCloudKitchenV2Metadata("kitchen_inv_v2_audit_$dateKey", audJson)
+    }
 
     private fun loadStaffProfilesFromPrefs(): Map<String, StaffMemberProfile> {
         val raw = prefs.getString("attendance_staff_profiles_json", null) ?: return emptyMap()
@@ -5439,6 +5539,144 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (cloudInternal != null) {
                 saveInternalEntriesToPrefs(key, cloudInternal)
                 _kitchenInternalEntries.value = cloudInternal
+            }
+            val supabase = SupabaseService.getInstance()
+            val cloudBal = supabase.fetchCloudKitchenV2Metadata("kitchen_inv_v2_balances")
+            val cloudSi = supabase.fetchCloudKitchenV2Metadata("kitchen_inv_v2_stock_in_$key")
+            val cloudDc = supabase.fetchCloudKitchenV2Metadata("kitchen_inv_v2_closing_$key")
+            val cloudAud = supabase.fetchCloudKitchenV2Metadata("kitchen_inv_v2_audit_$key")
+            prefs.edit().apply {
+                if (!cloudBal.isNullOrBlank()) putString("kitchen_inv_v2_balances", cloudBal)
+                if (!cloudSi.isNullOrBlank()) putString("kitchen_inv_v2_stock_in_$key", cloudSi)
+                if (!cloudDc.isNullOrBlank()) putString("kitchen_inv_v2_closing_$key", cloudDc)
+                if (!cloudAud.isNullOrBlank()) putString("kitchen_inv_v2_audit_$key", cloudAud)
+            }.apply()
+            hydrateKitchenV2FromPrefs(key)
+        }
+    }
+
+    fun recordKitchenStockInV2(
+        item: KitchenInventoryItemEntity,
+        sealedReceived: Int,
+        unsealedReceived: Int,
+        weightReceived: Double,
+        inputUnit: String,
+        supplierName: String,
+        idempotencyKey: String
+    ) {
+        if (!ensureAppAllowed()) return
+        refreshDateKeyIfNeeded()
+        val dateKey = _activeDateKey.value
+        val operator = _uiState.value.operatorName.ifBlank { _uiState.value.currentRole }
+        val role = if (_uiState.value.currentRole.equals("ADMIN", ignoreCase = true) || _uiState.value.currentRole.equals("MANAGER", ignoreCase = true)) "ADMIN" else "STAFF"
+        viewModelScope.launch(Dispatchers.IO) {
+            if (kitchenV2Engine.balances.isEmpty()) hydrateKitchenV2FromPrefs(dateKey)
+            val outcome = kitchenV2Engine.recordStockIn(
+                item = item,
+                businessDate = dateKey,
+                idempotencyKey = idempotencyKey,
+                sealedReceived = sealedReceived,
+                unsealedReceived = unsealedReceived,
+                weightReceived = weightReceived,
+                inputUnit = inputUnit,
+                supplierName = supplierName,
+                actorName = operator,
+                actorRole = role
+            )
+            if (outcome.ok) {
+                persistAndSyncKitchenV2(dateKey)
+                val updated = kitchenV2Engine.balances[item.id]
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = "Stock In saved for ${item.name}: ${updated?.let { b -> KitchenInventoryLedger.formatBalanceSummary(b) } ?: ""}"
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(snackbarMessage = outcome.error ?: "Could not save Stock In")
+                }
+            }
+        }
+    }
+
+    fun submitKitchenDailyClosingV2(
+        submissions: List<DailyClosingV2Submission>,
+        status: KitchenClosingStatus,
+        idempotencyKey: String
+    ) {
+        if (!ensureAppAllowed()) return
+        refreshDateKeyIfNeeded()
+        val dateKey = _activeDateKey.value
+        val operator = _uiState.value.operatorName.ifBlank { _uiState.value.currentRole }
+        val role = if (_uiState.value.currentRole.equals("ADMIN", ignoreCase = true) || _uiState.value.currentRole.equals("MANAGER", ignoreCase = true)) "ADMIN" else "STAFF"
+        viewModelScope.launch(Dispatchers.IO) {
+            if (kitchenV2Engine.balances.isEmpty()) hydrateKitchenV2FromPrefs(dateKey)
+            var saved = 0
+            for (sub in submissions) {
+                val res = kitchenV2Engine.submitDailyClosing(
+                    item = sub.item,
+                    businessDate = dateKey,
+                    idempotencyKey = "${idempotencyKey}_${sub.item.id}",
+                    status = status,
+                    closingSealed = sub.closingSealed,
+                    hasUnsealed = sub.hasUnsealed,
+                    closingWeight = sub.closingWeight,
+                    actorName = operator,
+                    actorRole = role
+                )
+                if (!res.ok) {
+                    _uiState.update { it.copy(snackbarMessage = "${sub.item.name}: ${res.error}") }
+                    return@launch
+                }
+                saved++
+            }
+            persistAndSyncKitchenV2(dateKey)
+            _uiState.update {
+                it.copy(
+                    snackbarMessage = if (status == KitchenClosingStatus.DRAFT) {
+                        "Saved draft closing for $saved item(s)"
+                    } else {
+                        "Daily closing finalized for $saved item(s)"
+                    }
+                )
+            }
+        }
+    }
+
+    fun recordAdminStockCorrectionV2(
+        item: KitchenInventoryItemEntity,
+        sealedQty: Int?,
+        hasUnsealed: Boolean?,
+        weightQty: Double?,
+        reason: String,
+        idempotencyKey: String
+    ) {
+        if (!requireAdmin("Admin Stock Correction")) return
+        refreshDateKeyIfNeeded()
+        val dateKey = _activeDateKey.value
+        val operator = _uiState.value.operatorName.ifBlank { _uiState.value.currentRole }
+        viewModelScope.launch(Dispatchers.IO) {
+            if (kitchenV2Engine.balances.isEmpty()) hydrateKitchenV2FromPrefs(dateKey)
+            val res = kitchenV2Engine.recordAdminCorrection(
+                item = item,
+                businessDate = dateKey,
+                idempotencyKey = idempotencyKey,
+                sealedQty = sealedQty,
+                hasUnsealed = hasUnsealed,
+                weightQty = weightQty,
+                reason = reason,
+                actorName = operator,
+                actorRole = "ADMIN"
+            )
+            if (res.ok) {
+                persistAndSyncKitchenV2(dateKey)
+                _uiState.update {
+                    it.copy(snackbarMessage = "Stock corrected for ${item.name}")
+                }
+            } else {
+                _uiState.update {
+                    it.copy(snackbarMessage = res.error ?: "Admin correction failed")
+                }
             }
         }
     }
