@@ -309,6 +309,25 @@ export default function StaffKitchenPage() {
     });
   };
 
+  const setPacketStockInExact = (r: StaffRow, raw: string) => {
+    setStockInIdemKey(makeIdempotencyKey('si_batch'));
+    const cleanNum = Math.max(0, Math.floor(Number(raw || 0)));
+    setStockInDrafts((prev) => {
+      const cur = prev[r.item.id] || {
+        sealed: 0,
+        weight: '',
+        inputUnit: r.item.unitLabel || 'g',
+      };
+      return {
+        ...prev,
+        [r.item.id]: {
+          ...cur,
+          sealed: Number.isFinite(cleanNum) ? cleanNum : 0,
+        },
+      };
+    });
+  };
+
   const setWeightStockInDraft = (r: StaffRow, weight: string, inputUnit?: string) => {
     setStockInIdemKey(makeIdempotencyKey('si_batch'));
     setStockInDrafts((prev) => {
@@ -795,9 +814,17 @@ export default function StaffKitchenPage() {
                           >
                             −
                           </button>
-                          <div className="flex-1 h-11 rounded-xl border border-neutral-800 bg-neutral-950 flex items-center justify-center text-base font-extrabold tabular-nums">
-                            {draft.sealed > 0 ? `+${draft.sealed} sealed` : '0'}
-                          </div>
+                          <input
+                            type="number"
+                            min={0}
+                            step={1}
+                            inputMode="numeric"
+                            value={draft.sealed > 0 ? String(draft.sealed) : ''}
+                            onChange={(e) => setPacketStockInExact(r, e.target.value)}
+                            placeholder="0"
+                            aria-label={`${r.item.name} sealed packets`}
+                            className="flex-1 min-w-0 h-11 rounded-xl border border-neutral-800 bg-neutral-950 text-center text-base font-extrabold text-white tabular-nums focus:outline-none focus:border-emerald-400"
+                          />
                           <button
                             type="button"
                             onClick={() => adjustPacketStockIn(r, 1)}
@@ -984,7 +1011,7 @@ export default function StaffKitchenPage() {
                               min={0}
                               step={1}
                               inputMode="numeric"
-                              value={input.sealed}
+                              value={input.touched ? input.sealed : String(r.availableBeforeClosing.sealed)}
                               onChange={(e) => {
                                 const val = e.target.value;
                                 setClosingIdemKey(makeIdempotencyKey('dc'));
@@ -1062,10 +1089,25 @@ export default function StaffKitchenPage() {
                             </button>
                           </div>
                         </div>
+                        {(() => {
+                          const availTotal =
+                            r.availableBeforeClosing.sealed + r.availableBeforeClosing.unsealed;
+                          const curSealedVal = input.touched
+                            ? Number(input.sealed.trim() === '' ? r.availableBeforeClosing.sealed : input.sealed)
+                            : r.availableBeforeClosing.sealed;
+                          const liveUsed =
+                            availTotal - (curSealedVal + (input.hasUnsealed ? 1 : 0));
+                          return input.touched && !err && liveUsed > 0 ? (
+                            <p className="text-[11px] font-bold text-amber-300 text-right">
+                              Used: −{liveUsed} pkts → Remaining: {curSealedVal} sealed +{' '}
+                              {input.hasUnsealed ? 1 : 0} unsealed
+                            </p>
+                          ) : null;
+                        })()}
                       </div>
                     ) : (
-                      <div>
-                        <label className="block text-[11px] font-semibold text-neutral-400 mb-1">
+                      <div className="space-y-1.5">
+                        <label className="block text-[11px] font-semibold text-neutral-400">
                           Remaining Weight / Quantity
                         </label>
                         <div className="flex items-center gap-2">
@@ -1074,7 +1116,7 @@ export default function StaffKitchenPage() {
                             min={0}
                             step="any"
                             inputMode="decimal"
-                            value={input.weight}
+                            value={input.touched ? input.weight : String(r.availableBeforeClosing.weight)}
                             onChange={(e) => {
                               const val = e.target.value;
                               setClosingIdemKey(makeIdempotencyKey('dc'));
@@ -1094,6 +1136,16 @@ export default function StaffKitchenPage() {
                             {r.item.unitLabel}
                           </span>
                         </div>
+                        {(() => {
+                          const wNum = Number(input.weight);
+                          const liveUsedW =
+                            Math.round((r.availableBeforeClosing.weight - wNum) * 100) / 100;
+                          return input.touched && input.weight.trim() !== '' && !err && liveUsedW > 0 ? (
+                            <p className="text-[11px] font-bold text-amber-300 text-right">
+                              Used: −{liveUsedW} {r.item.unitLabel}
+                            </p>
+                          ) : null;
+                        })()}
                       </div>
                     )}
 
