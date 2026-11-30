@@ -546,4 +546,52 @@ class AttendanceIntegrationTest {
         assertEquals("Head Barista", priyaAfterMonthReconcile.roleTitle)
         assertEquals(Calendar.SATURDAY, priyaAfterMonthReconcile.weeklyOffDayOfWeek)
     }
+
+    @Test
+    fun `overnight shift checked in before midnight checks out cleanly after midnight across month boundary`() = runTest {
+        val checkInNov30 = 1_796_027_800_000L
+        val checkOutDec1 = checkInNov30 + 600 * 60_000L // 10 hours later (post-midnight 2026-12-01)
+
+        val checkInRes = repository.recordStaffCheckIn(
+            dateKey = "2026-11-30",
+            monthKey = "2026-11",
+            staffName = "Leeladhar sahu",
+            deviceId = "realme-dev",
+            userLat = storeLat,
+            userLng = storeLng,
+            config = defaultConfig,
+            nowMs = checkInNov30
+        )
+        assertTrue(checkInRes.isSuccess)
+
+        // Attempt Check-Out after midnight using activeDateKey = "2026-12-01"
+        val checkOutRes = repository.recordStaffCheckOut(
+            dateKey = "2026-12-01",
+            staffName = "Leeladhar sahu",
+            userLat = storeLat,
+            userLng = offsetLng(20.0),
+            config = defaultConfig,
+            nowMs = checkOutDec1
+        )
+        assertTrue(checkOutRes.isSuccess)
+        val closed = checkOutRes.getOrThrow()
+        assertEquals("2026-11-30_leeladhar_sahu", closed.id)
+        assertEquals("2026-11", closed.monthKey)
+        assertEquals(checkOutDec1, closed.checkOutTimestamp)
+        assertEquals(600, closed.workedMinutes)
+
+        // Fresh check-in on 2026-12-01 morning still works cleanly
+        val morningCheckIn = repository.recordStaffCheckIn(
+            dateKey = "2026-12-01",
+            monthKey = "2026-12",
+            staffName = "Leeladhar sahu",
+            deviceId = "realme-dev",
+            userLat = storeLat,
+            userLng = storeLng,
+            config = defaultConfig,
+            nowMs = checkOutDec1 + 8 * 3600_000L
+        )
+        assertTrue(morningCheckIn.isSuccess)
+        assertEquals("2026-12-01_leeladhar_sahu", morningCheckIn.getOrThrow().id)
+    }
 }

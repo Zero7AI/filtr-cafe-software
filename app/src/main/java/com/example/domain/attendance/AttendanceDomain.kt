@@ -106,6 +106,7 @@ fun formatDayOfWeekShort(dayOfWeek: Int): String = AttendanceCalculator.formatDa
 object AttendanceCalculator {
 
     private const val EARTH_RADIUS_METERS = 6_371_000.0
+    const val MAX_OVERNIGHT_SHIFT_MS = 36L * 60L * 60L * 1000L
     private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
 
     fun normalizeStaffKey(staffName: String): String {
@@ -119,6 +120,111 @@ object AttendanceCalculator {
 
     fun buildLogId(dateKey: String, staffName: String): String {
         return "${dateKey}_${normalizeStaffKey(staffName)}"
+    }
+
+    fun previousDateKey(dateKey: String): String {
+        val parts = dateKey.trim().split("-")
+        val y = parts.getOrNull(0)?.toIntOrNull() ?: return dateKey
+        val m = parts.getOrNull(1)?.toIntOrNull() ?: return dateKey
+        val d = parts.getOrNull(2)?.toIntOrNull() ?: return dateKey
+        val cal = GregorianCalendar(y, m - 1, d)
+        cal.add(Calendar.DAY_OF_MONTH, -1)
+        return String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH) + 1,
+            cal.get(Calendar.DAY_OF_MONTH)
+        )
+    }
+
+    fun previousMonthKey(monthKey: String): String {
+        val parts = monthKey.trim().split("-")
+        val y = parts.getOrNull(0)?.toIntOrNull() ?: return monthKey
+        val m = parts.getOrNull(1)?.toIntOrNull() ?: return monthKey
+        val cal = GregorianCalendar(y, m - 1, 1)
+        cal.add(Calendar.MONTH, -1)
+        return String.format(
+            Locale.US,
+            "%04d-%02d",
+            cal.get(Calendar.YEAR),
+            cal.get(Calendar.MONTH) + 1
+        )
+    }
+
+    fun isOpenCheckInLog(
+        log: AttendanceLogEntity,
+        dateKey: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (log.checkInTimestamp <= 0L || log.checkOutTimestamp > 0L) return false
+        if (log.dateKey == dateKey) return true
+        val yesterdayKey = previousDateKey(dateKey)
+        return log.dateKey == yesterdayKey &&
+            nowMs >= log.checkInTimestamp &&
+            (nowMs - log.checkInTimestamp) <= MAX_OVERNIGHT_SHIFT_MS
+    }
+
+    /**
+     * Resolves the staff member's active shift log for display & Check-In/Out state:
+     * 1. Returns today's log if one already exists (open or completed).
+     * 2. Otherwise carries over an open (un-checked-out) check-in from yesterday within 36 hours
+     *    so post-midnight closing staff can always see and tap Check-Out.
+     */
+    fun findActiveShiftLog(
+        logs: List<AttendanceLogEntity>,
+        todayDateKey: String,
+        staffName: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): AttendanceLogEntity? {
+        val targetKey = normalizeStaffKey(staffName)
+        val staffLogs = logs.filter { normalizeStaffKey(it.staffName) == targetKey }
+        val todayLog = staffLogs
+            .filter { it.dateKey == todayDateKey }
+            .maxByOrNull { it.updatedAt }
+        if (todayLog != null) return todayLog
+
+        val yesterdayKey = previousDateKey(todayDateKey)
+        return staffLogs
+            .filter {
+                it.dateKey == yesterdayKey &&
+                    it.checkInTimestamp > 0L &&
+                    it.checkOutTimestamp == 0L &&
+                    nowMs >= it.checkInTimestamp &&
+                    (nowMs - it.checkInTimestamp) <= MAX_OVERNIGHT_SHIFT_MS
+            }
+            .maxByOrNull { it.checkInTimestamp }
+    }
+
+    /**
+     * Finds the open check-in log to close during Check-Out: prefers today's open shift,
+     * falling back to yesterday's open overnight shift within 36 hours.
+     */
+    fun findOpenCheckInForCheckOut(
+        logs: List<AttendanceLogEntity>,
+        todayDateKey: String,
+        staffName: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): AttendanceLogEntity? {
+        val targetKey = normalizeStaffKey(staffName)
+        val openStaffLogs = logs.filter {
+            normalizeStaffKey(it.staffName) == targetKey &&
+                it.checkInTimestamp > 0L &&
+                it.checkOutTimestamp == 0L
+        }
+        val todayOpen = openStaffLogs
+            .filter { it.dateKey == todayDateKey }
+            .maxByOrNull { it.updatedAt }
+        if (todayOpen != null) return todayOpen
+
+        val yesterdayKey = previousDateKey(todayDateKey)
+        return openStaffLogs
+            .filter {
+                it.dateKey == yesterdayKey &&
+                    nowMs >= it.checkInTimestamp &&
+                    (nowMs - it.checkInTimestamp) <= MAX_OVERNIGHT_SHIFT_MS
+            }
+            .maxByOrNull { it.checkInTimestamp }
     }
 
     fun calculateDistanceMeters(

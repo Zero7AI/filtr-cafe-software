@@ -25,8 +25,10 @@ data class LocationSample(
 
 object KitchenLocationHelper {
 
-    private const val CACHED_MAX_AGE_MS = 30_000L
-    private const val CACHED_MAX_ACCURACY_METERS = 35f
+    private const val CACHED_MAX_AGE_MS = 90_000L
+    private const val CACHED_FALLBACK_AGE_MS = 5 * 60_000L
+    private const val CACHED_MAX_ACCURACY_METERS = 85f
+    private const val CACHED_FALLBACK_ACCURACY_METERS = 150f
 
     fun hasLocationPermission(context: Context): Boolean {
         val fineGranted = ContextCompat.checkSelfPermission(
@@ -43,7 +45,7 @@ object KitchenLocationHelper {
     @SuppressLint("MissingPermission")
     suspend fun fetchCurrentLocation(
         context: Context,
-        timeoutMs: Long = 8000L
+        timeoutMs: Long = 12000L
     ): Result<LocationSample> {
         val hasFine = ContextCompat.checkSelfPermission(
             context,
@@ -87,17 +89,16 @@ object KitchenLocationHelper {
                 val ageMs = nowMs - loc.time
                 loc.time > 0L &&
                     ageMs in 0L until CACHED_MAX_AGE_MS &&
-                    loc.hasAccuracy() &&
-                    loc.accuracy <= CACHED_MAX_ACCURACY_METERS
+                    (!loc.hasAccuracy() || loc.accuracy <= CACHED_MAX_ACCURACY_METERS)
             }
-            .minByOrNull { it.accuracy }
+            .minByOrNull { if (it.hasAccuracy()) it.accuracy else 50f }
 
         if (recentAccurate != null) {
             return Result.success(
                 LocationSample(
                     latitude = recentAccurate.latitude,
                     longitude = recentAccurate.longitude,
-                    accuracyMeters = recentAccurate.accuracy,
+                    accuracyMeters = if (recentAccurate.hasAccuracy()) recentAccurate.accuracy else 0f,
                     capturedAtMs = recentAccurate.time
                 )
             )
@@ -113,13 +114,22 @@ object KitchenLocationHelper {
             val freshLocation = withTimeoutOrNull(timeoutMs.coerceAtLeast(1000L)) {
                 requestSingleFreshLocation(locationManager, permittedProviders)
             }
-            if (freshLocation != null) {
+            val resolved = freshLocation ?: cachedCandidates
+                .filter { loc ->
+                    val ageMs = nowMs - loc.time
+                    loc.time > 0L &&
+                        ageMs in 0L until CACHED_FALLBACK_AGE_MS &&
+                        (!loc.hasAccuracy() || loc.accuracy <= CACHED_FALLBACK_ACCURACY_METERS)
+                }
+                .minByOrNull { if (it.hasAccuracy()) it.accuracy else 100f }
+
+            if (resolved != null) {
                 Result.success(
                     LocationSample(
-                        latitude = freshLocation.latitude,
-                        longitude = freshLocation.longitude,
-                        accuracyMeters = if (freshLocation.hasAccuracy()) freshLocation.accuracy else 0f,
-                        capturedAtMs = if (freshLocation.time > 0L) freshLocation.time else System.currentTimeMillis()
+                        latitude = resolved.latitude,
+                        longitude = resolved.longitude,
+                        accuracyMeters = if (resolved.hasAccuracy()) resolved.accuracy else 0f,
+                        capturedAtMs = if (resolved.time > 0L) resolved.time else System.currentTimeMillis()
                     )
                 )
             } else {

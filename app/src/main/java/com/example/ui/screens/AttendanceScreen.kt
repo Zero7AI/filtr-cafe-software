@@ -416,6 +416,8 @@ private fun StaffAttendanceView(
     )
 
     CheckInOutCard(
+        hasLocationPermission = hasLocationPermission,
+        isFetchingLocation = isFetchingLocation,
         geofenceResult = geofenceResult,
         todayPersonalLog = todayPersonalLog,
         availableStaffNames = availableStaffNames,
@@ -423,6 +425,8 @@ private fun StaffAttendanceView(
         staffRosterEmpty = staffRosterEmpty,
         selectedCheckInStaffName = selectedCheckInStaffName,
         onSelectCheckInStaff = onSelectCheckInStaff,
+        onRequestLocationPermission = onRequestLocationPermission,
+        onRefreshLocationAndSync = onRefreshLocationAndSync,
         onCheckIn = onCheckIn,
         onCheckOut = onCheckOut
     )
@@ -673,6 +677,8 @@ private fun GeofenceStatusCard(
 
 @Composable
 private fun CheckInOutCard(
+    hasLocationPermission: Boolean,
+    isFetchingLocation: Boolean,
     geofenceResult: GeofenceCheckResult?,
     todayPersonalLog: AttendanceLogEntity?,
     availableStaffNames: List<String>,
@@ -680,26 +686,34 @@ private fun CheckInOutCard(
     staffRosterEmpty: Boolean = false,
     selectedCheckInStaffName: String,
     onSelectCheckInStaff: (String) -> Unit,
+    onRequestLocationPermission: () -> Unit,
+    onRefreshLocationAndSync: () -> Unit,
     onCheckIn: () -> Unit,
     onCheckOut: () -> Unit
 ) {
-    val isInsideZone = geofenceResult?.isInside == true
-    val canCheckIn = isInsideZone && todayPersonalLog == null
-    val canCheckOut = isInsideZone &&
-        (todayPersonalLog?.checkInTimestamp ?: 0L) > 0L &&
+    val todayDateStr = remember(todayPersonalLog) {
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    }
+    val isClockedInOpen = (todayPersonalLog?.checkInTimestamp ?: 0L) > 0L &&
         todayPersonalLog?.checkOutTimestamp == 0L
+    val isShiftCompleted = (todayPersonalLog?.checkInTimestamp ?: 0L) > 0L &&
+        (todayPersonalLog?.checkOutTimestamp ?: 0L) > 0L
+    val isOvernightOpen = isClockedInOpen && todayPersonalLog?.dateKey != todayDateStr
+    val isKnownOutside = geofenceResult != null && !geofenceResult.isInside
+    val canTapCheckIn = !isClockedInOpen && !isShiftCompleted && !isFetchingLocation && !isKnownOutside
+    val canTapCheckOut = isClockedInOpen && !isFetchingLocation && !isKnownOutside
 
     val shiftStatusLabel: String
     val shiftStatusColor: Color
     val shiftStatusBg: Color
     when {
-        todayPersonalLog == null || todayPersonalLog.checkInTimestamp <= 0L -> {
+        !isClockedInOpen && !isShiftCompleted -> {
             shiftStatusLabel = "Not Checked In"
             shiftStatusColor = AttendanceMuted
             shiftStatusBg = AttendanceNeutralBg
         }
-        todayPersonalLog.checkOutTimestamp == 0L -> {
-            shiftStatusLabel = "On Duty"
+        isClockedInOpen -> {
+            shiftStatusLabel = if (isOvernightOpen) "On Duty (Overnight)" else "On Duty"
             shiftStatusColor = AttendanceGreen
             shiftStatusBg = AttendanceGreenBg
         }
@@ -780,7 +794,7 @@ private fun CheckInOutCard(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         ShiftMetricColumn(
-                            label = "Check-In",
+                            label = if (isOvernightOpen) "Check-In (${todayPersonalLog.dateKey.takeLast(5)})" else "Check-In",
                             value = formatTime(todayPersonalLog.checkInTimestamp),
                             modifier = Modifier.weight(1f)
                         )
@@ -866,60 +880,137 @@ private fun CheckInOutCard(
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    onClick = onCheckIn,
-                    enabled = canCheckIn,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AttendanceGreen,
-                        contentColor = Color.White,
-                        disabledContainerColor = AttendanceNeutralBg,
-                        disabledContentColor = AttendanceMuted
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Login,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "CHECK IN",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.5.sp
-                    )
-                }
-
-                Button(
-                    onClick = onCheckOut,
-                    enabled = canCheckOut,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AttendanceRed,
-                        contentColor = Color.White,
-                        disabledContainerColor = AttendanceNeutralBg,
-                        disabledContentColor = AttendanceMuted
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.Logout,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "CHECK OUT (END SHIFT)",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.4.sp
-                    )
+                if (isClockedInOpen) {
+                    Button(
+                        onClick = {
+                            if (!hasLocationPermission) onRequestLocationPermission() else onCheckOut()
+                        },
+                        enabled = canTapCheckOut,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AttendanceRed,
+                            contentColor = Color.White,
+                            disabledContainerColor = AttendanceNeutralBg,
+                            disabledContentColor = AttendanceMuted
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = when {
+                                isFetchingLocation -> "CHECKING GPS…"
+                                !hasLocationPermission -> "ALLOW GPS & CHECK OUT"
+                                else -> "CHECK OUT (END SHIFT)"
+                            },
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.4.sp
+                        )
+                    }
+                    if (isKnownOutside && geofenceResult != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Outside store (${geofenceResult.distanceMeters.roundToInt()}m away • limit ${geofenceResult.allowedRadiusMeters.roundToInt()}m)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AttendanceRed,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onRefreshLocationAndSync) {
+                                Text("Refresh GPS", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                } else if (!isShiftCompleted) {
+                    Button(
+                        onClick = {
+                            if (!hasLocationPermission) onRequestLocationPermission() else onCheckIn()
+                        },
+                        enabled = canTapCheckIn,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AttendanceGreen,
+                            contentColor = Color.White,
+                            disabledContainerColor = AttendanceNeutralBg,
+                            disabledContentColor = AttendanceMuted
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Login,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = when {
+                                isFetchingLocation -> "CHECKING GPS…"
+                                !hasLocationPermission -> "ALLOW GPS & CHECK IN"
+                                else -> "CHECK IN"
+                            },
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.5.sp
+                        )
+                    }
+                    if (isKnownOutside && geofenceResult != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Move inside FILTR Coffee zone (${geofenceResult.distanceMeters.roundToInt()}m away) to Check In",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AttendanceRed,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onRefreshLocationAndSync) {
+                                Text("Refresh GPS", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                } else {
+                    Surface(
+                        color = AttendanceGreenBg,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, AttendanceGreen.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CheckCircle,
+                                contentDescription = null,
+                                tint = AttendanceGreen,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Today's shift checked out cleanly",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = AttendanceGreen
+                            )
+                        }
+                    }
                 }
             }
         }

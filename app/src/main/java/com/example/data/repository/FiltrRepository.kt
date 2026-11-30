@@ -3466,8 +3466,22 @@ class FiltrRepository(
             val check = validateAttendanceGeofence(userLat, userLng, config).getOrElse {
                 return Result.failure(it)
             }
-            val logId = AttendanceCalculator.buildLogId(dateKey, staffName)
-            val existing = dao.getLogById(logId)
+            val cleanStaff = staffName.trim().ifBlank { "Staff" }
+            val todayLogId = AttendanceCalculator.buildLogId(dateKey, cleanStaff)
+            val todayExisting = dao.getLogById(todayLogId)
+            if (todayExisting != null && todayExisting.checkInTimestamp > 0L && todayExisting.checkOutTimestamp > 0L) {
+                return Result.failure(IllegalStateException("Already checked out today"))
+            }
+            val existing = if (todayExisting != null && todayExisting.checkInTimestamp > 0L && todayExisting.checkOutTimestamp == 0L) {
+                todayExisting
+            } else {
+                AttendanceCalculator.findOpenCheckInForCheckOut(
+                    logs = dao.getAllLogsSync(),
+                    todayDateKey = dateKey,
+                    staffName = cleanStaff,
+                    nowMs = nowMs
+                )
+            }
             if (existing == null || existing.checkInTimestamp <= 0L) {
                 return Result.failure(IllegalStateException("No check-in found for today"))
             }
@@ -3551,8 +3565,12 @@ class FiltrRepository(
         val dao = attendanceDao ?: return Result.failure(IllegalStateException("AttendanceDao unavailable"))
         return try {
             val cleanStaff = staffName.trim().ifBlank { return Result.success(null) }
-            val logId = AttendanceCalculator.buildLogId(dateKey, cleanStaff)
-            val existing = dao.getLogById(logId) ?: return Result.success(null)
+            val existing = AttendanceCalculator.findOpenCheckInForCheckOut(
+                logs = dao.getAllLogsSync(),
+                todayDateKey = dateKey,
+                staffName = cleanStaff,
+                nowMs = nowMs
+            ) ?: return Result.success(null)
             if (existing.checkInTimestamp <= 0L || existing.checkOutTimestamp > 0L) {
                 return Result.success(existing)
             }

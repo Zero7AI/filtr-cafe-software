@@ -1284,11 +1284,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     ) { dateKey, allLogs ->
         allLogs
             .asSequence()
-            .filter {
-                it.dateKey == dateKey &&
-                    it.checkInTimestamp > 0L &&
-                    it.checkOutTimestamp == 0L
-            }
+            .filter { AttendanceCalculator.isOpenCheckInLog(it, dateKey) }
             .map { AttendanceCalculator.normalizeStaffKey(it.staffName) }
             .filter { it.isNotBlank() }
             .toSet()
@@ -1412,18 +1408,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
 
-    @OptIn(ExperimentalCoroutinesApi::class)
     val todayPersonalAttendanceLog: StateFlow<AttendanceLogEntity?> = combine(
         _activeDateKey,
-        selectedCheckInStaffName
-    ) { activeDateKey, staffName ->
-        activeDateKey to staffName
-    }.flatMapLatest { (activeDateKey, staffName) ->
-        val todayMonthKey = if (activeDateKey.length >= 7) activeDateKey.substring(0, 7) else currentFormattedDateKey().substring(0, 7)
-        val expectedId = AttendanceCalculator.buildLogId(activeDateKey, staffName)
-        repository.getAttendanceLogsForMonth(todayMonthKey).map { logs ->
-            logs.firstOrNull { it.id == expectedId }
-        }
+        selectedCheckInStaffName,
+        repository.allAttendanceLogs
+    ) { activeDateKey, staffName, allLogs ->
+        AttendanceCalculator.findActiveShiftLog(
+            logs = allLogs,
+            todayDateKey = activeDateKey,
+            staffName = staffName
+        )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     private fun buildAttendanceSummaryForStaff(
@@ -1657,7 +1651,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     reconcileKitchenAlertRulesFromCloud()
                     refreshPreviousClosingReferenceInternal(todayDateKey)
                     reconcileAttendanceStoreConfigFromCloud()
-                    repository.reconcileAttendanceFromCloud(todayDateKey.substring(0, 7))
+                    val initMonthKey = todayDateKey.substring(0, 7)
+                    repository.reconcileAttendanceFromCloud(initMonthKey)
+                    if ((todayDateKey.substringAfterLast("-").toIntOrNull() ?: 99) <= 2) {
+                        repository.reconcileAttendanceFromCloud(
+                            AttendanceCalculator.previousMonthKey(initMonthKey)
+                        )
+                    }
                     repository.reconcileStaffRosterFromCloud()
                     reconcileStaffProfilesFromCloud()
                     repository.reconcileKdsClaimsFromCloud()
@@ -1708,7 +1708,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     repository.reconcileChecklistFromCloud(_activeDateKey.value)
                     repository.reconcileKitchenInventoryFromCloud(_activeDateKey.value)
                     reconcileAttendanceStoreConfigFromCloud()
-                    repository.reconcileAttendanceFromCloud(_activeDateKey.value.substring(0, 7))
+                    val periodicDate = _activeDateKey.value
+                    val periodicMonth = periodicDate.substring(0, 7)
+                    repository.reconcileAttendanceFromCloud(periodicMonth)
+                    if ((periodicDate.substringAfterLast("-").toIntOrNull() ?: 99) <= 2) {
+                        repository.reconcileAttendanceFromCloud(
+                            AttendanceCalculator.previousMonthKey(periodicMonth)
+                        )
+                    }
                     repository.reconcileStaffRosterFromCloud()
                     repository.reconcileKdsClaimsFromCloud()
                 } catch (e: Exception) {
@@ -5950,10 +5957,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             reconcileAttendanceStoreConfigFromCloud()
             val selectedMonth = _selectedAttendanceMonthKey.value
-            val todayMonth = _activeDateKey.value.substring(0, 7)
+            val todayDateKey = _activeDateKey.value
+            val todayMonth = todayDateKey.substring(0, 7)
             repository.reconcileAttendanceFromCloud(selectedMonth)
             if (todayMonth != selectedMonth) {
                 repository.reconcileAttendanceFromCloud(todayMonth)
+            }
+            val prevMonth = AttendanceCalculator.previousMonthKey(todayMonth)
+            if ((todayDateKey.substringAfterLast("-").toIntOrNull() ?: 99) <= 2 && prevMonth != selectedMonth) {
+                repository.reconcileAttendanceFromCloud(prevMonth)
             }
             repository.reconcileStaffRosterFromCloud()
             reconcileStaffProfilesFromCloud()

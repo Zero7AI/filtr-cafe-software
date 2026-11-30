@@ -260,4 +260,57 @@ class AttendanceDomainTest {
         )
         assertEquals(listOf("Somesh", "Kanha"), resolved)
     }
+
+    @Test
+    fun `overnight open check-in across month boundary remains active and check-outable past midnight`() {
+        assertEquals("2026-11-30", AttendanceCalculator.previousDateKey("2026-12-01"))
+        assertEquals("2026-11", AttendanceCalculator.previousMonthKey("2026-12"))
+        assertEquals("2025-12", AttendanceCalculator.previousMonthKey("2026-01"))
+
+        val nov28OldOpen = AttendanceLogEntity(
+            id = "2026-11-28_kanha",
+            dateKey = "2026-11-28",
+            monthKey = "2026-11",
+            staffName = "KANHA",
+            checkInTimestamp = 1_795_850_000_000L,
+            checkOutTimestamp = 0L,
+            updatedAt = 1_795_850_000_000L
+        )
+        val nov30Open = AttendanceLogEntity(
+            id = "2026-11-30_kanha",
+            dateKey = "2026-11-30",
+            monthKey = "2026-11",
+            staffName = "KANHA",
+            checkInTimestamp = 1_796_020_000_000L, // Nov 30 afternoon
+            checkOutTimestamp = 0L,
+            updatedAt = 1_796_020_000_000L
+        )
+        val afterMidnightDec1Ms = 1_796_063_800_000L // ~12 hours later on Dec 1 00:06
+
+        val activeShift = AttendanceCalculator.findActiveShiftLog(
+            logs = listOf(nov28OldOpen, nov30Open),
+            todayDateKey = "2026-12-01",
+            staffName = "Kanha",
+            nowMs = afterMidnightDec1Ms
+        )
+        assertEquals("2026-11-30_kanha", activeShift?.id)
+
+        val openForOut = AttendanceCalculator.findOpenCheckInForCheckOut(
+            logs = listOf(nov28OldOpen, nov30Open),
+            todayDateKey = "2026-12-01",
+            staffName = "Kanha",
+            nowMs = afterMidnightDec1Ms
+        )
+        assertEquals("2026-11-30_kanha", openForOut?.id)
+
+        // Once Nov 30 check-out finishes, findActiveShiftLog returns null on Dec 1 (ready for morning Check-In)
+        val nov30Closed = nov30Open.copy(checkOutTimestamp = afterMidnightDec1Ms, workedMinutes = 730)
+        val afterCheckOut = AttendanceCalculator.findActiveShiftLog(
+            logs = listOf(nov28OldOpen, nov30Closed),
+            todayDateKey = "2026-12-01",
+            staffName = "Kanha",
+            nowMs = afterMidnightDec1Ms + 60_000L
+        )
+        assertEquals(null, afterCheckOut)
+    }
 }
