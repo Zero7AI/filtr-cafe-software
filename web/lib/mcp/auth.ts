@@ -119,14 +119,34 @@ export type McpAuthResult =
  * 2) OR a verified `filtr_admin_session` cookie (Admin Web Portal session).
  * Staff sessions or disabled tokens are rejected with 401.
  */
-export async function authorizeAdminMcpTransport(
-  request: Request
-): Promise<McpAuthResult> {
+/**
+ * Extracts an Admin MCP token from either `Authorization: Bearer <token>`
+ * or URL query parameters (`?token=<token>` / `?apiKey=<token>`).
+ * Query-parameter auth allows clients that only offer "No authentication"
+ * custom server URLs (such as ChatGPT Developer Mode) to authenticate cleanly.
+ */
+export function extractMcpTokenFromRequest(request: Request): string {
   const authHeader = request.headers.get('authorization') || '';
   const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
   const bearerToken = bearerMatch?.[1]?.trim() || '';
+  if (bearerToken) return bearerToken;
 
-  if (bearerToken) {
+  try {
+    const url = new URL(request.url);
+    const queryToken =
+      url.searchParams.get('token') || url.searchParams.get('apiKey') || '';
+    return queryToken.trim();
+  } catch {
+    return '';
+  }
+}
+
+export async function authorizeAdminMcpTransport(
+  request: Request
+): Promise<McpAuthResult> {
+  const providedToken = extractMcpTokenFromRequest(request);
+
+  if (providedToken) {
     const cfg = await fetchAdminMcpConfigServer();
     if (!cfg || !cfg.enabled || !cfg.token) {
       return {
@@ -137,11 +157,11 @@ export async function authorizeAdminMcpTransport(
         ),
       };
     }
-    if (!timingSafeCompare(bearerToken, cfg.token)) {
+    if (!timingSafeCompare(providedToken, cfg.token)) {
       return {
         ok: false,
         response: NextResponse.json(
-          { error: 'Invalid Admin MCP Bearer token.' },
+          { error: 'Invalid Admin MCP token.' },
           { status: 401 }
         ),
       };
@@ -168,7 +188,7 @@ export async function authorizeAdminMcpTransport(
     response: NextResponse.json(
       {
         error:
-          'Admin authorization required. Pass Authorization: Bearer <MCP_TOKEN> or log into the Admin Portal.',
+          'Admin authorization required. Pass Authorization: Bearer <MCP_TOKEN>, ?token=<MCP_TOKEN>, or log into the Admin Portal.',
       },
       { status: 401 }
     ),

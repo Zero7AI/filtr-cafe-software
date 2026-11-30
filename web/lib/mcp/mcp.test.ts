@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { timingSafeCompare } from '../admin-auth';
+import { extractMcpTokenFromRequest } from './auth';
 import { createFiltrAdminMcpServer } from './filtr-mcp-server';
 import { MCP_TOOLS_CATALOG } from './tools-meta';
 
@@ -77,9 +78,34 @@ async function runMcpProtocolTests() {
   assert.ok(uris.includes('filtr://store/live-snapshot'));
   assert.ok(uris.includes('filtr://store/data-catalog'));
 
-  // 4. Token timing-safe check sanity
+  // 4. Token timing-safe check sanity & header/query extraction
   assert.equal(timingSafeCompare('filtr_mcp_abc', 'filtr_mcp_abc'), true);
   assert.equal(timingSafeCompare('filtr_mcp_abc', 'filtr_mcp_xyz'), false);
+
+  assert.equal(
+    extractMcpTokenFromRequest(
+      new Request('https://filtrcoffee.vercel.app/api/admin/mcp?token=query_tok', {
+        headers: { Authorization: 'Bearer header_tok' },
+      })
+    ),
+    'header_tok'
+  );
+  assert.equal(
+    extractMcpTokenFromRequest(
+      new Request('https://filtrcoffee.vercel.app/api/admin/mcp?token=chatgpt_tok')
+    ),
+    'chatgpt_tok'
+  );
+  assert.equal(
+    extractMcpTokenFromRequest(
+      new Request('https://filtrcoffee.vercel.app/api/admin/mcp?apiKey=alt_tok')
+    ),
+    'alt_tok'
+  );
+  assert.equal(
+    extractMcpTokenFromRequest(new Request('https://filtrcoffee.vercel.app/api/admin/mcp')),
+    ''
+  );
 
   console.log(`ALL MCP PROTOCOL TESTS PASSED (${listedTools.length} tools, ${uris.length} resources)`);
 }

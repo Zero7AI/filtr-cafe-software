@@ -38,7 +38,7 @@ interface McpConfigResponse {
   totalCalls: number;
 }
 
-type ClientSnippetTab = 'ANTIGRAVITY' | 'CURSOR_VSCODE' | 'CLAUDE_REMOTE' | 'CURL';
+type ClientSnippetTab = 'ANTIGRAVITY' | 'CHATGPT' | 'CURSOR_VSCODE' | 'CLAUDE_REMOTE' | 'CURL';
 
 export default function AdminMcpPortalPage() {
   const { refreshTick } = useAdminContext();
@@ -222,7 +222,7 @@ export default function AdminMcpPortalPage() {
         {
           mcpServers: {
             'filtr-coffee-admin': {
-              serverUrl: mcpEndpoint,
+              url: mcpEndpoint,
               headers: {
                 Authorization: `Bearer ${tokenVal}`,
               },
@@ -232,6 +232,7 @@ export default function AdminMcpPortalPage() {
         null,
         2
       ),
+      CHATGPT: `${mcpEndpoint}?token=${encodeURIComponent(tokenVal)}`,
       CURSOR_VSCODE: JSON.stringify(
         {
           mcpServers: {
@@ -543,6 +544,10 @@ export default function AdminMcpPortalPage() {
                     Antigravity
                     <Tabs.Indicator />
                   </Tabs.Tab>
+                  <Tabs.Tab id="CHATGPT" className="text-xs px-3">
+                    ChatGPT
+                    <Tabs.Indicator />
+                  </Tabs.Tab>
                   <Tabs.Tab id="CURSOR_VSCODE" className="text-xs px-3">
                     Cursor / VS Code
                     <Tabs.Indicator />
@@ -565,12 +570,14 @@ export default function AdminMcpPortalPage() {
 
             <p className="text-[11px] text-muted">
               {snippetTab === 'ANTIGRAVITY'
-                ? 'Paste into Antigravity → MCP Servers → Raw Config (`mcp_config.json`).'
-                : snippetTab === 'CURSOR_VSCODE'
-                  ? 'Paste into Cursor (`.cursor/mcp.json`) or VS Code (`mcp.json`). For ChatGPT Custom Connector, use URL + Bearer Token directly.'
-                  : snippetTab === 'CLAUDE_REMOTE'
-                    ? 'Paste into Claude Desktop `claude_desktop_config.json` (uses `mcp-remote` bridge with Bearer header).'
-                    : 'Run in any terminal to verify `tools/list` responds with all 10 FILTR tools.'}
+                ? 'Paste into C:\\Users\\<you>\\.gemini\\config\\mcp_config.json (older Antigravity IDE uses "serverUrl" instead of "url").'
+                : snippetTab === 'CHATGPT'
+                  ? 'In ChatGPT → Settings → Apps & Connectors (Developer Mode) → Create: paste this tokenized URL into MCP Server URL and select Authentication: No authentication.'
+                  : snippetTab === 'CURSOR_VSCODE'
+                    ? 'Paste into Cursor (`.cursor/mcp.json`) or VS Code (`mcp.json`).'
+                    : snippetTab === 'CLAUDE_REMOTE'
+                      ? 'Paste into Claude Desktop `claude_desktop_config.json` (uses `mcp-remote` bridge with Bearer header).'
+                      : 'Run in any terminal to verify `tools/list` responds with all 10 FILTR tools.'}
             </p>
           </Card.Content>
         </Card>
