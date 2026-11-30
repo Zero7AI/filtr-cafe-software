@@ -7,7 +7,11 @@ import {
   StaffRosterMember,
 } from './domain/types';
 
-const BLOCKED_METADATA_KEYS = new Set(['deepgram_config', 'gemini_config']);
+const BLOCKED_METADATA_KEYS = new Set([
+  'deepgram_config',
+  'gemini_config',
+  'admin_mcp_config',
+]);
 
 let cachedClient: SupabaseClient | null = null;
 

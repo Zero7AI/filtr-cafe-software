@@ -710,6 +710,23 @@ export default function AdminSettingsPage() {
             <Card className="border border-border/80">
               <Card.Content className="p-4 flex items-center justify-between gap-3">
                 <div>
+                  <p className="text-sm font-bold">Admin AI Agent Access (MCP)</p>
+                  <p className="text-xs text-muted">
+                    Copy-paste MCP endpoint URL, Bearer token &amp; agent JSON config
+                  </p>
+                </div>
+                <Link href="/mcp">
+                  <Button size="sm" variant="primary">
+                    <KeyRound className="h-3.5 w-3.5" />
+                    <span>Open /mcp</span>
+                  </Button>
+                </Link>
+              </Card.Content>
+            </Card>
+
+            <Card className="border border-border/80">
+              <Card.Content className="p-4 flex items-center justify-between gap-3">
+                <div>
                   <p className="text-sm font-bold">Counter Tablet POS Terminal</p>
                   <p className="text-xs text-muted">
                     Legacy web counter order-punching view moved to /pos

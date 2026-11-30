@@ -17,6 +17,7 @@ import {
 } from '@heroui/react';
 import {
   Coffee,
+  Bot,
   LayoutDashboard,
   ClipboardList,
   Flame,
@@ -154,6 +155,12 @@ const NAV_GROUPS: NavGroup[] = [
         label: 'Customers CRM',
         subtitle: 'Loyalty spend, repeat orders & customer bill history',
         icon: Contact,
+      },
+      {
+        href: '/mcp',
+        label: 'AI Agent (MCP)',
+        subtitle: 'Admin-only MCP server URL, token & agent copy-paste config',
+        icon: Bot,
       },
       {
         href: '/settings',
