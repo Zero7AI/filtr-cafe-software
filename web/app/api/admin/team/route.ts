@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/admin-auth';
 import {
+  buildGoogleSheetsAttendancePayload,
   buildLogId,
   buildMonthlySummary,
   calculateWorkedMinutes,
@@ -8,7 +9,11 @@ import {
   DEFAULT_CHECKLIST_TASKS,
   normalizeStaffKey,
 } from '@/lib/domain/attendance';
-import { getIstDateKey, getIstMonthKey } from '@/lib/domain/ist';
+import {
+  getIstDateKey,
+  getIstMonthKey,
+  parseIstDateAndTimeMs,
+} from '@/lib/domain/ist';
 import {
   AttendanceLog,
   ChecklistCompletion,
@@ -23,12 +28,51 @@ import {
   fetchAllRegisteredDevices,
   getSupabaseAdmin,
   getSupabaseServerUrl,
+  getSyncMetadata,
   getSyncMetadataJson,
   setSyncMetadata,
 } from '@/lib/supabase-server';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+
+async function pushAttendanceToGoogleSheets(
+  monthKey: string,
+  todayKey: string,
+  roster: StaffRosterMember[],
+  monthLogs: AttendanceLog[]
+): Promise<{ synced: boolean; message: string }> {
+  const webhookUrl = ((await getSyncMetadata('google_sheets_webhook_url')) || '').trim();
+  if (!webhookUrl) {
+    return {
+      synced: false,
+      message: 'Google Sheets Webhook URL is not configured in Settings.',
+    };
+  }
+  const payload = buildGoogleSheetsAttendancePayload(
+    monthKey,
+    todayKey,
+    roster,
+    monthLogs
+  );
+  const sep = webhookUrl.includes('?') ? '&' : '?';
+  const res = await fetch(`${webhookUrl}${sep}action=syncAttendance`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    return { synced: false, message: `Sheets webhook returned HTTP ${res.status}` };
+  }
+  if (text.includes('"result":"error"') || text.includes('"result": "error"')) {
+    return { synced: false, message: text };
+  }
+  return {
+    synced: true,
+    message: `Synced ${payload.punchRows.length} attendance rows to Google Sheets`,
+  };
+}
 
 export async function GET(request: NextRequest) {
   const auth = await requireAdmin();
@@ -37,20 +81,26 @@ export async function GET(request: NextRequest) {
   try {
     const sp = request.nextUrl.searchParams;
     const todayKey = getIstDateKey();
-    const monthKey = sp.get('month') || getIstMonthKey();
     const dateKey = sp.get('date') || todayKey;
+    const monthKey = sp.get('month') || dateKey.slice(0, 7) || getIstMonthKey();
+    const dateMonthKey = dateKey.slice(0, 7);
 
     const [
       roster,
       monthLogs,
+      dateMonthLogs,
       storeConfig,
       customTasks,
       completions,
       devices,
       profiles,
+      webhookUrl,
     ] = await Promise.all([
       getSyncMetadataJson<StaffRosterMember[]>('attendance_staff_roster', []),
       getSyncMetadataJson<AttendanceLog[]>(`attendance_month_${monthKey}`, []),
+      dateMonthKey !== monthKey
+        ? getSyncMetadataJson<AttendanceLog[]>(`attendance_month_${dateMonthKey}`, [])
+        : Promise.resolve(null as AttendanceLog[] | null),
       getSyncMetadataJson<StoreGeofenceConfig>('attendance_store_config', {
         latitude: 0,
         longitude: 0,
@@ -62,36 +112,53 @@ export async function GET(request: NextRequest) {
       getSyncMetadataJson<ChecklistCompletion[]>(`checklist_state_${dateKey}`, []),
       fetchAllRegisteredDevices(),
       getSyncMetadataJson<Record<string, StaffMemberProfile>>('attendance_staff_profiles', {}),
+      getSyncMetadata('google_sheets_webhook_url'),
     ]);
 
-    const summaries = roster.map((member) => {
-      const monthlySummary = buildMonthlySummary(
-        monthKey,
-        member.name,
-        monthLogs,
-        member.joinedDateKey,
-        todayKey,
-        member.weeklyOffDayOfWeek
-      );
-      const profile = profiles?.[member.id] || null;
-      const payroll = computeMonthlyPayroll(monthKey, monthlySummary, profile);
-      const todayDay = monthlySummary.days.find((d) => d.dateKey === dateKey);
-      const linkedDevices = devices.filter(
-        (d) =>
-          d.linked_member_id === member.id ||
-          (!d.linked_member_id &&
-            normalizeStaffKey(d.operator_name) === normalizeStaffKey(member.name))
-      );
-      return {
-        member,
-        profile,
-        payroll,
-        monthlySummary,
-        todayLog: todayDay?.log || null,
-        todayStatus: todayDay?.status || 'ABSENT',
-        linkedDevicesCount: linkedDevices.length,
-      };
-    });
+    const summaries = roster
+      .filter((m) => m.orgRole !== 'ADMIN')
+      .map((member) => {
+        const monthlySummary = buildMonthlySummary(
+          monthKey,
+          member.name,
+          monthLogs,
+          member.joinedDateKey,
+          todayKey,
+          member.weeklyOffDayOfWeek
+        );
+        const dateSummary =
+          dateMonthLogs !== null
+            ? buildMonthlySummary(
+                dateMonthKey,
+                member.name,
+                dateMonthLogs,
+                member.joinedDateKey,
+                todayKey,
+                member.weeklyOffDayOfWeek
+              )
+            : monthlySummary;
+        const profile =
+          profiles?.[member.id] ||
+          profiles?.[normalizeStaffKey(member.name)] ||
+          null;
+        const payroll = computeMonthlyPayroll(monthKey, monthlySummary, profile);
+        const todayDay = dateSummary.days.find((d) => d.dateKey === dateKey);
+        const linkedDevices = devices.filter(
+          (d) =>
+            d.linked_member_id === member.id ||
+            (!d.linked_member_id &&
+              normalizeStaffKey(d.operator_name) === normalizeStaffKey(member.name))
+        );
+        return {
+          member,
+          profile,
+          payroll,
+          monthlySummary,
+          todayLog: todayDay?.log || null,
+          todayStatus: todayDay?.status || 'ABSENT',
+          linkedDevicesCount: linkedDevices.length,
+        };
+      });
 
     const allTasks: ChecklistTask[] = [
       ...DEFAULT_CHECKLIST_TASKS,
@@ -109,6 +176,7 @@ export async function GET(request: NextRequest) {
       storeConfig,
       checklistTasks: allTasks,
       checklistCompletions: completions,
+      sheetsWebhookConfigured: Boolean(webhookUrl && webhookUrl.trim()),
     });
   } catch (err) {
     return NextResponse.json(
@@ -167,8 +235,8 @@ export async function POST(request: NextRequest) {
     if (action === 'adminAttendanceOverride') {
       const staffName = String(body?.staffName || '').trim();
       const dateKey = String(body?.dateKey || getIstDateKey()).trim();
-      const mode = String(body?.mode || 'CHECK_IN'); // CHECK_IN | CHECK_OUT | CLEAR
-      const notes = String(body?.notes || 'Admin web override').trim();
+      const mode = String(body?.mode || 'CHECK_IN').toUpperCase(); // PRESENT | CHECK_OUT | ON_DUTY | CHECK_IN | ABSENT | CLEAR
+      const notes = String(body?.notes || '').trim();
       if (!staffName || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
         return NextResponse.json(
           { error: 'staffName and dateKey required' },
@@ -183,36 +251,62 @@ export async function POST(request: NextRequest) {
       );
       const logId = buildLogId(dateKey, staffName);
       const now = Date.now();
-      const checkInTs = Number(body?.checkInTimestamp || now);
-      const checkOutTs = Number(body?.checkOutTimestamp || now);
-
-      let nextLogs = logs.filter((l) => l.id !== logId);
       const existing = logs.find((l) => l.id === logId);
 
-      if (mode === 'CHECK_IN') {
-        const entry: AttendanceLog = {
+      const inHm = String(body?.checkInTimeHm || '').trim();
+      const outHm = String(body?.checkOutTimeHm || '').trim();
+      const overnightCheckOut = Boolean(body?.overnightCheckOut);
+
+      let parsedInTs: number | null = null;
+      if (inHm) {
+        parsedInTs = parseIstDateAndTimeMs(dateKey, inHm, false);
+        if (parsedInTs === null) {
+          return NextResponse.json(
+            { error: 'Invalid Check-In time format (use HH:mm or h:mm AM/PM)' },
+            { status: 400 }
+          );
+        }
+      } else if (Number(body?.checkInTimestamp || 0) > 0) {
+        parsedInTs = Number(body.checkInTimestamp);
+      }
+
+      let parsedOutTs: number | null = null;
+      if (outHm) {
+        parsedOutTs = parseIstDateAndTimeMs(dateKey, outHm, overnightCheckOut);
+        if (parsedOutTs === null) {
+          return NextResponse.json(
+            { error: 'Invalid Check-Out time format (use HH:mm or h:mm AM/PM)' },
+            { status: 400 }
+          );
+        }
+      } else if (Number(body?.checkOutTimestamp || 0) > 0) {
+        parsedOutTs = Number(body.checkOutTimestamp);
+      }
+
+      let entry: AttendanceLog;
+      if (mode === 'ABSENT' || mode === 'CLEAR') {
+        // Tombstone with checkInTimestamp = 0 & newer updatedAt so mobile devices do not re-upload stale check-ins
+        entry = {
           id: logId,
           dateKey,
           monthKey,
           staffName,
           deviceId: existing?.deviceId || 'web_admin',
-          checkInTimestamp: existing?.checkInTimestamp || checkInTs,
-          checkInLat: existing?.checkInLat || 0,
-          checkInLng: existing?.checkInLng || 0,
-          checkInDistanceMeters: existing?.checkInDistanceMeters || 0,
+          checkInTimestamp: 0,
+          checkInLat: 0,
+          checkInLng: 0,
+          checkInDistanceMeters: 0,
           checkOutTimestamp: 0,
           checkOutLat: 0,
           checkOutLng: 0,
           checkOutDistanceMeters: 0,
           workedMinutes: 0,
-          notes,
+          notes: notes || 'Marked Absent by Admin (Web)',
           updatedAt: now,
         };
-        nextLogs = [...nextLogs, entry];
-      } else if (mode === 'CHECK_OUT') {
-        const startTs = existing?.checkInTimestamp || checkInTs;
-        const endTs = Math.max(startTs + 60_000, checkOutTs);
-        const entry: AttendanceLog = {
+      } else if (mode === 'CHECK_IN' || mode === 'ON_DUTY') {
+        const startTs = parsedInTs || existing?.checkInTimestamp || now;
+        entry = {
           id: logId,
           dateKey,
           monthKey,
@@ -222,19 +316,62 @@ export async function POST(request: NextRequest) {
           checkInLat: existing?.checkInLat || 0,
           checkInLng: existing?.checkInLng || 0,
           checkInDistanceMeters: existing?.checkInDistanceMeters || 0,
-          checkOutTimestamp: endTs,
+          checkOutTimestamp: 0,
           checkOutLat: 0,
           checkOutLng: 0,
           checkOutDistanceMeters: 0,
-          workedMinutes: calculateWorkedMinutes(startTs, endTs),
-          notes,
+          workedMinutes: 0,
+          notes: notes || 'Admin web override',
           updatedAt: now,
         };
-        nextLogs = [...nextLogs, entry];
+      } else {
+        const startTs = parsedInTs || existing?.checkInTimestamp || now;
+        const rawEndTs = parsedOutTs || now;
+        if (rawEndTs <= startTs) {
+          return NextResponse.json(
+            { error: 'Check-Out time must be after Check-In time (enable Overnight if past midnight).' },
+            { status: 400 }
+          );
+        }
+        entry = {
+          id: logId,
+          dateKey,
+          monthKey,
+          staffName,
+          deviceId: existing?.deviceId || 'web_admin',
+          checkInTimestamp: startTs,
+          checkInLat: existing?.checkInLat || 0,
+          checkInLng: existing?.checkInLng || 0,
+          checkInDistanceMeters: existing?.checkInDistanceMeters || 0,
+          checkOutTimestamp: rawEndTs,
+          checkOutLat: existing?.checkOutLat || 0,
+          checkOutLng: existing?.checkOutLng || 0,
+          checkOutDistanceMeters: existing?.checkOutDistanceMeters || 0,
+          workedMinutes: calculateWorkedMinutes(startTs, rawEndTs),
+          notes: notes || 'Admin web override',
+          updatedAt: now,
+        };
       }
 
+      const nextLogs = [...logs.filter((l) => l.id !== logId), entry];
       await setSyncMetadata(`attendance_month_${monthKey}`, nextLogs);
-      return NextResponse.json({ success: true });
+      const roster = await getSyncMetadataJson<StaffRosterMember[]>('attendance_staff_roster', []);
+      void pushAttendanceToGoogleSheets(monthKey, getIstDateKey(), roster, nextLogs).catch(() => {});
+      return NextResponse.json({ success: true, log: entry });
+    }
+
+    if (action === 'syncGoogleSheets') {
+      const todayKey = getIstDateKey();
+      const monthKey = String(body?.monthKey || getIstMonthKey()).trim();
+      const [roster, monthLogs] = await Promise.all([
+        getSyncMetadataJson<StaffRosterMember[]>('attendance_staff_roster', []),
+        getSyncMetadataJson<AttendanceLog[]>(`attendance_month_${monthKey}`, []),
+      ]);
+      const result = await pushAttendanceToGoogleSheets(monthKey, todayKey, roster, monthLogs);
+      if (!result.synced) {
+        return NextResponse.json({ error: result.message }, { status: 400 });
+      }
+      return NextResponse.json({ success: true, message: result.message });
     }
 
     if (action === 'saveStoreConfig') {

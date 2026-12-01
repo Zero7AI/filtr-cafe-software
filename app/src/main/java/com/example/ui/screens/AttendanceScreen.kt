@@ -175,6 +175,8 @@ fun AttendanceScreen(
     onUploadStaffAadhaar: (staffId: String, jpegBytes: ByteArray) -> Unit = { _, _ -> },
     onAddStaffBonus: (staffId: String, festival: String, amount: Double, dateKey: String, note: String) -> Unit = { _, _, _, _, _ -> },
     onDeleteStaffBonus: (staffId: String, bonusId: String) -> Unit = { _, _ -> },
+    yesterdayMissedCheckOutLog: AttendanceLogEntity? = null,
+    onSyncAttendanceToSheets: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     // Admin mode NEVER shows personal Check-In / Check-Out or "My Attendance"; staff mode ONLY has check-in/out.
@@ -220,6 +222,7 @@ fun AttendanceScreen(
                     selectedCheckInStaffName = selectedCheckInStaffName,
                     personalSummary = personalSummary,
                     todayPersonalLog = todayPersonalLog,
+                    yesterdayMissedCheckOutLog = yesterdayMissedCheckOutLog,
                     selectedDateKey = selectedStaffDateKey,
                     onSelectDateKey = { selectedStaffDateKey = it },
                     onSelectCheckInStaff = onSelectCheckInStaff,
@@ -278,7 +281,8 @@ fun AttendanceScreen(
                     onSaveStaffProfile = onSaveStaffProfile,
                     onUploadStaffAadhaar = onUploadStaffAadhaar,
                     onAddStaffBonus = onAddStaffBonus,
-                    onDeleteStaffBonus = onDeleteStaffBonus
+                    onDeleteStaffBonus = onDeleteStaffBonus,
+                    onSyncAttendanceToSheets = onSyncAttendanceToSheets
                 )
             }
 
@@ -289,7 +293,7 @@ fun AttendanceScreen(
     editingAttendanceTarget?.let { (targetStaffName, targetDay) ->
         if (onAdminSaveManualAttendance != null) {
             val defaultDate = targetDay?.dateKey
-                ?: SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                ?: AttendanceCalculator.formatIstDateKey()
             AdminManualAttendanceDialog(
                 staffName = targetStaffName,
                 initialDateKey = defaultDate,
@@ -395,6 +399,7 @@ private fun StaffAttendanceView(
     selectedCheckInStaffName: String,
     personalSummary: MonthlyAttendanceSummary,
     todayPersonalLog: AttendanceLogEntity?,
+    yesterdayMissedCheckOutLog: AttendanceLogEntity? = null,
     selectedDateKey: String?,
     onSelectDateKey: (String) -> Unit,
     onSelectCheckInStaff: (String) -> Unit,
@@ -420,6 +425,7 @@ private fun StaffAttendanceView(
         isFetchingLocation = isFetchingLocation,
         geofenceResult = geofenceResult,
         todayPersonalLog = todayPersonalLog,
+        yesterdayMissedCheckOutLog = yesterdayMissedCheckOutLog,
         availableStaffNames = availableStaffNames,
         onDutyStaffKeys = onDutyStaffKeys,
         staffRosterEmpty = staffRosterEmpty,
@@ -681,6 +687,7 @@ private fun CheckInOutCard(
     isFetchingLocation: Boolean,
     geofenceResult: GeofenceCheckResult?,
     todayPersonalLog: AttendanceLogEntity?,
+    yesterdayMissedCheckOutLog: AttendanceLogEntity? = null,
     availableStaffNames: List<String>,
     onDutyStaffKeys: Set<String> = emptySet(),
     staffRosterEmpty: Boolean = false,
@@ -692,7 +699,7 @@ private fun CheckInOutCard(
     onCheckOut: () -> Unit
 ) {
     val todayDateStr = remember(todayPersonalLog) {
-        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        AttendanceCalculator.formatIstDateKey()
     }
     val isClockedInOpen = (todayPersonalLog?.checkInTimestamp ?: 0L) > 0L &&
         todayPersonalLog?.checkOutTimestamp == 0L
@@ -812,10 +819,27 @@ private fun CheckInOutCard(
                 }
             } else {
                 Text(
-                    text = "No shift punch recorded for today yet.",
+                    text = "No shift punch recorded for today yet. Tap CHECK IN below when starting work.",
                     fontSize = 13.sp,
                     color = AttendanceMuted
                 )
+            }
+
+            if (yesterdayMissedCheckOutLog != null && !isClockedInOpen) {
+                Surface(
+                    color = AttendanceAmberBg,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, AttendanceAmber.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Yesterday (${yesterdayMissedCheckOutLog.dateKey} • In ${formatTime(yesterdayMissedCheckOutLog.checkInTimestamp)}) missed Check-Out. You can Check In for today now; ask Admin to update yesterday's Out time.",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = AttendanceInk,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
+                }
             }
 
             if (availableStaffNames.size > 1 || staffRosterEmpty) {
@@ -2792,10 +2816,19 @@ private fun StaffSelectorRow(
 @Composable
 internal fun DailyLogsCard(
     staffName: String,
-    days: List<AttendanceCalendarDay>
+    days: List<AttendanceCalendarDay>,
+    onEditDay: ((AttendanceCalendarDay) -> Unit)? = null
 ) {
-    val recordedDays = remember(days) {
-        days.filter { it.log != null }.sortedByDescending { it.dateKey }
+    val todayDateKey = remember { AttendanceCalculator.formatIstDateKey() }
+    var showFullSheet by remember { mutableStateOf(false) }
+    val recordedDays = remember(days, showFullSheet, todayDateKey) {
+        if (showFullSheet) {
+            days.filter {
+                it.status != DayAttendanceStatus.UPCOMING && it.status != DayAttendanceStatus.NOT_JOINED
+            }.sortedByDescending { it.dateKey }
+        } else {
+            days.filter { it.log != null }.sortedByDescending { it.dateKey }
+        }
     }
 
     Surface(
@@ -2816,7 +2849,7 @@ internal fun DailyLogsCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (staffName.isNotBlank()) "Daily Logs • $staffName" else "Daily Logs",
+                    text = if (staffName.isNotBlank()) "Attendance Sheet • $staffName" else "Attendance Sheet",
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
                     color = AttendanceInk,
@@ -2824,12 +2857,26 @@ internal fun DailyLogsCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                Text(
-                    text = "${recordedDays.size} logs",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = AttendanceMuted
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        color = if (showFullSheet) AttendanceInk else AttendanceNeutralBg,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { showFullSheet = !showFullSheet }
+                    ) {
+                        Text(
+                            text = if (showFullSheet) "Full Sheet" else "Punches (${recordedDays.size})",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (showFullSheet) Color.White else AttendanceInk,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
 
             if (recordedDays.isEmpty()) {
@@ -2840,11 +2887,16 @@ internal fun DailyLogsCard(
                 )
             } else {
                 recordedDays.forEachIndexed { index, day ->
-                    val log = day.log ?: return@forEachIndexed
                     if (index > 0) {
                         HorizontalDivider(color = AttendanceBorder)
                     }
-                    DailyLogItemRow(day = day, log = log)
+                    DailyLogItemRow(
+                        day = day,
+                        todayDateKey = todayDateKey,
+                        onEditClick = if (onEditDay != null) {
+                            { onEditDay(day) }
+                        } else null
+                    )
                 }
             }
         }
@@ -2854,13 +2906,25 @@ internal fun DailyLogsCard(
 @Composable
 private fun DailyLogItemRow(
     day: AttendanceCalendarDay,
-    log: AttendanceLogEntity
+    todayDateKey: String,
+    onEditClick: (() -> Unit)? = null
 ) {
-    val isCompleted = log.checkOutTimestamp > 0L
-    val workedText = if (isCompleted) {
-        AttendanceCalculator.formatWorkedDuration(resolveWorkedMinutes(log))
-    } else {
-        "On Duty"
+    val log = day.log
+    val isCompleted = log != null && log.checkOutTimestamp > 0L
+    val isOvernightOpen = log != null && log.checkInTimestamp > 0L && !isCompleted &&
+        (day.dateKey == todayDateKey || AttendanceCalculator.isWithinOvernightWindow(log.checkInTimestamp))
+    val isMissedOut = log != null && log.checkInTimestamp > 0L && !isCompleted && !isOvernightOpen
+
+    val (badgeText, badgeFg, badgeBg) = when {
+        isCompleted -> Triple(
+            AttendanceCalculator.formatWorkedDuration(resolveWorkedMinutes(log!!)),
+            AttendanceGreen,
+            AttendanceGreenBg
+        )
+        isOvernightOpen -> Triple("On Duty", AttendanceGreen, AttendanceGreenBg)
+        isMissedOut -> Triple("Missed Out", AttendanceAmber, AttendanceAmberBg)
+        day.status == DayAttendanceStatus.WEEKLY_OFF -> Triple("Weekly Off", AttendanceOff, AttendanceOffBg)
+        else -> Triple("Absent", AttendanceRed, AttendanceRedBg)
     }
 
     Column(
@@ -2880,38 +2944,62 @@ private fun DailyLogItemRow(
                 fontWeight = FontWeight.Bold,
                 color = AttendanceInk
             )
-            Surface(
-                color = AttendanceGreenBg,
-                shape = RoundedCornerShape(999.dp)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = workedText,
-                    color = AttendanceGreen,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                )
+                Surface(
+                    color = badgeBg,
+                    shape = RoundedCornerShape(999.dp)
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = badgeFg,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+                if (onEditClick != null) {
+                    OutlinedButton(
+                        onClick = onEditClick,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.height(26.dp)
+                    ) {
+                        Text("Edit", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = AttendanceInk)
+                    }
+                }
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = "In: ${formatTime(log.checkInTimestamp)} (${log.checkInDistanceMeters.roundToInt()}m)",
-                fontSize = 12.sp,
-                color = AttendanceMuted
-            )
-            Text(
-                text = if (isCompleted) {
-                    "Out: ${formatTime(log.checkOutTimestamp)} (${log.checkOutDistanceMeters.roundToInt()}m)"
-                } else {
-                    "Out: —"
-                },
-                fontSize = 12.sp,
-                color = AttendanceMuted
-            )
+        if (log != null && log.checkInTimestamp > 0L) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "In: ${formatTime(log.checkInTimestamp)} (${log.checkInDistanceMeters.roundToInt()}m)",
+                    fontSize = 12.sp,
+                    color = AttendanceMuted
+                )
+                Text(
+                    text = if (isCompleted) {
+                        "Out: ${formatTime(log.checkOutTimestamp)} (${log.checkOutDistanceMeters.roundToInt()}m)"
+                    } else {
+                        "Out: —"
+                    },
+                    fontSize = 12.sp,
+                    color = if (isMissedOut) AttendanceAmber else AttendanceMuted
+                )
+            }
+            if (log.notes.isNotBlank()) {
+                Text(
+                    text = log.notes,
+                    fontSize = 11.sp,
+                    color = AttendanceMuted
+                )
+            }
         }
     }
 }
@@ -2925,8 +3013,7 @@ private fun resolveWorkedMinutes(log: AttendanceLogEntity): Int {
 }
 
 private fun formatTime(timestampMs: Long): String {
-    if (timestampMs <= 0L) return "—"
-    return SimpleDateFormat("hh:mm a", Locale.US).format(Date(timestampMs))
+    return AttendanceCalculator.formatIstTime12h(timestampMs)
 }
 
 private fun calculateFirstWeekdayOffset(monthKey: String): Int {
@@ -2971,28 +3058,47 @@ private fun AdminManualAttendanceDialog(
             }
         )
     }
-    val hmFormat = remember { SimpleDateFormat("HH:mm", Locale.US) }
     var checkInHm by remember(existingLog) {
         mutableStateOf(
-            if (existingLog != null && existingLog.checkInTimestamp > 0L) hmFormat.format(Date(existingLog.checkInTimestamp)) else "09:00"
+            if (existingLog != null && existingLog.checkInTimestamp > 0L) {
+                AttendanceCalculator.formatIstHm24(existingLog.checkInTimestamp)
+            } else {
+                "10:00"
+            }
         )
     }
     var checkOutHm by remember(existingLog) {
         mutableStateOf(
-            if (existingLog != null && existingLog.checkOutTimestamp > 0L) hmFormat.format(Date(existingLog.checkOutTimestamp)) else "18:00"
+            if (existingLog != null && existingLog.checkOutTimestamp > 0L) {
+                AttendanceCalculator.formatIstHm24(existingLog.checkOutTimestamp)
+            } else {
+                "22:00"
+            }
+        )
+    }
+    var overnightCheckOut by remember(existingLog) {
+        mutableStateOf(
+            existingLog != null &&
+                existingLog.checkInTimestamp > 0L &&
+                existingLog.checkOutTimestamp > existingLog.checkInTimestamp &&
+                AttendanceCalculator.formatIstDateKey(existingLog.checkOutTimestamp) != existingLog.dateKey
         )
     }
     var notes by remember(existingLog) { mutableStateOf(existingLog?.notes.orEmpty()) }
     val validDate = dateKey.trim().matches(Regex("\\d{4}-\\d{2}-\\d{2}"))
 
-    fun combineDateAndHm(dKey: String, hm: String): Long {
-        return try {
-            val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
-            sdf.parse("${dKey.trim()} ${hm.trim()}")?.time ?: System.currentTimeMillis()
-        } catch (_: Exception) {
-            System.currentTimeMillis()
-        }
+    val parsedInMs = remember(dateKey, checkInHm, mode) {
+        if (mode == "ABSENT") 0L
+        else AttendanceCalculator.parseManualDateAndTimeToIstMs(dateKey, checkInHm, nextDay = false)
     }
+    val parsedOutMs = remember(dateKey, checkOutHm, mode, overnightCheckOut) {
+        if (mode != "PRESENT") 0L
+        else AttendanceCalculator.parseManualDateAndTimeToIstMs(dateKey, checkOutHm, nextDay = overnightCheckOut)
+    }
+    val checkInInvalid = mode != "ABSENT" && parsedInMs == null
+    val checkOutOrderInvalid = mode == "PRESENT" && parsedInMs != null && parsedOutMs != null && parsedOutMs <= parsedInMs
+    val checkOutInvalid = mode == "PRESENT" && (parsedOutMs == null || checkOutOrderInvalid)
+    val canSave = validDate && !checkInInvalid && !checkOutInvalid
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -3010,7 +3116,7 @@ private fun AdminManualAttendanceDialog(
                 OutlinedTextField(
                     value = dateKey,
                     onValueChange = { dateKey = it },
-                    label = { Text("Date (yyyy-MM-dd)") },
+                    label = { Text("Date (yyyy-MM-dd IST)") },
                     isError = !validDate,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -3045,7 +3151,9 @@ private fun AdminManualAttendanceDialog(
                         OutlinedTextField(
                             value = checkInHm,
                             onValueChange = { checkInHm = it },
-                            label = { Text("In (HH:mm)") },
+                            label = { Text("In (IST)") },
+                            placeholder = { Text("10:00 AM / 14:00") },
+                            isError = checkInInvalid,
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
@@ -3053,9 +3161,39 @@ private fun AdminManualAttendanceDialog(
                             OutlinedTextField(
                                 value = checkOutHm,
                                 onValueChange = { checkOutHm = it },
-                                label = { Text("Out (HH:mm)") },
+                                label = { Text("Out (IST)") },
+                                placeholder = { Text("10:00 PM / 22:00") },
+                                isError = checkOutInvalid,
                                 singleLine = true,
                                 modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                    Text(
+                        text = when {
+                            checkInInvalid -> "Invalid Check-In time. Use 14:30 or 02:30 PM (IST)."
+                            checkOutOrderInvalid -> "Check-Out must be after Check-In (turn on Overnight if after midnight)."
+                            checkOutInvalid -> "Invalid Check-Out time. Use 22:30 or 10:30 PM (IST)."
+                            else -> "Supports 24h (14:30) or 12h (2:30 PM) in IST."
+                        },
+                        fontSize = 11.sp,
+                        color = if (checkInInvalid || checkOutInvalid) AttendanceRed else AttendanceMuted
+                    )
+                    if (mode == "PRESENT") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Overnight Check-Out (+1 day past midnight)",
+                                fontSize = 12.sp,
+                                color = AttendanceInk,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = overnightCheckOut,
+                                onCheckedChange = { overnightCheckOut = it }
                             )
                         }
                     }
@@ -3075,16 +3213,15 @@ private fun AdminManualAttendanceDialog(
                 onClick = {
                     when (mode) {
                         "ABSENT" -> onSave(dateKey.trim(), 0L, 0L, notes.trim())
-                        "ON_DUTY" -> onSave(dateKey.trim(), combineDateAndHm(dateKey, checkInHm), 0L, notes.trim())
-                        else -> onSave(
-                            dateKey.trim(),
-                            combineDateAndHm(dateKey, checkInHm),
-                            combineDateAndHm(dateKey, checkOutHm),
-                            notes.trim()
-                        )
+                        "ON_DUTY" -> parsedInMs?.let { inMs ->
+                            onSave(dateKey.trim(), inMs, 0L, notes.trim())
+                        }
+                        else -> if (parsedInMs != null && parsedOutMs != null && parsedOutMs > parsedInMs) {
+                            onSave(dateKey.trim(), parsedInMs, parsedOutMs, notes.trim())
+                        }
                     }
                 },
-                enabled = validDate,
+                enabled = canSave,
                 colors = ButtonDefaults.buttonColors(containerColor = AttendanceInk, contentColor = Color.White),
                 shape = RoundedCornerShape(8.dp)
             ) {

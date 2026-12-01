@@ -2,9 +2,12 @@ package com.example.domain.attendance
 
 import com.example.data.entity.AttendanceLogEntity
 import com.example.data.entity.StaffRosterEntity
+import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Date
 import java.util.GregorianCalendar
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.min
@@ -106,8 +109,109 @@ fun formatDayOfWeekShort(dayOfWeek: Int): String = AttendanceCalculator.formatDa
 object AttendanceCalculator {
 
     private const val EARTH_RADIUS_METERS = 6_371_000.0
-    const val MAX_OVERNIGHT_SHIFT_MS = 36L * 60L * 60L * 1000L
+    const val MAX_OVERNIGHT_SHIFT_MS = 18L * 60L * 60L * 1000L
+    const val OVERNIGHT_CUTOFF_HOUR_IST = 5
+    val IST_TIME_ZONE: TimeZone = TimeZone.getTimeZone("Asia/Kolkata")
     private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+    private val DATE_KEY_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+
+    fun formatIstDateKey(timestampMs: Long = System.currentTimeMillis()): String {
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        sdf.timeZone = IST_TIME_ZONE
+        return sdf.format(Date(timestampMs))
+    }
+
+    fun formatIstTime12h(timestampMs: Long): String {
+        if (timestampMs <= 0L) return "—"
+        val sdf = SimpleDateFormat("hh:mm a", Locale.US)
+        sdf.timeZone = IST_TIME_ZONE
+        return sdf.format(Date(timestampMs))
+    }
+
+    fun formatIstHm24(timestampMs: Long): String {
+        if (timestampMs <= 0L) return ""
+        val sdf = SimpleDateFormat("HH:mm", Locale.US)
+        sdf.timeZone = IST_TIME_ZONE
+        return sdf.format(Date(timestampMs))
+    }
+
+    fun resolveIstHourOfDay(timestampMs: Long): Int {
+        val cal = Calendar.getInstance(IST_TIME_ZONE, Locale.US)
+        cal.timeInMillis = timestampMs
+        return cal.get(Calendar.HOUR_OF_DAY)
+    }
+
+    /**
+     * Parses a manual time entry (supports both 24h "14:30"/"9:00" and 12h "2:30 PM"/"9 am")
+     * paired with [dateKey] ("yyyy-MM-dd") strictly in Asia/Kolkata (IST).
+     * Returns null on invalid input instead of silently substituting the current clock time.
+     */
+    fun parseManualDateAndTimeToIstMs(
+        dateKey: String,
+        timeInput: String,
+        nextDay: Boolean = false
+    ): Long? {
+        val cleanDate = dateKey.trim()
+        if (!DATE_KEY_REGEX.matches(cleanDate)) return null
+        val dateParts = cleanDate.split("-")
+        val year = dateParts.getOrNull(0)?.toIntOrNull() ?: return null
+        val month = dateParts.getOrNull(1)?.toIntOrNull()?.takeIf { it in 1..12 } ?: return null
+        val day = dateParts.getOrNull(2)?.toIntOrNull()?.takeIf { it in 1..31 } ?: return null
+
+        val normalized = timeInput.trim()
+            .replace(Regex("(\\d)\\.(\\d{2})"), "$1:$2")
+            .replace(Regex("\\s+"), " ")
+        if (normalized.isBlank()) return null
+
+        val amPmMatch = Regex("^(\\d{1,2})(?::(\\d{2}))?\\s*([aApP][mM])?$").matchEntire(normalized)
+            ?: return null
+        val rawHour = amPmMatch.groupValues[1].toIntOrNull() ?: return null
+        val minute = amPmMatch.groupValues[2].takeIf { it.isNotEmpty() }?.toIntOrNull() ?: 0
+        val meridium = amPmMatch.groupValues[3].uppercase(Locale.US)
+
+        if (minute !in 0..59) return null
+        val hour24 = if (meridium.isNotEmpty()) {
+            if (rawHour !in 1..12) return null
+            when {
+                meridium == "AM" && rawHour == 12 -> 0
+                meridium == "PM" && rawHour in 1..11 -> rawHour + 12
+                else -> rawHour
+            }
+        } else {
+            if (rawHour !in 0..23) return null
+            // Require explicit ':' when no AM/PM suffix is provided (reject bare "14")
+            if (!normalized.contains(":")) return null
+            rawHour
+        }
+
+        val cal = GregorianCalendar(IST_TIME_ZONE, Locale.US).apply {
+            isLenient = false
+            set(year, month - 1, day, hour24, minute, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (nextDay) {
+                add(Calendar.DAY_OF_MONTH, 1)
+            }
+        }
+        return try {
+            cal.timeInMillis
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Yesterday's unclosed shift stays check-outable only during early-morning closing hours
+     * (< 05:00 AM IST and <= 18 hours since check-in) so a missed check-out never blocks
+     * the staff member from checking in on the next business day.
+     */
+    fun isWithinOvernightWindow(
+        checkInTimestamp: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (checkInTimestamp <= 0L || nowMs < checkInTimestamp) return false
+        if ((nowMs - checkInTimestamp) > MAX_OVERNIGHT_SHIFT_MS) return false
+        return resolveIstHourOfDay(nowMs) < OVERNIGHT_CUTOFF_HOUR_IST
+    }
 
     fun normalizeStaffKey(staffName: String): String {
         val normalized = staffName
@@ -160,16 +264,15 @@ object AttendanceCalculator {
         if (log.checkInTimestamp <= 0L || log.checkOutTimestamp > 0L) return false
         if (log.dateKey == dateKey) return true
         val yesterdayKey = previousDateKey(dateKey)
-        return log.dateKey == yesterdayKey &&
-            nowMs >= log.checkInTimestamp &&
-            (nowMs - log.checkInTimestamp) <= MAX_OVERNIGHT_SHIFT_MS
+        return log.dateKey == yesterdayKey && isWithinOvernightWindow(log.checkInTimestamp, nowMs)
     }
 
     /**
      * Resolves the staff member's active shift log for display & Check-In/Out state:
      * 1. Returns today's log if one already exists (open or completed).
-     * 2. Otherwise carries over an open (un-checked-out) check-in from yesterday within 36 hours
-     *    so post-midnight closing staff can always see and tap Check-Out.
+     * 2. Otherwise carries over an open (un-checked-out) check-in from yesterday only
+     *    during early-morning closing hours (< 05:00 AM IST within 18 hours) so post-midnight
+     *    closing staff can still tap Check-Out without locking out the next day's morning shift.
      */
     fun findActiveShiftLog(
         logs: List<AttendanceLogEntity>,
@@ -190,15 +293,38 @@ object AttendanceCalculator {
                 it.dateKey == yesterdayKey &&
                     it.checkInTimestamp > 0L &&
                     it.checkOutTimestamp == 0L &&
-                    nowMs >= it.checkInTimestamp &&
-                    (nowMs - it.checkInTimestamp) <= MAX_OVERNIGHT_SHIFT_MS
+                    isWithinOvernightWindow(it.checkInTimestamp, nowMs)
+            }
+            .maxByOrNull { it.checkInTimestamp }
+    }
+
+    /**
+     * Returns yesterday's unclosed shift once the overnight closing window has passed,
+     * so UI can surface a non-blocking "Missed Check-Out yesterday" reminder while still
+     * letting the employee Check In cleanly today.
+     */
+    fun findMissedCheckOutFromYesterday(
+        logs: List<AttendanceLogEntity>,
+        todayDateKey: String,
+        staffName: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): AttendanceLogEntity? {
+        val targetKey = normalizeStaffKey(staffName)
+        val yesterdayKey = previousDateKey(todayDateKey)
+        return logs
+            .filter {
+                normalizeStaffKey(it.staffName) == targetKey &&
+                    it.dateKey == yesterdayKey &&
+                    it.checkInTimestamp > 0L &&
+                    it.checkOutTimestamp == 0L &&
+                    !isWithinOvernightWindow(it.checkInTimestamp, nowMs)
             }
             .maxByOrNull { it.checkInTimestamp }
     }
 
     /**
      * Finds the open check-in log to close during Check-Out: prefers today's open shift,
-     * falling back to yesterday's open overnight shift within 36 hours.
+     * falling back to yesterday's open overnight shift before 05:00 AM IST.
      */
     fun findOpenCheckInForCheckOut(
         logs: List<AttendanceLogEntity>,
@@ -221,8 +347,7 @@ object AttendanceCalculator {
         return openStaffLogs
             .filter {
                 it.dateKey == yesterdayKey &&
-                    nowMs >= it.checkInTimestamp &&
-                    (nowMs - it.checkInTimestamp) <= MAX_OVERNIGHT_SHIFT_MS
+                    isWithinOvernightWindow(it.checkInTimestamp, nowMs)
             }
             .maxByOrNull { it.checkInTimestamp }
     }
@@ -408,7 +533,13 @@ object AttendanceCalculator {
         "staff 2",
         "unassigned device",
         "staff",
-        "barista"
+        "barista",
+        "filtr shop phone",
+        "shop phone",
+        "pos terminal",
+        "billing tablet",
+        "kitchen tablet",
+        "kitchen staff"
     )
 
     fun isRealStaffName(name: String): Boolean {

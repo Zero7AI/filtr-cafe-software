@@ -1,5 +1,191 @@
-import { getDaysInMonthKey, getIstDayOfWeek } from './ist';
-import { AttendanceLog, ChecklistTask, StaffMemberProfile } from './types';
+import {
+  formatIstTime,
+  getDaysInMonthKey,
+  getIstDateKey,
+  getIstDayOfWeek,
+  IST_OFFSET_MS,
+} from './ist';
+import {
+  AttendanceLog,
+  ChecklistTask,
+  StaffMemberProfile,
+  StaffRosterMember,
+} from './types';
+
+export const MAX_OVERNIGHT_SHIFT_MS = 18 * 60 * 60 * 1000;
+export const OVERNIGHT_CUTOFF_HOUR_IST = 5;
+
+export function isWithinOvernightWindowIst(
+  checkInTimestamp: number,
+  nowMs: number = Date.now()
+): boolean {
+  if (!checkInTimestamp || nowMs < checkInTimestamp) return false;
+  if (nowMs - checkInTimestamp > MAX_OVERNIGHT_SHIFT_MS) return false;
+  const istHour = new Date(nowMs + IST_OFFSET_MS).getUTCHours();
+  return istHour < OVERNIGHT_CUTOFF_HOUR_IST;
+}
+
+export function resolveAttendanceSheetStatusLabel(
+  status: string,
+  dayDateKey: string,
+  log: AttendanceLog | null | undefined,
+  todayDateKey: string = getIstDateKey(),
+  nowMs: number = Date.now()
+): string {
+  if (status === 'PRESENT') return 'PRESENT';
+  if (status === 'ON_DUTY') {
+    if (
+      log &&
+      (dayDateKey === todayDateKey ||
+        isWithinOvernightWindowIst(log.checkInTimestamp, nowMs))
+    ) {
+      return 'ON DUTY';
+    }
+    return 'MISSED CHECK-OUT';
+  }
+  if (status === 'WEEKLY_OFF') return 'WEEKLY OFF';
+  if (status === 'ABSENT') return 'ABSENT';
+  if (status === 'NOT_JOINED') return 'NOT JOINED';
+  return status;
+}
+
+export function buildGoogleSheetsAttendancePayload(
+  monthKey: string,
+  todayDateKey: string,
+  roster: StaffRosterMember[],
+  monthLogs: AttendanceLog[],
+  nowMs: number = Date.now()
+) {
+  const syncedAtIst = `${getIstDateKey(nowMs)} ${formatIstTime(nowMs)}`;
+  const activeRoster = roster
+    .filter((m) => m.isActive && m.orgRole !== 'ADMIN')
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const rosterSummaryRows: Array<Record<string, unknown>> = [];
+  const punchRows: Array<Record<string, unknown>> = [];
+  const coveredLogIds = new Set<string>();
+
+  for (const member of activeRoster) {
+    const summary = buildMonthlySummary(
+      monthKey,
+      member.name,
+      monthLogs,
+      member.joinedDateKey,
+      todayDateKey,
+      member.weeklyOffDayOfWeek
+    );
+    const todayDay = summary.days.find((d) => d.dateKey === todayDateKey);
+    const todayStatus = todayDay?.status || 'ABSENT';
+
+    rosterSummaryRows.push({
+      staffName: member.name,
+      roleTitle: member.roleTitle || 'Barista',
+      shiftLabel: member.shiftLabel || 'Full Day',
+      weeklyOff: formatDayOfWeekShort(member.weeklyOffDayOfWeek),
+      monthKey,
+      presentDays: summary.presentDays,
+      absentDays: summary.absentDays,
+      workedHours: formatWorkedDuration(summary.totalWorkedMinutes),
+      attendancePercent: `${summary.attendancePercent}%`,
+      todayStatus,
+      updatedAtIst: syncedAtIst,
+    });
+
+    for (const day of [...summary.days].reverse()) {
+      if (day.status === 'UPCOMING' || day.status === 'NOT_JOINED') continue;
+      const log = day.log;
+      if (log) coveredLogIds.add(log.id);
+      const statusLabel = resolveAttendanceSheetStatusLabel(
+        day.status,
+        day.dateKey,
+        log,
+        todayDateKey,
+        nowMs
+      );
+      const workedMins =
+        log && log.checkOutTimestamp > 0
+          ? log.workedMinutes > 0
+            ? log.workedMinutes
+            : calculateWorkedMinutes(log.checkInTimestamp, log.checkOutTimestamp)
+          : 0;
+      punchRows.push({
+        dateKey: day.dateKey,
+        staffName: member.name,
+        status: statusLabel,
+        checkInIst: formatIstTime(log?.checkInTimestamp || 0),
+        checkOutIst: formatIstTime(log?.checkOutTimestamp || 0),
+        workedHours:
+          log && log.checkOutTimestamp > 0
+            ? formatWorkedDuration(workedMins)
+            : statusLabel === 'ON DUTY'
+              ? 'On Duty'
+              : statusLabel === 'MISSED CHECK-OUT'
+                ? 'Missing Out'
+                : '—',
+        checkInDistance: log?.checkInDistanceMeters
+          ? `${Math.round(log.checkInDistanceMeters)}m`
+          : '—',
+        checkOutDistance: log?.checkOutDistanceMeters
+          ? `${Math.round(log.checkOutDistanceMeters)}m`
+          : '—',
+        notes: log?.notes || '',
+        deviceId: log?.deviceId || '',
+        logId: log?.id || buildLogId(day.dateKey, member.name),
+      });
+    }
+  }
+
+  for (const extra of [...monthLogs].sort((a, b) =>
+    b.dateKey.localeCompare(a.dateKey)
+  )) {
+    if (coveredLogIds.has(extra.id)) continue;
+    const isClosed = extra.checkOutTimestamp > 0;
+    const rawStatus =
+      extra.checkInTimestamp <= 0
+        ? 'ABSENT'
+        : isClosed
+          ? 'PRESENT'
+          : 'ON_DUTY';
+    const statusLabel = resolveAttendanceSheetStatusLabel(
+      rawStatus,
+      extra.dateKey,
+      extra,
+      todayDateKey,
+      nowMs
+    );
+    const workedMins = isClosed
+      ? extra.workedMinutes > 0
+        ? extra.workedMinutes
+        : calculateWorkedMinutes(extra.checkInTimestamp, extra.checkOutTimestamp)
+      : 0;
+    punchRows.push({
+      dateKey: extra.dateKey,
+      staffName: extra.staffName,
+      status: statusLabel,
+      checkInIst: formatIstTime(extra.checkInTimestamp),
+      checkOutIst: formatIstTime(extra.checkOutTimestamp),
+      workedHours: isClosed ? formatWorkedDuration(workedMins) : '—',
+      checkInDistance: extra.checkInDistanceMeters
+        ? `${Math.round(extra.checkInDistanceMeters)}m`
+        : '—',
+      checkOutDistance: extra.checkOutDistanceMeters
+        ? `${Math.round(extra.checkOutDistanceMeters)}m`
+        : '—',
+      notes: extra.notes || '',
+      deviceId: extra.deviceId || '',
+      logId: extra.id,
+    });
+  }
+
+  return {
+    action: 'syncAttendance',
+    monthKey,
+    todayDateKey,
+    syncedAtIst,
+    rosterSummaryRows,
+    punchRows,
+  };
+}
 
 export type DayAttendanceStatus =
   | 'PRESENT'

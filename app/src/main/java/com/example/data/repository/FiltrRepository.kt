@@ -30,10 +30,12 @@ import com.example.data.entity.KitchenInventoryEntryEntity
 import com.example.data.entity.KitchenInventoryItemEntity
 import com.example.data.entity.KitchenInventoryShiftEntity
 import com.example.domain.attendance.AttendanceCalculator
+import com.example.domain.attendance.DayAttendanceStatus
 import com.example.domain.attendance.GeofenceCheckResult
 import com.example.domain.attendance.StaffBonusRecord
 import com.example.domain.attendance.StaffMemberProfile
 import com.example.domain.attendance.StoreGeofenceConfig
+import com.example.domain.attendance.TeamRollCallRow
 import com.example.domain.inventory.IngredientPriceMatrix
 import com.example.domain.inventory.IngredientPriceSummary
 import com.example.domain.inventory.ParsedRawMaterialReceipt
@@ -3408,7 +3410,8 @@ class FiltrRepository(
         userLat: Double,
         userLng: Double,
         config: StoreGeofenceConfig,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        sheetsWebhookUrl: String = ""
     ): Result<AttendanceLogEntity> {
         val dao = attendanceDao ?: return Result.failure(IllegalStateException("AttendanceDao unavailable"))
         return try {
@@ -3443,7 +3446,10 @@ class FiltrRepository(
             dao.upsertLog(entry)
             launchManagedSync {
                 attendanceSyncMutex.withLock {
-                    syncAttendanceMonthToCloud(monthKey)
+                    reconcileMonthLogsLocked(monthKey, forcePushMerged = true)
+                }
+                if (sheetsWebhookUrl.isNotBlank()) {
+                    syncAttendanceToGoogleSheets(sheetsWebhookUrl, monthKey, dateKey)
                 }
             }
             Result.success(entry)
@@ -3459,7 +3465,8 @@ class FiltrRepository(
         userLat: Double,
         userLng: Double,
         config: StoreGeofenceConfig,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        sheetsWebhookUrl: String = ""
     ): Result<AttendanceLogEntity> {
         val dao = attendanceDao ?: return Result.failure(IllegalStateException("AttendanceDao unavailable"))
         return try {
@@ -3501,96 +3508,15 @@ class FiltrRepository(
             dao.upsertLog(updated)
             launchManagedSync {
                 attendanceSyncMutex.withLock {
-                    syncAttendanceMonthToCloud(existing.monthKey)
+                    reconcileMonthLogsLocked(existing.monthKey, forcePushMerged = true)
+                }
+                if (sheetsWebhookUrl.isNotBlank()) {
+                    syncAttendanceToGoogleSheets(sheetsWebhookUrl, existing.monthKey, dateKey)
                 }
             }
             Result.success(updated)
         } catch (e: Exception) {
             Log.e(TAG, "recordStaffCheckOut error: ${e.message}", e)
-            Result.failure(e)
-        }
-    }
-
-    suspend fun recordStaffAutoLoginAttendance(
-        dateKey: String,
-        monthKey: String,
-        staffName: String,
-        deviceId: String,
-        nowMs: Long = System.currentTimeMillis()
-    ): Result<AttendanceLogEntity?> {
-        val dao = attendanceDao ?: return Result.failure(IllegalStateException("AttendanceDao unavailable"))
-        return try {
-            val cleanStaff = staffName.trim().ifBlank { return Result.success(null) }
-            val logId = AttendanceCalculator.buildLogId(dateKey, cleanStaff)
-            val existing = dao.getLogById(logId)
-            if (existing != null && existing.checkInTimestamp > 0L) {
-                return Result.success(existing)
-            }
-            val entry = AttendanceLogEntity(
-                id = logId,
-                dateKey = dateKey,
-                monthKey = monthKey,
-                staffName = cleanStaff,
-                deviceId = deviceId.trim(),
-                checkInTimestamp = nowMs,
-                checkInLat = 0.0,
-                checkInLng = 0.0,
-                checkInDistanceMeters = 0.0,
-                checkOutTimestamp = 0L,
-                checkOutLat = 0.0,
-                checkOutLng = 0.0,
-                checkOutDistanceMeters = 0.0,
-                workedMinutes = 0,
-                notes = "Auto check-in on Staff login",
-                updatedAt = nowMs
-            )
-            dao.upsertLog(entry)
-            launchManagedSync {
-                attendanceSyncMutex.withLock {
-                    syncAttendanceMonthToCloud(monthKey)
-                }
-            }
-            Result.success(entry)
-        } catch (e: Exception) {
-            Log.w(TAG, "recordStaffAutoLoginAttendance failed: ${e.message}")
-            Result.failure(e)
-        }
-    }
-
-    suspend fun recordStaffAutoLogoutAttendance(
-        dateKey: String,
-        staffName: String,
-        nowMs: Long = System.currentTimeMillis()
-    ): Result<AttendanceLogEntity?> {
-        val dao = attendanceDao ?: return Result.failure(IllegalStateException("AttendanceDao unavailable"))
-        return try {
-            val cleanStaff = staffName.trim().ifBlank { return Result.success(null) }
-            val existing = AttendanceCalculator.findOpenCheckInForCheckOut(
-                logs = dao.getAllLogsSync(),
-                todayDateKey = dateKey,
-                staffName = cleanStaff,
-                nowMs = nowMs
-            ) ?: return Result.success(null)
-            if (existing.checkInTimestamp <= 0L || existing.checkOutTimestamp > 0L) {
-                return Result.success(existing)
-            }
-            val workedMinutes = AttendanceCalculator.calculateWorkedMinutes(existing.checkInTimestamp, nowMs)
-            val updated = existing.copy(
-                checkOutTimestamp = nowMs,
-                workedMinutes = workedMinutes,
-                notes = listOf(existing.notes, "Auto check-out on Staff logout")
-                    .filter { it.isNotBlank() }.joinToString(" • "),
-                updatedAt = nowMs
-            )
-            dao.upsertLog(updated)
-            launchManagedSync {
-                attendanceSyncMutex.withLock {
-                    syncAttendanceMonthToCloud(existing.monthKey)
-                }
-            }
-            Result.success(updated)
-        } catch (e: Exception) {
-            Log.w(TAG, "recordStaffAutoLogoutAttendance failed: ${e.message}")
             Result.failure(e)
         }
     }
@@ -3601,7 +3527,8 @@ class FiltrRepository(
         checkInTimestamp: Long,
         checkOutTimestamp: Long,
         notes: String = "",
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        sheetsWebhookUrl: String = ""
     ): Result<AttendanceLogEntity> {
         val dao = attendanceDao ?: return Result.failure(IllegalStateException("AttendanceDao unavailable"))
         return try {
@@ -3642,7 +3569,14 @@ class FiltrRepository(
             dao.upsertLog(updated)
             launchManagedSync {
                 attendanceSyncMutex.withLock {
-                    syncAttendanceMonthToCloud(monthKey)
+                    reconcileMonthLogsLocked(monthKey, forcePushMerged = true)
+                }
+                if (sheetsWebhookUrl.isNotBlank()) {
+                    syncAttendanceToGoogleSheets(
+                        sheetsWebhookUrl,
+                        monthKey,
+                        AttendanceCalculator.formatIstDateKey()
+                    )
                 }
             }
             Result.success(updated)
@@ -3744,47 +3678,119 @@ class FiltrRepository(
         }
     }
 
-    suspend fun reconcileAttendanceFromCloud(monthKey: String) {
+    /**
+     * Merges cloud attendance logs for [monthKey] with local Room rows by highest updatedAt
+     * before pushing, preventing concurrent check-ins on different phones from overwriting
+     * each other in Supabase. Caller must hold [attendanceSyncMutex].
+     */
+    private suspend fun reconcileMonthLogsLocked(
+        monthKey: String,
+        forcePushMerged: Boolean = false
+    ) {
         val dao = attendanceDao ?: return
-        attendanceSyncMutex.withLock {
-            try {
-                val rawJson = supabaseService.fetchAttendanceMonthLogs(monthKey)
-                val localLogs = dao.getLogsForMonthSync(monthKey)
-                if (!rawJson.isNullOrBlank() && rawJson.startsWith("[")) {
-                    val arr = JSONArray(rawJson)
-                    val localById = localLogs.associateBy { it.id }
-                    val cloudIds = mutableSetOf<String>()
-                    val toUpsert = mutableListOf<AttendanceLogEntity>()
-                    var localHasNewer = false
+        try {
+            val rawJson = supabaseService.fetchAttendanceMonthLogs(monthKey)
+            val localLogs = dao.getLogsForMonthSync(monthKey)
+            if (!rawJson.isNullOrBlank() && rawJson.startsWith("[")) {
+                val arr = JSONArray(rawJson)
+                val localById = localLogs.associateBy { it.id }
+                val cloudIds = mutableSetOf<String>()
+                val toUpsert = mutableListOf<AttendanceLogEntity>()
+                var localHasNewer = false
 
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val cloudLog = attendanceLogFromJson(o, monthKey) ?: continue
-                        cloudIds.add(cloudLog.id)
-                        val local = localById[cloudLog.id]
-                        if (local == null || cloudLog.updatedAt > local.updatedAt) {
-                            toUpsert.add(cloudLog)
-                        } else if (local.updatedAt > cloudLog.updatedAt) {
-                            localHasNewer = true
-                        }
-                    }
-
-                    if (toUpsert.isNotEmpty()) {
-                        dao.upsertLogs(toUpsert)
-                    }
-                    if (localLogs.any { it.id !in cloudIds }) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val cloudLog = attendanceLogFromJson(o, monthKey) ?: continue
+                    cloudIds.add(cloudLog.id)
+                    val local = localById[cloudLog.id]
+                    if (local == null || cloudLog.updatedAt > local.updatedAt) {
+                        toUpsert.add(cloudLog)
+                    } else if (local.updatedAt > cloudLog.updatedAt) {
                         localHasNewer = true
                     }
-                    if (localHasNewer) {
-                        syncAttendanceMonthToCloud(monthKey)
-                    }
-                } else if (localLogs.isNotEmpty()) {
+                }
+
+                if (toUpsert.isNotEmpty()) {
+                    dao.upsertLogs(toUpsert)
+                }
+                if (localLogs.any { it.id !in cloudIds }) {
+                    localHasNewer = true
+                }
+                if (localHasNewer || forcePushMerged) {
                     syncAttendanceMonthToCloud(monthKey)
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "reconcileAttendanceFromCloud($monthKey) failed: ${e.message}")
+            } else if (localLogs.isNotEmpty() || forcePushMerged) {
+                syncAttendanceMonthToCloud(monthKey)
             }
+        } catch (e: Exception) {
+            Log.w(TAG, "reconcileMonthLogsLocked($monthKey) failed: ${e.message}")
+            if (forcePushMerged) {
+                syncAttendanceMonthToCloud(monthKey)
+            }
+        }
+    }
+
+    suspend fun reconcileAttendanceFromCloud(monthKey: String) {
+        attendanceDao ?: return
+        attendanceSyncMutex.withLock {
+            reconcileMonthLogsLocked(monthKey, forcePushMerged = false)
             reconcileStaffRosterFromCloudLocked()
+        }
+    }
+
+    suspend fun syncAttendanceToGoogleSheets(
+        webhookUrl: String,
+        monthKey: String,
+        todayDateKey: String = AttendanceCalculator.formatIstDateKey()
+    ): Result<String> {
+        val cleanUrl = webhookUrl.trim()
+        if (cleanUrl.isBlank()) {
+            return Result.failure(IllegalArgumentException("Google Sheets Webhook URL is not configured."))
+        }
+        val dao = attendanceDao ?: return Result.failure(IllegalStateException("AttendanceDao unavailable"))
+        return try {
+            attendanceSyncMutex.withLock {
+                reconcileMonthLogsLocked(monthKey, forcePushMerged = false)
+                reconcileStaffRosterFromCloudLocked()
+            }
+            val roster = dao.getAllRosterMembersSync()
+                .filter { it.isActive && !it.orgRole.equals("ADMIN", ignoreCase = true) }
+                .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+            val monthLogs = dao.getLogsForMonthSync(monthKey)
+            val rollCallRows = roster.map { member ->
+                val targetKey = AttendanceCalculator.normalizeStaffKey(member.name)
+                val memberLogs = monthLogs.filter {
+                    AttendanceCalculator.normalizeStaffKey(it.staffName) == targetKey
+                }
+                val startKey = member.joinedDateKey.takeIf { it.isNotBlank() }
+                    ?: memberLogs.mapNotNull { it.dateKey.takeIf { d -> d.isNotBlank() } }.minOrNull()
+                    ?: "$monthKey-01"
+                val summary = AttendanceCalculator.buildMonthlySummary(
+                    monthKey = monthKey,
+                    staffName = member.name,
+                    logs = monthLogs,
+                    trackingStartDateKey = startKey,
+                    todayDateKey = todayDateKey,
+                    weeklyOffDayOfWeek = member.weeklyOffDayOfWeek
+                )
+                val todayDay = summary.days.firstOrNull { it.dateKey == todayDateKey }
+                TeamRollCallRow(
+                    member = member,
+                    todayLog = todayDay?.log,
+                    todayStatus = todayDay?.status ?: DayAttendanceStatus.ABSENT,
+                    monthlySummary = summary
+                )
+            }
+            sheetsSyncService.syncAttendanceToGoogleSheets(
+                webhookUrl = cleanUrl,
+                monthKey = monthKey,
+                todayDateKey = todayDateKey,
+                rollCallRows = rollCallRows,
+                rawMonthLogs = monthLogs
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "syncAttendanceToGoogleSheets failed: ${e.message}")
+            Result.failure(e)
         }
     }
 

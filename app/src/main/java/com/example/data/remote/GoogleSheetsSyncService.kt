@@ -1,6 +1,7 @@
 package com.example.data.remote
 
 import android.util.Log
+import com.example.data.entity.AttendanceLogEntity
 import com.example.data.entity.InventoryOrderEntity
 import com.example.data.entity.InventoryOrderItemEntity
 import com.example.data.entity.InventoryOrderWithItems
@@ -8,10 +9,15 @@ import com.example.data.entity.MenuItemEntity
 import com.example.data.entity.OrderEntity
 import com.example.data.entity.OrderItemEntity
 import com.example.data.entity.OrderWithItems
+import com.example.domain.attendance.AttendanceCalculator
+import com.example.domain.attendance.DayAttendanceStatus
+import com.example.domain.attendance.TeamRollCallRow
+import com.example.domain.attendance.formatDayOfWeekShort
 import com.example.domain.inventory.BillLedgerRow
 import com.example.domain.inventory.IngredientPriceMatrix
 import com.example.domain.inventory.IngredientPriceSummary
 import com.example.domain.inventory.SkuPriceHistoryMatrix
+import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -796,10 +802,146 @@ class GoogleSheetsSyncService {
         }
     }
 
+    suspend fun syncAttendanceToGoogleSheets(
+        webhookUrl: String,
+        monthKey: String,
+        todayDateKey: String,
+        rollCallRows: List<TeamRollCallRow>,
+        rawMonthLogs: List<AttendanceLogEntity>
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanUrl = webhookUrl.trim()
+        if (cleanUrl.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Google Sheets Webhook URL is not configured."))
+        }
+
+        executeWithRetry("syncAttendance($monthKey)") {
+            try {
+                val urlWithParams = if (cleanUrl.contains("?")) "$cleanUrl&action=syncAttendance" else "$cleanUrl?action=syncAttendance"
+                val nowMs = System.currentTimeMillis()
+                val syncedAtIst = "${AttendanceCalculator.formatIstDateKey(nowMs)} ${AttendanceCalculator.formatIstTime12h(nowMs)}"
+
+                val rosterSummaryRows = JSONArray()
+                val punchRows = JSONArray()
+                val coveredLogIds = mutableSetOf<String>()
+
+                for (row in rollCallRows) {
+                    val m = row.member
+                    val s = row.monthlySummary
+                    rosterSummaryRows.put(JSONObject().apply {
+                        put("staffName", m.name)
+                        put("roleTitle", m.roleTitle)
+                        put("shiftLabel", m.shiftLabel)
+                        put("weeklyOff", formatDayOfWeekShort(m.weeklyOffDayOfWeek))
+                        put("monthKey", monthKey)
+                        put("presentDays", s.presentDays)
+                        put("absentDays", s.absentDays)
+                        put("workedHours", AttendanceCalculator.formatWorkedDuration(s.totalWorkedMinutes))
+                        put("attendancePercent", "${s.attendancePercent}%")
+                        put("todayStatus", row.todayStatus.name)
+                        put("updatedAtIst", syncedAtIst)
+                    })
+
+                    for (day in s.days.sortedByDescending { it.dateKey }) {
+                        if (day.status == DayAttendanceStatus.UPCOMING || day.status == DayAttendanceStatus.NOT_JOINED) {
+                            continue
+                        }
+                        val log = day.log
+                        if (log != null) coveredLogIds.add(log.id)
+
+                        val statusLabel = when (day.status) {
+                            DayAttendanceStatus.PRESENT -> "PRESENT"
+                            DayAttendanceStatus.ON_DUTY -> {
+                                if (log != null && (day.dateKey == todayDateKey || AttendanceCalculator.isWithinOvernightWindow(log.checkInTimestamp, nowMs))) {
+                                    "ON DUTY"
+                                } else {
+                                    "MISSED CHECK-OUT"
+                                }
+                            }
+                            DayAttendanceStatus.WEEKLY_OFF -> "WEEKLY OFF"
+                            DayAttendanceStatus.ABSENT -> "ABSENT"
+                            else -> day.status.name
+                        }
+                        val workedMins = if (log != null && log.checkOutTimestamp > 0L) {
+                            log.workedMinutes.takeIf { it > 0 }
+                                ?: AttendanceCalculator.calculateWorkedMinutes(log.checkInTimestamp, log.checkOutTimestamp)
+                        } else {
+                            0
+                        }
+                        punchRows.put(JSONObject().apply {
+                            put("dateKey", day.dateKey)
+                            put("staffName", m.name)
+                            put("status", statusLabel)
+                            put("checkInIst", AttendanceCalculator.formatIstTime12h(log?.checkInTimestamp ?: 0L))
+                            put("checkOutIst", AttendanceCalculator.formatIstTime12h(log?.checkOutTimestamp ?: 0L))
+                            put("workedHours", when {
+                                log == null || log.checkInTimestamp <= 0L -> "—"
+                                log.checkOutTimestamp > 0L -> AttendanceCalculator.formatWorkedDuration(workedMins)
+                                statusLabel == "ON DUTY" -> "On Duty"
+                                else -> "Missing Out"
+                            })
+                            put("checkInDistance", if (log != null && log.checkInDistanceMeters > 0) "${log.checkInDistanceMeters.roundToInt()}m" else "—")
+                            put("checkOutDistance", if (log != null && log.checkOutDistanceMeters > 0) "${log.checkOutDistanceMeters.roundToInt()}m" else "—")
+                            put("notes", log?.notes.orEmpty())
+                            put("deviceId", log?.deviceId.orEmpty())
+                            put("logId", log?.id ?: AttendanceCalculator.buildLogId(day.dateKey, m.name))
+                        })
+                    }
+                }
+
+                // Preserve any extra non-roster punch logs (excluding blank/placeholder names)
+                for (extra in rawMonthLogs.sortedByDescending { it.dateKey }) {
+                    if (extra.id in coveredLogIds) continue
+                    if (!AttendanceCalculator.isRealStaffName(extra.staffName)) continue
+                    val isClosed = extra.checkOutTimestamp > 0L
+                    val statusLabel = when {
+                        extra.checkInTimestamp <= 0L -> "ABSENT"
+                        isClosed -> "PRESENT"
+                        extra.dateKey == todayDateKey || AttendanceCalculator.isWithinOvernightWindow(extra.checkInTimestamp, nowMs) -> "ON DUTY"
+                        else -> "MISSED CHECK-OUT"
+                    }
+                    val workedMins = if (isClosed) {
+                        extra.workedMinutes.takeIf { it > 0 }
+                            ?: AttendanceCalculator.calculateWorkedMinutes(extra.checkInTimestamp, extra.checkOutTimestamp)
+                    } else 0
+                    punchRows.put(JSONObject().apply {
+                        put("dateKey", extra.dateKey)
+                        put("staffName", extra.staffName)
+                        put("status", statusLabel)
+                        put("checkInIst", AttendanceCalculator.formatIstTime12h(extra.checkInTimestamp))
+                        put("checkOutIst", AttendanceCalculator.formatIstTime12h(extra.checkOutTimestamp))
+                        put("workedHours", if (isClosed) AttendanceCalculator.formatWorkedDuration(workedMins) else "—")
+                        put("checkInDistance", if (extra.checkInDistanceMeters > 0) "${extra.checkInDistanceMeters.roundToInt()}m" else "—")
+                        put("checkOutDistance", if (extra.checkOutDistanceMeters > 0) "${extra.checkOutDistanceMeters.roundToInt()}m" else "—")
+                        put("notes", extra.notes)
+                        put("deviceId", extra.deviceId)
+                        put("logId", extra.id)
+                    })
+                }
+
+                val payload = JSONObject().apply {
+                    put("action", "syncAttendance")
+                    put("monthKey", monthKey)
+                    put("todayDateKey", todayDateKey)
+                    put("syncedAtIst", syncedAtIst)
+                    put("rosterSummaryRows", rosterSummaryRows)
+                    put("punchRows", punchRows)
+                }
+
+                val requestBody = payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+                val request = Request.Builder().url(urlWithParams).post(requestBody).build()
+                client.newCall(request).execute().use { response ->
+                    parseMutationResponse(response, "Synced Staff Attendance ($monthKey) to Google Sheets")
+                }
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+    }
+
     companion object {
         const val GOOGLE_APPS_SCRIPT_TEMPLATE = """
 // ============================================================================
-// FILTR COFFEE — Google Apps Script (v5.0 — Production)
+// FILTR COFFEE — Google Apps Script (v5.1 — Production)
 // ============================================================================
 //
 // SETUP INSTRUCTIONS:
@@ -852,6 +994,10 @@ var HEADERS = {
                        "Price Alert", "Last Supplier", "Last Purchased", "Total Bills"],
   INVENTORY_PURCHASES: ["Bill ID", "Date", "Supplier", "Ingredient Name", "Quantity",
                         "Unit", "Unit Rate (₹)", "Subtotal (₹)", "Notes"],
+  STAFF_ATTENDANCE: ["Date", "Staff Name", "Status", "Check-In (IST)", "Check-Out (IST)",
+                     "Worked Hours", "Check-In GPS", "Check-Out GPS", "Notes", "Device / Source", "Log ID"],
+  STAFF_ROSTER_SUMMARY: ["Staff Name", "Role", "Shift", "Weekly Off", "Month",
+                         "Present Days", "Absent / Leave", "Total Worked", "Attendance %", "Today Status", "Last Synced (IST)"],
   LOG: ["Timestamp", "Action", "Details", "Status", "Duration (ms)"]
 };
 
@@ -1004,6 +1150,16 @@ function doPost(e) {
       });
       logSync_(ss, "syncIngredientPricing", summaries.length + " ingredients", "OK", Date.now() - startTime);
       return successResponse_("Ingredient pricing updated: " + summaries.length + " items");
+    }
+
+    if (action === "syncAttendance") {
+      var monthKey = data.monthKey || "";
+      var punchRows = data.punchRows || [];
+      withLock_(function() {
+        syncAttendance_(ss, data);
+      });
+      logSync_(ss, "syncAttendance", monthKey + " | " + punchRows.length + " rows", "OK", Date.now() - startTime);
+      return successResponse_("Staff Attendance synced (" + monthKey + "): " + punchRows.length + " rows");
     }
 
     // ---- SYNC SINGLE ORDER (default fallback) ----
@@ -2111,6 +2267,108 @@ function syncSkuPriceHistory_(ss, data) {
     ledgerSheet.getRange(2, 11, lVals.length, 1).setBackgrounds(lStatusBgs);
     ledgerSheet.setFrozenRows(1);
     try { ledgerSheet.autoResizeColumns(1, ledgerHeaders.length); } catch (e) {}
+  }
+}
+
+// ======================== STAFF ATTENDANCE & ROSTER SHEETS ========================
+
+function syncAttendance_(ss, data) {
+  var monthKey = String(data.monthKey || "");
+  var punchRows = data.punchRows || [];
+  var summaryRows = data.rosterSummaryRows || [];
+
+  // 1. "Staff_Roster_Summary" — Monthly roster summary (replace matching monthKey, preserve past months)
+  var sumSheet = ensureSheet_(ss, "Staff_Roster_Summary", HEADERS.STAFF_ROSTER_SUMMARY);
+  var sumData = sumSheet.getLastRow() > 1
+    ? sumSheet.getRange(2, 1, sumSheet.getLastRow() - 1, HEADERS.STAFF_ROSTER_SUMMARY.length).getValues()
+    : [];
+  var preservedSum = [];
+  for (var i = 0; i < sumData.length; i++) {
+    if (!monthKey || String(sumData[i][4] || "").indexOf(monthKey) !== 0) {
+      preservedSum.push(sumData[i]);
+    }
+  }
+  var nextSum = [];
+  for (var s = 0; s < summaryRows.length; s++) {
+    var sr = summaryRows[s];
+    nextSum.push([
+      sr.staffName || "",
+      sr.roleTitle || "Barista",
+      sr.shiftLabel || "Full Day",
+      sr.weeklyOff || "None",
+      sr.monthKey || monthKey,
+      Number(sr.presentDays || 0),
+      Number(sr.absentDays || 0),
+      sr.workedHours || "0m",
+      sr.attendancePercent || "0%",
+      sr.todayStatus || "ABSENT",
+      sr.updatedAtIst || ""
+    ]);
+  }
+  var combinedSum = nextSum.concat(preservedSum);
+  clearSheetData_(sumSheet);
+  if (combinedSum.length > 0) {
+    sumSheet.getRange(2, 1, combinedSum.length, HEADERS.STAFF_ROSTER_SUMMARY.length).setValues(combinedSum);
+    sumSheet.setFrozenRows(1);
+    try { sumSheet.autoResizeColumns(1, HEADERS.STAFF_ROSTER_SUMMARY.length); } catch (e) {}
+  }
+
+  // 2. "Staff_Attendance" — Daily punch log sheet (replace matching monthKey, preserve past months)
+  var attSheet = ensureSheet_(ss, "Staff_Attendance", HEADERS.STAFF_ATTENDANCE);
+  var attData = attSheet.getLastRow() > 1
+    ? attSheet.getRange(2, 1, attSheet.getLastRow() - 1, HEADERS.STAFF_ATTENDANCE.length).getValues()
+    : [];
+  var preservedAtt = [];
+  for (var j = 0; j < attData.length; j++) {
+    if (!monthKey || String(attData[j][0] || "").indexOf(monthKey) !== 0) {
+      preservedAtt.push(attData[j]);
+    }
+  }
+  var nextAtt = [];
+  for (var p = 0; p < punchRows.length; p++) {
+    var pr = punchRows[p];
+    nextAtt.push([
+      pr.dateKey || "",
+      pr.staffName || "",
+      pr.status || "",
+      pr.checkInIst || "—",
+      pr.checkOutIst || "—",
+      pr.workedHours || "—",
+      pr.checkInDistance || "—",
+      pr.checkOutDistance || "—",
+      pr.notes || "",
+      pr.deviceId || "",
+      pr.logId || ""
+    ]);
+  }
+  var combinedAtt = nextAtt.concat(preservedAtt);
+  clearSheetData_(attSheet);
+  if (combinedAtt.length > 0) {
+    attSheet.getRange(2, 1, combinedAtt.length, HEADERS.STAFF_ATTENDANCE.length).setValues(combinedAtt);
+    var statusBgs = [];
+    var statusColors = [];
+    for (var k = 0; k < combinedAtt.length; k++) {
+      var st = String(combinedAtt[k][2] || "");
+      if (st === "PRESENT" || st === "ON DUTY") {
+        statusBgs.push(["#DCFCE7"]);
+        statusColors.push(["#15803D"]);
+      } else if (st === "MISSED CHECK-OUT") {
+        statusBgs.push(["#FEF3C7"]);
+        statusColors.push(["#B45309"]);
+      } else if (st === "ABSENT") {
+        statusBgs.push(["#FEE2E2"]);
+        statusColors.push(["#B91C1C"]);
+      } else if (st === "WEEKLY OFF") {
+        statusBgs.push(["#E0F2FE"]);
+        statusColors.push(["#0369A1"]);
+      } else {
+        statusBgs.push([null]);
+        statusColors.push(["#18181B"]);
+      }
+    }
+    attSheet.getRange(2, 3, combinedAtt.length, 1).setBackgrounds(statusBgs).setFontColors(statusColors).setFontWeight("bold");
+    attSheet.setFrozenRows(1);
+    try { attSheet.autoResizeColumns(1, HEADERS.STAFF_ATTENDANCE.length); } catch (e) {}
   }
 }
 """

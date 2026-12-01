@@ -21,7 +21,10 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock,
+  Download,
+  Edit3,
   FileCheck2,
+  FileSpreadsheet,
   IndianRupee,
   MapPin,
   Plus,
@@ -34,12 +37,19 @@ import { useAdminContext } from '@/components/admin/AdminShell';
 import KpiCard from '@/components/admin/KpiCard';
 import { useToast } from '@/components/admin/ToastContext';
 import {
+  calculateWorkedMinutes,
   formatDayOfWeekShort,
   formatWorkedDuration,
   MonthlyAttendanceSummary,
   MonthlyPayrollSummary,
+  resolveAttendanceSheetStatusLabel,
 } from '@/lib/domain/attendance';
-import { formatIstTime, getIstDateKey, getIstMonthKey } from '@/lib/domain/ist';
+import {
+  formatIstHm24,
+  formatIstTime,
+  getIstDateKey,
+  getIstMonthKey,
+} from '@/lib/domain/ist';
 import { KDS_BARISTA_COLORS } from '@/lib/domain/kds';
 import {
   AttendanceLog,
@@ -65,6 +75,7 @@ export default function AdminTeamPage() {
   const { pushToast } = useToast();
 
   const [tab, setTab] = useState<'ATTENDANCE' | 'ROSTER' | 'CHECKLIST'>('ATTENDANCE');
+  const [todayKey, setTodayKey] = useState(getIstDateKey());
   const [monthKey, setMonthKey] = useState(getIstMonthKey());
   const [dateKey, setDateKey] = useState(getIstDateKey());
   const [summaries, setSummaries] = useState<TeamSummaryRow[]>([]);
@@ -79,10 +90,24 @@ export default function AdminTeamPage() {
   const [tasks, setTasks] = useState<ChecklistTask[]>([]);
   const [completions, setCompletions] = useState<ChecklistCompletion[]>([]);
   const [loading, setLoading] = useState(true);
+  const [sheetsConfigured, setSheetsConfigured] = useState(false);
+  const [syncingSheets, setSyncingSheets] = useState(false);
+  const [showAllSheetDays, setShowAllSheetDays] = useState(true);
 
   const [memberModal, setMemberModal] = useState(false);
   const [editMember, setEditMember] = useState<Partial<StaffRosterMember>>({});
   const [newTaskTitle, setNewTaskTitle] = useState('');
+
+  // Attendance Override / Time Editor Modal
+  const [attEditModal, setAttEditModal] = useState(false);
+  const [attEditStaff, setAttEditStaff] = useState('');
+  const [attEditDate, setAttEditDate] = useState(getIstDateKey());
+  const [attEditMode, setAttEditMode] = useState<'PRESENT' | 'ON_DUTY' | 'ABSENT'>('PRESENT');
+  const [attEditInHm, setAttEditInHm] = useState('10:00');
+  const [attEditOutHm, setAttEditOutHm] = useState('22:00');
+  const [attEditOvernight, setAttEditOvernight] = useState(false);
+  const [attEditNotes, setAttEditNotes] = useState('');
+  const [savingAttEdit, setSavingAttEdit] = useState(false);
 
   // Staff Directory -> Employee Detail & Payroll / KYC / Festival Bonus
   const [selectedStaffId, setSelectedStaffId] = useState<string | null>(null);
@@ -108,11 +133,13 @@ export default function AdminTeamPage() {
       );
       if (res.ok) {
         const d = await res.json();
+        if (d.todayKey) setTodayKey(d.todayKey);
         setSummaries(d.summaries || []);
         setRoster(d.roster || []);
         if (d.storeConfig) setStoreConfig(d.storeConfig);
         setTasks(d.checklistTasks || []);
         setCompletions(d.checklistCompletions || []);
+        setSheetsConfigured(Boolean(d.sheetsWebhookConfigured));
       }
     } finally {
       setLoading(false);
@@ -128,14 +155,93 @@ export default function AdminTeamPage() {
     [summaries, selectedStaffId]
   );
 
-  useEffect(() => {
-    if (!selectedSummary) return;
-    setSalaryInput(String(selectedSummary.profile?.monthlySalary || ''));
-    setJoiningInput(selectedSummary.member.joinedDateKey || getIstDateKey());
-    setPhoneInput(selectedSummary.profile?.phone || '');
-    setAadhaarLast4Input(selectedSummary.profile?.aadhaarLast4 || '');
-    setNotesInput(selectedSummary.profile?.personalNotes || '');
-  }, [selectedSummary]);
+  const openStaffDetail = (s: TeamSummaryRow) => {
+    setSelectedStaffId(s.member.id);
+    setSalaryInput(String(s.profile?.monthlySalary || ''));
+    setJoiningInput(s.member.joinedDateKey || getIstDateKey());
+    setPhoneInput(s.profile?.phone || '');
+    setAadhaarLast4Input(s.profile?.aadhaarLast4 || '');
+    setNotesInput(s.profile?.personalNotes || '');
+  };
+
+  const openAttendanceEditor = (
+    staffName: string,
+    dKey: string,
+    existingLog?: AttendanceLog | null
+  ) => {
+    setAttEditStaff(staffName);
+    setAttEditDate(dKey);
+    if (existingLog && existingLog.checkInTimestamp > 0 && existingLog.checkOutTimestamp > 0) {
+      setAttEditMode('PRESENT');
+      setAttEditInHm(formatIstHm24(existingLog.checkInTimestamp) || '10:00');
+      setAttEditOutHm(formatIstHm24(existingLog.checkOutTimestamp) || '22:00');
+      setAttEditOvernight(getIstDateKey(existingLog.checkOutTimestamp) !== existingLog.dateKey);
+    } else if (existingLog && existingLog.checkInTimestamp > 0) {
+      setAttEditMode('ON_DUTY');
+      setAttEditInHm(formatIstHm24(existingLog.checkInTimestamp) || '10:00');
+      setAttEditOutHm('22:00');
+      setAttEditOvernight(false);
+    } else {
+      setAttEditMode('PRESENT');
+      setAttEditInHm('10:00');
+      setAttEditOutHm('22:00');
+      setAttEditOvernight(false);
+    }
+    setAttEditNotes(existingLog?.notes || '');
+    setAttEditModal(true);
+  };
+
+  const saveAttendanceOverride = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!attEditStaff.trim() || !attEditDate.trim() || savingAttEdit) return;
+    setSavingAttEdit(true);
+    try {
+      const res = await fetch('/api/admin/team', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'adminAttendanceOverride',
+          staffName: attEditStaff,
+          dateKey: attEditDate,
+          mode: attEditMode,
+          checkInTimeHm: attEditMode === 'ABSENT' ? '' : attEditInHm,
+          checkOutTimeHm: attEditMode === 'PRESENT' ? attEditOutHm : '',
+          overnightCheckOut: attEditOvernight,
+          notes: attEditNotes.trim(),
+        }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) {
+        pushToast(`Updated ${attEditStaff} attendance for ${attEditDate}`, 'success');
+        setAttEditModal(false);
+        loadTeam();
+      } else {
+        pushToast(d.error || 'Failed to save attendance update', 'error');
+      }
+    } finally {
+      setSavingAttEdit(false);
+    }
+  };
+
+  const syncGoogleSheets = async () => {
+    if (syncingSheets) return;
+    setSyncingSheets(true);
+    try {
+      const res = await fetch('/api/admin/team', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'syncGoogleSheets', monthKey }),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (res.ok) {
+        pushToast(d.message || 'Synced Staff Attendance to Google Sheets', 'success');
+      } else {
+        pushToast(d.error || 'Google Sheets sync failed', 'error');
+      }
+    } finally {
+      setSyncingSheets(false);
+    }
+  };
 
   const saveEmployeeDetails = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -412,7 +518,7 @@ export default function AdminTeamPage() {
           </Tabs.ListContainer>
         </Tabs>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Input
             type="date"
             variant="secondary"
@@ -424,6 +530,25 @@ export default function AdminTeamPage() {
             aria-label="Attendance and checklist date"
             className="text-xs h-9"
           />
+          <a
+            href={`/api/admin/team/export-xlsx?month=${monthKey}`}
+            download={`FILTR_Attendance_${monthKey}.xlsx`}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-surface-secondary px-3 py-1.5 text-xs font-semibold hover:bg-surface-tertiary transition-colors"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Attendance Sheet (.xlsx)</span>
+          </a>
+          {sheetsConfigured && (
+            <Button
+              size="sm"
+              variant="outline"
+              isDisabled={syncingSheets}
+              onPress={syncGoogleSheets}
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-success" />
+              <span>{syncingSheets ? 'Syncing Sheet...' : 'Sync Google Sheet'}</span>
+            </Button>
+          )}
           <Button
             size="sm"
             variant="primary"
@@ -763,81 +888,324 @@ export default function AdminTeamPage() {
               </Card.Content>
             </Card>
 
-            {/* Monthly Attendance Calendar Grid (Read-Only for Admin) */}
+            {/* Monthly Attendance Calendar Grid + Editable Register Sheet */}
             <Card className="border border-border/80">
-              <Card.Header className="px-5 pt-5 pb-2">
-                <Card.Title className="text-sm font-bold flex items-center gap-2">
-                  <Calendar className="h-4 w-4 text-accent" />
-                  Monthly Attendance Record ({monthKey})
-                </Card.Title>
-                <Card.Description className="text-xs">
-                  P = Present • OD = On Duty • OFF = Weekly Off • L = Leave / Absent (Punches happen in Staff Mode)
-                </Card.Description>
+              <Card.Header className="px-5 pt-5 pb-2 flex flex-row flex-wrap items-center justify-between gap-2">
+                <div>
+                  <Card.Title className="text-sm font-bold flex items-center gap-2">
+                    <Calendar className="h-4 w-4 text-accent" />
+                    Monthly Roster Attendance Sheet ({monthKey})
+                  </Card.Title>
+                  <Card.Description className="text-xs">
+                    P = Present • OD = On Duty • OFF = Weekly Off • L = Leave / Absent • Tap any date or row to set/correct IST login/logout times
+                  </Card.Description>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onPress={() => setShowAllSheetDays((v) => !v)}
+                >
+                  {showAllSheetDays ? 'All Days' : 'Punches Only'}
+                </Button>
               </Card.Header>
-              <Card.Content className="px-5 pb-5">
+              <Card.Content className="px-5 pb-5 space-y-4">
                 <div className="grid grid-cols-7 sm:grid-cols-11 gap-1.5">
                   {selectedSummary.monthlySummary.days.map((d) => {
+                    const sheetStatus = resolveAttendanceSheetStatusLabel(
+                      d.status,
+                      d.dateKey,
+                      d.log,
+                      todayKey
+                    );
                     const label =
-                      d.status === 'PRESENT'
+                      sheetStatus === 'PRESENT'
                         ? 'P'
-                        : d.status === 'ON_DUTY'
+                        : sheetStatus === 'ON DUTY'
                           ? 'OD'
-                          : d.status === 'WEEKLY_OFF'
-                            ? 'OFF'
-                            : d.status === 'ABSENT'
-                              ? 'L'
-                              : d.status === 'NOT_JOINED'
-                                ? '—'
-                                : '·';
+                          : sheetStatus === 'MISSED CHECK-OUT'
+                            ? 'MO'
+                            : sheetStatus === 'WEEKLY OFF'
+                              ? 'OFF'
+                              : sheetStatus === 'ABSENT'
+                                ? 'L'
+                                : sheetStatus === 'NOT JOINED'
+                                  ? '—'
+                                  : '·';
                     const cls =
-                      d.status === 'PRESENT'
+                      sheetStatus === 'PRESENT'
                         ? 'border-success/40 bg-success/10 text-success'
-                        : d.status === 'ON_DUTY'
+                        : sheetStatus === 'ON DUTY'
                           ? 'border-accent/40 bg-accent/10 text-accent'
-                          : d.status === 'WEEKLY_OFF'
-                            ? 'border-border bg-surface-secondary text-muted'
-                            : d.status === 'ABSENT'
-                              ? 'border-danger/40 bg-danger/10 text-danger'
-                              : 'border-border/40 text-muted/40';
+                          : sheetStatus === 'MISSED CHECK-OUT'
+                            ? 'border-warning/40 bg-warning/10 text-warning'
+                            : sheetStatus === 'WEEKLY OFF'
+                              ? 'border-border bg-surface-secondary text-muted'
+                              : sheetStatus === 'ABSENT'
+                                ? 'border-danger/40 bg-danger/10 text-danger'
+                                : 'border-border/40 text-muted/40';
+                    const canClick = d.status !== 'UPCOMING';
                     return (
-                      <div
+                      <button
                         key={d.dayOfMonth}
-                        className={`rounded-lg border p-1.5 text-center ${cls}`}
-                        title={`${d.dateKey}: ${d.status}`}
+                        type="button"
+                        disabled={!canClick}
+                        onClick={() =>
+                          canClick &&
+                          openAttendanceEditor(selectedSummary.member.name, d.dateKey, d.log)
+                        }
+                        className={`rounded-lg border p-1.5 text-center transition-colors ${
+                          canClick ? 'hover:ring-1 hover:ring-accent cursor-pointer' : 'cursor-default'
+                        } ${cls}`}
+                        title={`${d.dateKey}: ${sheetStatus}${d.log?.checkInTimestamp ? ` (In ${formatIstTime(d.log.checkInTimestamp)})` : ''}`}
                       >
                         <div className="text-[10px] font-mono opacity-80">{d.dayOfMonth}</div>
                         <div className="text-xs font-bold">{label}</div>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
+
+                {/* Detailed Monthly Register Sheet */}
+                <Table variant="secondary">
+                  <Table.ScrollContainer>
+                    <Table.Content aria-label="Employee monthly attendance sheet">
+                      <Table.Header>
+                        <Table.Column isRowHeader>Date (IST)</Table.Column>
+                        <Table.Column>Status</Table.Column>
+                        <Table.Column>Check-In (IST)</Table.Column>
+                        <Table.Column>Check-Out (IST)</Table.Column>
+                        <Table.Column>Worked</Table.Column>
+                        <Table.Column>Notes</Table.Column>
+                        <Table.Column className="text-right">Edit</Table.Column>
+                      </Table.Header>
+                      <Table.Body>
+                        {[...selectedSummary.monthlySummary.days]
+                          .reverse()
+                          .filter((d) =>
+                            showAllSheetDays
+                              ? d.status !== 'UPCOMING' && d.status !== 'NOT_JOINED'
+                              : Boolean(d.log)
+                          )
+                          .map((d) => {
+                            const log = d.log;
+                            const statusLabel = resolveAttendanceSheetStatusLabel(
+                              d.status,
+                              d.dateKey,
+                              log,
+                              todayKey
+                            );
+                            const workedMins =
+                              log && log.checkOutTimestamp > 0
+                                ? log.workedMinutes > 0
+                                  ? log.workedMinutes
+                                  : calculateWorkedMinutes(
+                                      log.checkInTimestamp,
+                                      log.checkOutTimestamp
+                                    )
+                                : 0;
+                            return (
+                              <Table.Row key={d.dateKey} id={d.dateKey}>
+                                <Table.Cell className="font-mono text-xs font-semibold">
+                                  {d.dateKey}
+                                </Table.Cell>
+                                <Table.Cell>
+                                  <Chip
+                                    size="sm"
+                                    variant="soft"
+                                    color={
+                                      statusLabel === 'PRESENT' || statusLabel === 'ON DUTY'
+                                        ? 'success'
+                                        : statusLabel === 'MISSED CHECK-OUT'
+                                          ? 'warning'
+                                          : statusLabel === 'ABSENT'
+                                            ? 'danger'
+                                            : 'default'
+                                    }
+                                  >
+                                    {statusLabel}
+                                  </Chip>
+                                </Table.Cell>
+                                <Table.Cell className="text-xs tabular-nums">
+                                  {log?.checkInTimestamp
+                                    ? formatIstTime(log.checkInTimestamp)
+                                    : '—'}
+                                </Table.Cell>
+                                <Table.Cell className="text-xs tabular-nums">
+                                  {log?.checkOutTimestamp
+                                    ? formatIstTime(log.checkOutTimestamp)
+                                    : '—'}
+                                </Table.Cell>
+                                <Table.Cell className="text-xs font-semibold tabular-nums">
+                                  {log && log.checkOutTimestamp > 0
+                                    ? formatWorkedDuration(workedMins)
+                                    : '—'}
+                                </Table.Cell>
+                                <Table.Cell className="text-xs text-muted max-w-[200px] truncate">
+                                  {log?.notes || '—'}
+                                </Table.Cell>
+                                <Table.Cell className="text-right">
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    onPress={() =>
+                                      openAttendanceEditor(
+                                        selectedSummary.member.name,
+                                        d.dateKey,
+                                        log
+                                      )
+                                    }
+                                  >
+                                    <Edit3 className="h-3.5 w-3.5" />
+                                    <span>Edit</span>
+                                  </Button>
+                                </Table.Cell>
+                              </Table.Row>
+                            );
+                          })}
+                      </Table.Body>
+                    </Table.Content>
+                  </Table.ScrollContainer>
+                </Table>
               </Card.Content>
             </Card>
           </div>
         ) : (
           <div className="space-y-4">
-            <Card className="border border-border/80 bg-surface-secondary/40">
-              <Card.Content className="p-4 flex items-center justify-between gap-3">
+            {/* Daily Team Roster Attendance Sheet */}
+            <Card className="border border-border/80">
+              <Card.Header className="px-5 pt-4 pb-2 flex flex-row flex-wrap items-center justify-between gap-2">
                 <div>
-                  <p className="text-sm font-bold">Staff Directory</p>
-                  <p className="text-xs text-muted">
-                    Select any employee to view full attendance, daily-divided salary, leave loss, joining date, Aadhaar KYC & festival bonuses. (Check-In / Check-Out stays in Staff Mode.)
-                  </p>
+                  <Card.Title className="text-sm font-bold flex items-center gap-2">
+                    <Clock className="h-4 w-4 text-accent" />
+                    Roster Attendance Sheet — {dateKey}
+                  </Card.Title>
+                  <Card.Description className="text-xs">
+                    Manual GPS Check-In / Check-Out log for active staff • Edit timings directly if a staff forgot to punch
+                  </Card.Description>
                 </div>
+              </Card.Header>
+              <Card.Content className="p-3">
+                {summaries.length === 0 ? (
+                  <p className="text-xs text-muted p-4">No active staff in Roster yet.</p>
+                ) : (
+                  <Table variant="secondary">
+                    <Table.ScrollContainer>
+                      <Table.Content aria-label="Daily roster attendance sheet">
+                        <Table.Header>
+                          <Table.Column isRowHeader>Staff Member</Table.Column>
+                          <Table.Column>Status</Table.Column>
+                          <Table.Column>Check-In (IST)</Table.Column>
+                          <Table.Column>Check-Out (IST)</Table.Column>
+                          <Table.Column>Worked</Table.Column>
+                          <Table.Column>Notes</Table.Column>
+                          <Table.Column className="text-right">Action</Table.Column>
+                        </Table.Header>
+                        <Table.Body>
+                          {summaries.map((s) => {
+                            const log = s.todayLog;
+                            const statusLabel = resolveAttendanceSheetStatusLabel(
+                              s.todayStatus,
+                              dateKey,
+                              log,
+                              todayKey
+                            );
+                            const workedMins =
+                              log && log.checkOutTimestamp > 0
+                                ? log.workedMinutes > 0
+                                  ? log.workedMinutes
+                                  : calculateWorkedMinutes(
+                                      log.checkInTimestamp,
+                                      log.checkOutTimestamp
+                                    )
+                                : 0;
+                            return (
+                              <Table.Row key={s.member.id} id={s.member.id}>
+                                <Table.Cell>
+                                  <button
+                                    type="button"
+                                    onClick={() => openStaffDetail(s)}
+                                    className="font-semibold text-left hover:underline flex items-center gap-2"
+                                  >
+                                    <span
+                                      className="h-2.5 w-2.5 rounded-full shrink-0"
+                                      style={{ backgroundColor: s.member.colorHex || '#f59e0b' }}
+                                    />
+                                    <span>{s.member.name}</span>
+                                  </button>
+                                </Table.Cell>
+                                <Table.Cell>
+                                  <Chip
+                                    size="sm"
+                                    variant="soft"
+                                    color={
+                                      statusLabel === 'PRESENT' || statusLabel === 'ON DUTY'
+                                        ? 'success'
+                                        : statusLabel === 'MISSED CHECK-OUT'
+                                          ? 'warning'
+                                          : statusLabel === 'ABSENT'
+                                            ? 'danger'
+                                            : 'default'
+                                    }
+                                  >
+                                    {statusLabel}
+                                  </Chip>
+                                </Table.Cell>
+                                <Table.Cell className="text-xs tabular-nums">
+                                  {log?.checkInTimestamp
+                                    ? formatIstTime(log.checkInTimestamp)
+                                    : '—'}
+                                </Table.Cell>
+                                <Table.Cell className="text-xs tabular-nums">
+                                  {log?.checkOutTimestamp
+                                    ? formatIstTime(log.checkOutTimestamp)
+                                    : '—'}
+                                </Table.Cell>
+                                <Table.Cell className="text-xs font-semibold tabular-nums">
+                                  {log && log.checkOutTimestamp > 0
+                                    ? formatWorkedDuration(workedMins)
+                                    : statusLabel === 'ON DUTY'
+                                      ? 'On Duty'
+                                      : '—'}
+                                </Table.Cell>
+                                <Table.Cell className="text-xs text-muted max-w-[180px] truncate">
+                                  {log?.notes || '—'}
+                                </Table.Cell>
+                                <Table.Cell className="text-right">
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onPress={() =>
+                                      openAttendanceEditor(s.member.name, dateKey, log)
+                                    }
+                                  >
+                                    <Edit3 className="h-3.5 w-3.5" />
+                                    <span>Edit Time</span>
+                                  </Button>
+                                </Table.Cell>
+                              </Table.Row>
+                            );
+                          })}
+                        </Table.Body>
+                      </Table.Content>
+                    </Table.ScrollContainer>
+                  </Table>
+                )}
               </Card.Content>
             </Card>
 
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-              {summaries.map(({ member, monthlySummary, payroll, todayStatus }) => (
-                <Card
-                  key={member.id}
-                  className="border border-border/80 hover:border-accent/50 transition-colors cursor-pointer"
-                >
-                  <button
-                    type="button"
-                    onClick={() => setSelectedStaffId(member.id)}
-                    className="w-full text-left"
+              {summaries.map((s) => {
+                const { member, monthlySummary, payroll, todayStatus } = s;
+                return (
+                  <Card
+                    key={member.id}
+                    className="border border-border/80 hover:border-accent/50 transition-colors cursor-pointer"
                   >
+                    <button
+                      type="button"
+                      onClick={() => openStaffDetail(s)}
+                      className="w-full text-left"
+                    >
                     <Card.Content className="p-4 space-y-3">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2.5 min-w-0">
@@ -894,7 +1262,8 @@ export default function AdminTeamPage() {
                     </Card.Content>
                   </button>
                 </Card>
-              ))}
+                );
+              })}
             </div>
           </div>
         )
@@ -1236,6 +1605,112 @@ export default function AdminTeamPage() {
 
           <Button type="submit" variant="primary" fullWidth>
             Save Roster Member
+          </Button>
+        </form>
+      </AdminModal>
+
+      <AdminModal
+        isOpen={attEditModal}
+        onClose={() => setAttEditModal(false)}
+        title={`Edit Attendance — ${attEditStaff}`}
+      >
+        <form onSubmit={saveAttendanceOverride} className="space-y-3">
+          <div className="space-y-1">
+            <Label className="text-xs font-medium">Date (IST)</Label>
+            <Input
+              type="date"
+              variant="secondary"
+              value={attEditDate}
+              onChange={(e) => setAttEditDate(e.target.value)}
+              required
+            />
+          </div>
+
+          <div className="space-y-1">
+            <Label className="text-xs font-medium">Status</Label>
+            <div className="grid grid-cols-3 gap-2">
+              {(
+                [
+                  { id: 'PRESENT', label: 'Present (In + Out)' },
+                  { id: 'ON_DUTY', label: 'On Duty (In Only)' },
+                  { id: 'ABSENT', label: 'Mark Absent' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setAttEditMode(opt.id)}
+                  className={`rounded-xl border px-2.5 py-2 text-xs font-semibold transition-colors ${
+                    attEditMode === opt.id
+                      ? 'border-accent bg-accent text-white'
+                      : 'border-border bg-surface-secondary text-foreground'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {attEditMode !== 'ABSENT' && (
+            <>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label className="text-xs font-medium">Check-In Time (IST)</Label>
+                  <Input
+                    type="time"
+                    variant="secondary"
+                    value={attEditInHm}
+                    onChange={(e) => setAttEditInHm(e.target.value)}
+                    required
+                  />
+                </div>
+                {attEditMode === 'PRESENT' && (
+                  <div className="space-y-1">
+                    <Label className="text-xs font-medium">Check-Out Time (IST)</Label>
+                    <Input
+                      type="time"
+                      variant="secondary"
+                      value={attEditOutHm}
+                      onChange={(e) => setAttEditOutHm(e.target.value)}
+                      required
+                    />
+                  </div>
+                )}
+              </div>
+
+              {attEditMode === 'PRESENT' && (
+                <Switch
+                  isSelected={attEditOvernight}
+                  onChange={setAttEditOvernight}
+                  size="sm"
+                >
+                  <Switch.Content>
+                    <Switch.Control>
+                      <Switch.Thumb />
+                    </Switch.Control>
+                    <Label className="text-xs font-medium">
+                      Overnight Check-Out (+1 day past midnight)
+                    </Label>
+                  </Switch.Content>
+                </Switch>
+              )}
+            </>
+          )}
+
+          <div className="space-y-1">
+            <Label className="text-xs font-medium">Reason / Admin Note</Label>
+            <Input
+              type="text"
+              variant="secondary"
+              value={attEditNotes}
+              onChange={(e) => setAttEditNotes(e.target.value)}
+              placeholder="e.g. Forgot Check-Out at closing"
+            />
+          </div>
+
+          <Button type="submit" variant="primary" fullWidth isDisabled={savingAttEdit}>
+            {savingAttEdit ? 'Saving...' : 'Save Attendance Entry'}
           </Button>
         </form>
       </AdminModal>

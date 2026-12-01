@@ -313,4 +313,62 @@ class AttendanceDomainTest {
         )
         assertEquals(null, afterCheckOut)
     }
+
+    @Test
+    fun `missed check-out from yesterday does not block next morning check-in after 5am IST`() {
+        val nov30CheckIn = AttendanceCalculator.parseManualDateAndTimeToIstMs("2026-11-30", "11:56 AM")!!
+        val dec1Morning10Am = AttendanceCalculator.parseManualDateAndTimeToIstMs("2026-12-01", "10:00")!!
+
+        val nov30Open = AttendanceLogEntity(
+            id = "2026-11-30_kanha",
+            dateKey = "2026-11-30",
+            monthKey = "2026-11",
+            staffName = "KANHA",
+            checkInTimestamp = nov30CheckIn,
+            checkOutTimestamp = 0L,
+            updatedAt = nov30CheckIn
+        )
+
+        // At 10:00 AM Dec 1 IST, overnight window (< 5 AM IST) is closed -> active shift is null so Check-In is unblocked
+        val activeAt10Am = AttendanceCalculator.findActiveShiftLog(
+            logs = listOf(nov30Open),
+            todayDateKey = "2026-12-01",
+            staffName = "KANHA",
+            nowMs = dec1Morning10Am
+        )
+        assertEquals(null, activeAt10Am)
+
+        // Missed check-out helper surfaces yesterday's open shift cleanly for display
+        val missed = AttendanceCalculator.findMissedCheckOutFromYesterday(
+            logs = listOf(nov30Open),
+            todayDateKey = "2026-12-01",
+            staffName = "KANHA",
+            nowMs = dec1Morning10Am
+        )
+        assertEquals("2026-11-30_kanha", missed?.id)
+    }
+
+    @Test
+    fun `manual IST time parser accepts 12h and 24h formats and rejects invalid input cleanly`() {
+        val ms24 = AttendanceCalculator.parseManualDateAndTimeToIstMs("2026-12-01", "14:30")
+        val ms12 = AttendanceCalculator.parseManualDateAndTimeToIstMs("2026-12-01", "2:30 PM")
+        assertTrue(ms24 != null && ms24 == ms12)
+        assertEquals("02:30 PM", AttendanceCalculator.formatIstTime12h(ms24!!))
+        assertEquals("14:30", AttendanceCalculator.formatIstHm24(ms24))
+
+        val msOvernight = AttendanceCalculator.parseManualDateAndTimeToIstMs("2026-12-01", "12:45 AM", nextDay = true)
+        assertTrue(msOvernight != null && msOvernight > ms24)
+        assertEquals("2026-12-02", AttendanceCalculator.formatIstDateKey(msOvernight!!))
+
+        // Invalid formats MUST return null instead of substituting System.currentTimeMillis()
+        assertEquals(null, AttendanceCalculator.parseManualDateAndTimeToIstMs("2026-12-01", ""))
+        assertEquals(null, AttendanceCalculator.parseManualDateAndTimeToIstMs("2026-12-01", "25:99"))
+        assertEquals(null, AttendanceCalculator.parseManualDateAndTimeToIstMs("2026-12-01", "14"))
+        assertEquals(null, AttendanceCalculator.parseManualDateAndTimeToIstMs("bad-date", "10:00"))
+
+        // Generic shop phone labels must be rejected as real staff names
+        assertFalse(AttendanceCalculator.isRealStaffName("FILTR SHOP PHONE"))
+        assertFalse(AttendanceCalculator.isRealStaffName("Shop Phone"))
+        assertTrue(AttendanceCalculator.isRealStaffName("KANHA"))
+    }
 }

@@ -216,6 +216,56 @@ export function formatIstTime(ms: number): string {
   });
 }
 
+export function formatIstHm24(ms: number): string {
+  if (!ms) return '';
+  const d = toIstShiftedDate(ms);
+  const h = String(d.getUTCHours()).padStart(2, '0');
+  const m = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${h}:${m}`;
+}
+
+export function parseIstDateAndTimeMs(
+  dateKey: string,
+  timeInput: string,
+  nextDay: boolean = false
+): number | null {
+  const cleanDate = String(dateKey || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) return null;
+  const [yStr, mStr, dStr] = cleanDate.split('-');
+  const year = Number(yStr);
+  const month = Number(mStr);
+  const day = Number(dStr);
+  if (!Number.isInteger(year) || month < 1 || month > 12 || day < 1 || day > 31) {
+    return null;
+  }
+
+  const normalized = String(timeInput || '')
+    .trim()
+    .replace(/(\d)\.(\d{2})/g, '$1:$2')
+    .replace(/\s+/g, ' ');
+  if (!normalized) return null;
+
+  const match = /^(\d{1,2})(?::(\d{2}))?\s*([aApP][mM])?$/.exec(normalized);
+  if (!match) return null;
+  const rawHour = Number(match[1]);
+  const minute = match[2] ? Number(match[2]) : 0;
+  const meridium = (match[3] || '').toUpperCase();
+  if (minute < 0 || minute > 59) return null;
+
+  let hour24 = rawHour;
+  if (meridium) {
+    if (rawHour < 1 || rawHour > 12) return null;
+    if (meridium === 'AM' && rawHour === 12) hour24 = 0;
+    else if (meridium === 'PM' && rawHour < 12) hour24 = rawHour + 12;
+  } else {
+    if (!normalized.includes(':') || rawHour < 0 || rawHour > 23) return null;
+  }
+
+  const utcMidnightMs = Date.UTC(year, month - 1, day, hour24, minute, 0, 0);
+  const istMs = utcMidnightMs - IST_OFFSET_MS + (nextDay ? 24 * 60 * 60 * 1000 : 0);
+  return Number.isFinite(istMs) ? istMs : null;
+}
+
 export function formatIstDateTime(ms: number): string {
   if (!ms) return '—';
   return new Date(ms).toLocaleString('en-IN', {

@@ -1,8 +1,18 @@
 import {
+  buildMonthlySummary,
+  computeMonthlyPayroll,
+  formatDayOfWeekShort,
+  formatWorkedDuration,
+  normalizeStaffKey,
+  resolveAttendanceSheetStatusLabel,
+} from './attendance';
+import {
   BillLedgerRow,
   formatBillCell,
   SkuPriceHistoryMatrix,
 } from './inventory';
+import { formatIstTime } from './ist';
+import { AttendanceLog, StaffMemberProfile, StaffRosterMember } from './types';
 
 /**
  * Pure TypeScript zero-dependency OOXML (.xlsx) workbook generator.
@@ -19,10 +29,237 @@ export function buildSkuPriceHistoryXlsx(
     { name: '[Content_Types].xml', data: utf8(contentTypesXml()) },
     { name: '_rels/.rels', data: utf8(rootRelsXml()) },
     { name: 'xl/_rels/workbook.xml.rels', data: utf8(workbookRelsXml()) },
-    { name: 'xl/workbook.xml', data: utf8(workbookXml()) },
+    { name: 'xl/workbook.xml', data: utf8(workbookXml('SKU Price History', 'Bill Ledger')) },
     { name: 'xl/styles.xml', data: utf8(stylesXml()) },
     { name: 'xl/worksheets/sheet1.xml', data: utf8(buildPriceHistorySheetXml(matrix, includeDateInCells)) },
     { name: 'xl/worksheets/sheet2.xml', data: utf8(buildBillLedgerSheetXml(ledger)) },
+  ];
+  return createZipStore(entries);
+}
+
+/**
+ * Generates an Attendance & Roster Payroll Excel (.xlsx) workbook with 2 worksheets:
+ *  1. "Roster Summary" — Per-employee monthly attendance & salary ledger
+ *  2. "Daily Attendance" — Day-by-day IST check-in / check-out / status sheet
+ */
+export function buildAttendanceSheetXlsx(
+  monthKey: string,
+  todayDateKey: string,
+  roster: StaffRosterMember[],
+  monthLogs: AttendanceLog[],
+  profiles: Record<string, StaffMemberProfile>
+): Uint8Array {
+  const activeRoster = roster
+    .filter((m) => m.isActive && m.orgRole !== 'ADMIN')
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const summaries = activeRoster.map((member) => {
+    const summary = buildMonthlySummary(
+      monthKey,
+      member.name,
+      monthLogs,
+      member.joinedDateKey,
+      todayDateKey,
+      member.weeklyOffDayOfWeek
+    );
+    const profile =
+      profiles[member.id] || profiles[normalizeStaffKey(member.name)] || null;
+    const payroll = computeMonthlyPayroll(monthKey, summary, profile);
+    return { member, summary, payroll };
+  });
+
+  const rosterParts: string[] = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+    '<sheetViews><sheetView workbookViewId="0"><pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/></sheetView></sheetViews>',
+    '<cols>',
+    '<col min="1" max="1" width="24" customWidth="1"/>',
+    '<col min="2" max="5" width="14" customWidth="1"/>',
+    '<col min="6" max="14" width="15" customWidth="1"/>',
+    '</cols>',
+    '<sheetData>',
+  ];
+  const rosterHeaders = [
+    'Staff Name',
+    'Role',
+    'Shift',
+    'Weekly Off',
+    'Month',
+    'Present Days',
+    'Leave Days',
+    'Weekly Offs',
+    'Paid Days',
+    'Worked Hours',
+    'Attendance %',
+    'Monthly Salary (INR)',
+    'Earned Till Date (INR)',
+    'Net Payable (+Bonus INR)',
+  ];
+  rosterParts.push('<row r="1">');
+  rosterHeaders.forEach((h, i) => rosterParts.push(inlineCell(i, 1, h, 1)));
+  rosterParts.push('</row>');
+
+  summaries.forEach(({ member, summary, payroll }, idx) => {
+    const r = idx + 2;
+    rosterParts.push(`<row r="${r}">`);
+    rosterParts.push(inlineCell(0, r, member.name, 4));
+    rosterParts.push(inlineCell(1, r, member.roleTitle || 'Barista', 0));
+    rosterParts.push(inlineCell(2, r, member.shiftLabel || 'Full Day', 0));
+    rosterParts.push(inlineCell(3, r, formatDayOfWeekShort(member.weeklyOffDayOfWeek), 0));
+    rosterParts.push(inlineCell(4, r, monthKey, 0));
+    rosterParts.push(numCell(5, r, summary.presentDays, 5));
+    rosterParts.push(numCell(6, r, payroll.leaveDays, payroll.leaveDays > 0 ? 2 : 0));
+    rosterParts.push(numCell(7, r, payroll.weeklyOffDays, 0));
+    rosterParts.push(numCell(8, r, payroll.paidDaysTillDate, 4));
+    rosterParts.push(inlineCell(9, r, formatWorkedDuration(summary.totalWorkedMinutes), 0));
+    rosterParts.push(inlineCell(10, r, `${summary.attendancePercent}%`, 4));
+    rosterParts.push(numCell(11, r, payroll.monthlySalary, 0));
+    rosterParts.push(numCell(12, r, payroll.earnedTillDate, 5));
+    rosterParts.push(numCell(13, r, payroll.netPayableTillDate, 4));
+    rosterParts.push('</row>');
+  });
+  rosterParts.push('</sheetData></worksheet>');
+
+  // Sheet 2: Daily Attendance Punch Sheet
+  const dailyParts: string[] = [
+    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+    '<sheetViews><sheetView workbookViewId="0"><pane xSplit="2" ySplit="1" topLeftCell="C2" activePane="bottomRight" state="frozen"/></sheetView></sheetViews>',
+    '<cols>',
+    '<col min="1" max="1" width="14" customWidth="1"/>',
+    '<col min="2" max="2" width="22" customWidth="1"/>',
+    '<col min="3" max="6" width="16" customWidth="1"/>',
+    '<col min="7" max="9" width="22" customWidth="1"/>',
+    '</cols>',
+    '<sheetData>',
+  ];
+  const dailyHeaders = [
+    'Date (IST)',
+    'Staff Name',
+    'Status',
+    'Check-In (IST)',
+    'Check-Out (IST)',
+    'Worked Hours',
+    'Check-In GPS (m)',
+    'Check-Out GPS (m)',
+    'Notes',
+  ];
+  dailyParts.push('<row r="1">');
+  dailyHeaders.forEach((h, i) => dailyParts.push(inlineCell(i, 1, h, 1)));
+  dailyParts.push('</row>');
+
+  let rowIdx = 2;
+  const nowMs = Date.now();
+  const coveredLogIds = new Set<string>();
+  const flatRows: Array<{
+    dateKey: string;
+    staffName: string;
+    status: string;
+    styleId: number;
+    checkIn: string;
+    checkOut: string;
+    worked: string;
+    inDist: string;
+    outDist: string;
+    notes: string;
+  }> = [];
+
+  for (const { member, summary } of summaries) {
+    for (const day of summary.days) {
+      if (day.status === 'UPCOMING' || day.status === 'NOT_JOINED') continue;
+      const log = day.log;
+      if (log) coveredLogIds.add(log.id);
+      const statusLabel = resolveAttendanceSheetStatusLabel(day.status, day.dateKey, log, todayDateKey, nowMs);
+      const styleId =
+        statusLabel === 'PRESENT' || statusLabel === 'ON DUTY'
+          ? 5
+          : statusLabel === 'MISSED CHECK-OUT'
+            ? 3
+            : statusLabel === 'ABSENT'
+              ? 2
+              : 0;
+      const workedMins =
+        log && log.checkOutTimestamp > 0
+          ? log.workedMinutes || Math.floor((log.checkOutTimestamp - log.checkInTimestamp) / 60000)
+          : 0;
+      flatRows.push({
+        dateKey: day.dateKey,
+        staffName: member.name,
+        status: statusLabel,
+        styleId,
+        checkIn: log?.checkInTimestamp ? formatIstTime(log.checkInTimestamp) : '—',
+        checkOut: log?.checkOutTimestamp ? formatIstTime(log.checkOutTimestamp) : '—',
+        worked:
+          log && log.checkOutTimestamp > 0
+            ? formatWorkedDuration(workedMins)
+            : statusLabel === 'ON DUTY'
+              ? 'On Duty'
+              : statusLabel === 'MISSED CHECK-OUT'
+                ? 'Missing Out'
+                : '—',
+        inDist: log?.checkInDistanceMeters ? `${Math.round(log.checkInDistanceMeters)}m` : '—',
+        outDist: log?.checkOutDistanceMeters ? `${Math.round(log.checkOutDistanceMeters)}m` : '—',
+        notes: log?.notes || '',
+      });
+    }
+  }
+
+  for (const extra of monthLogs) {
+    if (coveredLogIds.has(extra.id)) continue;
+    const isClosed = extra.checkOutTimestamp > 0;
+    const rawStatus = extra.checkInTimestamp <= 0 ? 'ABSENT' : isClosed ? 'PRESENT' : 'ON_DUTY';
+    const statusLabel = resolveAttendanceSheetStatusLabel(rawStatus, extra.dateKey, extra, todayDateKey, nowMs);
+    flatRows.push({
+      dateKey: extra.dateKey,
+      staffName: extra.staffName,
+      status: statusLabel,
+      styleId: statusLabel === 'ABSENT' ? 2 : statusLabel === 'MISSED CHECK-OUT' ? 3 : 5,
+      checkIn: extra.checkInTimestamp ? formatIstTime(extra.checkInTimestamp) : '—',
+      checkOut: extra.checkOutTimestamp ? formatIstTime(extra.checkOutTimestamp) : '—',
+      worked: isClosed
+        ? formatWorkedDuration(
+            extra.workedMinutes || Math.floor((extra.checkOutTimestamp - extra.checkInTimestamp) / 60000)
+          )
+        : '—',
+      inDist: extra.checkInDistanceMeters ? `${Math.round(extra.checkInDistanceMeters)}m` : '—',
+      outDist: extra.checkOutDistanceMeters ? `${Math.round(extra.checkOutDistanceMeters)}m` : '—',
+      notes: extra.notes || '',
+    });
+  }
+
+  flatRows.sort((a, b) =>
+    a.dateKey === b.dateKey
+      ? a.staffName.localeCompare(b.staffName)
+      : b.dateKey.localeCompare(a.dateKey)
+  );
+
+  for (const fr of flatRows) {
+    dailyParts.push(`<row r="${rowIdx}">`);
+    dailyParts.push(inlineCell(0, rowIdx, fr.dateKey, 0));
+    dailyParts.push(inlineCell(1, rowIdx, fr.staffName, 4));
+    dailyParts.push(inlineCell(2, rowIdx, fr.status, fr.styleId));
+    dailyParts.push(inlineCell(3, rowIdx, fr.checkIn, 0));
+    dailyParts.push(inlineCell(4, rowIdx, fr.checkOut, 0));
+    dailyParts.push(inlineCell(5, rowIdx, fr.worked, 0));
+    dailyParts.push(inlineCell(6, rowIdx, fr.inDist, 0));
+    dailyParts.push(inlineCell(7, rowIdx, fr.outDist, 0));
+    dailyParts.push(inlineCell(8, rowIdx, fr.notes, 0));
+    dailyParts.push('</row>');
+    rowIdx++;
+  }
+  dailyParts.push('</sheetData></worksheet>');
+
+  const entries: Array<{ name: string; data: Uint8Array }> = [
+    { name: '[Content_Types].xml', data: utf8(contentTypesXml()) },
+    { name: '_rels/.rels', data: utf8(rootRelsXml()) },
+    { name: 'xl/_rels/workbook.xml.rels', data: utf8(workbookRelsXml()) },
+    {
+      name: 'xl/workbook.xml',
+      data: utf8(workbookXml('Roster Summary', 'Daily Attendance')),
+    },
+    { name: 'xl/styles.xml', data: utf8(stylesXml()) },
+    { name: 'xl/worksheets/sheet1.xml', data: utf8(rosterParts.join('')) },
+    { name: 'xl/worksheets/sheet2.xml', data: utf8(dailyParts.join('')) },
   ];
   return createZipStore(entries);
 }
@@ -205,12 +442,12 @@ function workbookRelsXml(): string {
 </Relationships>`;
 }
 
-function workbookXml(): string {
+function workbookXml(sheet1Name: string, sheet2Name: string): string {
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <sheets>
-    <sheet name="SKU Price History" sheetId="1" r:id="rId1"/>
-    <sheet name="Bill Ledger" sheetId="2" r:id="rId2"/>
+    <sheet name="${xmlEscape(sheet1Name)}" sheetId="1" r:id="rId1"/>
+    <sheet name="${xmlEscape(sheet2Name)}" sheetId="2" r:id="rId2"/>
   </sheets>
 </workbook>`;
 }

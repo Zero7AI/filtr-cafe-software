@@ -620,10 +620,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private fun currentFormattedDateKey(): String =
-        SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
+        AttendanceCalculator.formatIstDateKey()
 
-    private fun currentFormattedDisplayDate(): String =
-        SimpleDateFormat("EEEE, d MMMM yyyy", Locale.getDefault()).format(Date())
+    private fun currentFormattedDisplayDate(): String {
+        val sdf = SimpleDateFormat("EEEE, d MMMM yyyy", Locale.US)
+        sdf.timeZone = AttendanceCalculator.IST_TIME_ZONE
+        return sdf.format(Date())
+    }
 
     private val _activeDateKey = MutableStateFlow(currentFormattedDateKey())
 
@@ -1291,15 +1294,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
 
     val availableAttendanceStaffNames: StateFlow<List<String>> = combine(
-        _uiState.map { it.operatorName to it.registeredDevices }.distinctUntilChanged(),
+        _uiState.map {
+            Triple(
+                it.linkedMemberName.ifBlank { it.operatorName },
+                it.registeredDevices,
+                it.operatorName
+            )
+        }.distinctUntilChanged(),
         repository.allAttendanceLogs,
         staffRoster,
         onDutyStaffKeysToday
-    ) { (operatorName, registeredDevices), attendanceLogs, roster, onDutyKeys ->
+    ) { (preferredOperator, registeredDevices, _), attendanceLogs, roster, onDutyKeys ->
         val staffOnlyRoster = roster.filter { !it.orgRole.equals("ADMIN", ignoreCase = true) }
         val fromDevices = registeredDevices
             .filter { it.appRole == "STAFF" }
-            .map { it.linkedMemberName.ifBlank { it.operatorName }.trim() }
+            .mapNotNull { dev ->
+                dev.linkedMemberName.trim().takeIf { it.isNotBlank() }
+                    ?: dev.operatorName.trim().takeIf { AttendanceCalculator.isRealStaffName(it) }
+            }
         val fromLogs = attendanceLogs.map { it.staffName.trim() }
 
         val resolved = AttendanceCalculator.resolveSelectableStaffNames(
@@ -1307,19 +1319,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             onDutyNormalizedKeys = onDutyKeys,
             fallbackDeviceNames = fromDevices,
             fallbackLogNames = fromLogs,
-            loggedInOperatorName = operatorName
+            loggedInOperatorName = preferredOperator
         )
-        // Also merge verified STAFF device operators not yet added to Staff Roster
-        val extraStaff = fromDevices
-            .filter { AttendanceCalculator.isRealStaffName(it) }
-            .filter { devName -> resolved.none { it.equals(devName, ignoreCase = true) } }
-        (resolved + extraStaff).distinctBy { AttendanceCalculator.normalizeStaffKey(it) }
+        // Only include linked/real device operators as extras when no Staff Roster is configured yet
+        if (staffOnlyRoster.any { it.isActive }) {
+            resolved
+        } else {
+            val extraStaff = fromDevices
+                .filter { AttendanceCalculator.isRealStaffName(it) }
+                .filter { devName -> resolved.none { it.equals(devName, ignoreCase = true) } }
+            (resolved + extraStaff).distinctBy { AttendanceCalculator.normalizeStaffKey(it) }
+        }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _selectedCheckInStaffName = MutableStateFlow("")
     val selectedCheckInStaffName: StateFlow<String> = combine(
         _selectedCheckInStaffName,
-        _uiState.map { it.operatorName.trim().ifBlank { "Staff" } }.distinctUntilChanged(),
+        _uiState.map { it.linkedMemberName.ifBlank { it.operatorName }.trim().ifBlank { "Staff" } }.distinctUntilChanged(),
         availableAttendanceStaffNames
     ) { selected, operatorName, available ->
         val cleanSelected = selected.trim()
@@ -1333,13 +1349,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
-        _uiState.value.operatorName.trim().ifBlank { "Staff" }
+        _uiState.value.linkedMemberName.ifBlank { _uiState.value.operatorName }.trim().ifBlank { "Staff" }
     )
 
     private val _selectedKdsBaristaName = MutableStateFlow("")
     val selectedKdsBaristaName: StateFlow<String> = combine(
         _selectedKdsBaristaName,
-        _uiState.map { it.operatorName.trim().ifBlank { "Barista" } }.distinctUntilChanged(),
+        _uiState.map { it.linkedMemberName.ifBlank { it.operatorName }.trim().ifBlank { "Barista" } }.distinctUntilChanged(),
         availableAttendanceStaffNames
     ) { selected, operatorName, available ->
         val cleanSelected = selected.trim()
@@ -1353,7 +1369,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
-        _uiState.value.operatorName.trim().ifBlank { "Barista" }
+        _uiState.value.linkedMemberName.ifBlank { _uiState.value.operatorName }.trim().ifBlank { "Barista" }
     )
 
     private val _kdsPaidOnlyFilter = MutableStateFlow(false)
@@ -1414,6 +1430,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repository.allAttendanceLogs
     ) { activeDateKey, staffName, allLogs ->
         AttendanceCalculator.findActiveShiftLog(
+            logs = allLogs,
+            todayDateKey = activeDateKey,
+            staffName = staffName
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val yesterdayMissedCheckOutLog: StateFlow<AttendanceLogEntity?> = combine(
+        _activeDateKey,
+        selectedCheckInStaffName,
+        repository.allAttendanceLogs
+    ) { activeDateKey, staffName, allLogs ->
+        AttendanceCalculator.findMissedCheckOutFromYesterday(
             logs = allLogs,
             todayDateKey = activeDateKey,
             staffName = staffName
@@ -4985,23 +5013,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     base.resetRestrictedStateForRole(authenticatedRole)
                 }
-
-                // Auto-record attendance check-in when a Staff mobile logs in
-                if (authenticatedRole == "STAFF" && finalStatus == "ACTIVE") {
-                    val attendanceName = resolvedLinkedName.ifBlank { cleanOperator }
-                    if (AttendanceCalculator.isRealStaffName(attendanceName)) {
-                        withContext(Dispatchers.IO) {
-                            refreshDateKeyIfNeeded()
-                            val dateKey = _activeDateKey.value
-                            repository.recordStaffAutoLoginAttendance(
-                                dateKey = dateKey,
-                                monthKey = dateKey.take(7),
-                                staffName = attendanceName,
-                                deviceId = currentDeviceId
-                            )
-                        }
-                    }
-                }
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -5148,8 +5159,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun logOutDevice() {
-        val prevRole = _uiState.value.currentRole
-        val prevStaffName = _uiState.value.linkedMemberName.ifBlank { _uiState.value.operatorName }.trim()
         val roleTs = System.currentTimeMillis()
         prefs.edit()
             .putString("device_access_status", "UNVERIFIED")
@@ -5168,13 +5177,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _kitchenRoute.value = KitchenInventoryViewRoute.Dashboard
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                if (prevRole == "STAFF" && AttendanceCalculator.isRealStaffName(prevStaffName)) {
-                    refreshDateKeyIfNeeded()
-                    repository.recordStaffAutoLogoutAttendance(
-                        dateKey = _activeDateKey.value,
-                        staffName = prevStaffName
-                    )
-                }
                 SupabaseService.getInstance().syncDeviceHeartbeat(
                     deviceId = currentDeviceId,
                     appRole = "STAFF",
@@ -6072,6 +6074,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val monthKey = dateKey.substring(0, 7)
             val staffName = resolveActiveCheckInStaffName()
             val config = _storeGeofenceConfig.value
+            val webhookUrl = _uiState.value.googleSheetsWebhookUrl
 
             val res = withContext(Dispatchers.IO) {
                 repository.recordStaffCheckIn(
@@ -6081,7 +6084,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     deviceId = currentDeviceId,
                     userLat = sample.latitude,
                     userLng = sample.longitude,
-                    config = config
+                    config = config,
+                    sheetsWebhookUrl = webhookUrl
                 )
             }
             res.onSuccess { log ->
@@ -6122,6 +6126,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val dateKey = _activeDateKey.value
             val staffName = resolveActiveCheckInStaffName()
             val config = _storeGeofenceConfig.value
+            val webhookUrl = _uiState.value.googleSheetsWebhookUrl
 
             val res = withContext(Dispatchers.IO) {
                 repository.recordStaffCheckOut(
@@ -6129,7 +6134,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     staffName = staffName,
                     userLat = sample.latitude,
                     userLng = sample.longitude,
-                    config = config
+                    config = config,
+                    sheetsWebhookUrl = webhookUrl
                 )
             }
             res.onSuccess { log ->
@@ -6151,7 +6157,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (explicit.isNotBlank()) {
             return available.firstOrNull { it.equals(explicit, ignoreCase = true) } ?: explicit
         }
-        val operator = _uiState.value.operatorName.trim().ifBlank { "Staff" }
+        val operator = _uiState.value.linkedMemberName.ifBlank { _uiState.value.operatorName }
+            .trim()
+            .ifBlank { "Staff" }
         return available.firstOrNull { it.equals(operator, ignoreCase = true) } ?: operator
     }
 
@@ -6167,13 +6175,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         notes: String
     ) {
         if (!requireAdmin("Editing staff attendance")) return
+        val webhookUrl = _uiState.value.googleSheetsWebhookUrl
         viewModelScope.launch(Dispatchers.IO) {
             repository.saveAdminManualAttendance(
                 dateKey = dateKey,
                 staffName = staffName,
                 checkInTimestamp = checkInTimestamp,
                 checkOutTimestamp = checkOutTimestamp,
-                notes = notes
+                notes = notes,
+                sheetsWebhookUrl = webhookUrl
             ).onSuccess {
                 _uiState.update {
                     it.copy(snackbarMessage = "Updated $staffName attendance for $dateKey")
@@ -6182,6 +6192,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(snackbarMessage = err.message ?: "Failed to update attendance")
                 }
+            }
+        }
+    }
+
+    fun syncAttendanceToSheets() {
+        if (!requireAdmin("Syncing attendance to Google Sheets")) return
+        refreshDateKeyIfNeeded()
+        val webhookUrl = _uiState.value.googleSheetsWebhookUrl.trim()
+        if (webhookUrl.isBlank()) {
+            _uiState.update { it.copy(snackbarMessage = "Google Sheets Webhook URL is not set in Settings") }
+            return
+        }
+        val monthKey = _selectedAttendanceMonthKey.value
+        val todayKey = _activeDateKey.value
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.syncAttendanceToGoogleSheets(
+                webhookUrl = webhookUrl,
+                monthKey = monthKey,
+                todayDateKey = todayKey
+            ).onSuccess { msg ->
+                _uiState.update { it.copy(snackbarMessage = msg) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(snackbarMessage = "Sheets sync failed: ${err.message}") }
             }
         }
     }

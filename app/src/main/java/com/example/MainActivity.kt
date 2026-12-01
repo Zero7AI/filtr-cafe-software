@@ -1399,6 +1399,7 @@ class MainActivity : ComponentActivity() {
                                     val personalSummary by viewModel.personalAttendanceSummary.collectAsStateWithLifecycle()
                                     val managerSummary by viewModel.managerAttendanceSummary.collectAsStateWithLifecycle()
                                     val todayPersonalLog by viewModel.todayPersonalAttendanceLog.collectAsStateWithLifecycle()
+                                    val yesterdayMissedCheckOutLog by viewModel.yesterdayMissedCheckOutLog.collectAsStateWithLifecycle()
                                     val staffRoster by viewModel.staffRoster.collectAsStateWithLifecycle()
                                     val teamRollCall by viewModel.teamRollCall.collectAsStateWithLifecycle()
                                     val selectedCheckInStaffName by viewModel.selectedCheckInStaffName.collectAsStateWithLifecycle()
@@ -1461,7 +1462,9 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onDeleteStaffBonus = { staffId, bonusId ->
                                             viewModel.deleteStaffBonus(staffId, bonusId)
-                                        }
+                                        },
+                                        yesterdayMissedCheckOutLog = yesterdayMissedCheckOutLog,
+                                        onSyncAttendanceToSheets = { viewModel.syncAttendanceToSheets() }
                                     )
                                 }
                                 FiltrTab.KDS -> {

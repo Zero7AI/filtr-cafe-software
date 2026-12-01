@@ -189,7 +189,8 @@ internal fun ManagerStaffDirectoryAndPayrollView(
     onSaveStaffProfile: (staffId: String, salary: Double, phone: String, aadhaarLast4: String, notes: String) -> Unit = { _, _, _, _, _ -> },
     onUploadStaffAadhaar: (staffId: String, jpegBytes: ByteArray) -> Unit = { _, _ -> },
     onAddStaffBonus: (staffId: String, festival: String, amount: Double, dateKey: String, note: String) -> Unit = { _, _, _, _, _ -> },
-    onDeleteStaffBonus: (staffId: String, bonusId: String) -> Unit = { _, _ -> }
+    onDeleteStaffBonus: (staffId: String, bonusId: String) -> Unit = { _, _ -> },
+    onSyncAttendanceToSheets: (() -> Unit)? = null
 ) {
     var mode by remember { mutableStateOf(AdminDirectoryScreenMode.STAFF_LIST) }
     var selectedStaffId by remember { mutableStateOf<String?>(null) }
@@ -249,7 +250,7 @@ internal fun ManagerStaffDirectoryAndPayrollView(
                         }
                     }
 
-                    // Month Selector Strip
+                    // Month Selector Strip & Sheets Sync
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -270,11 +271,23 @@ internal fun ManagerStaffDirectoryAndPayrollView(
                             fontWeight = FontWeight.ExtraBold,
                             color = AttendanceInk
                         )
-                        IconButton(
-                            onClick = { onSelectMonth(shiftMonthKey(selectedMonthKey, 1)) },
-                            modifier = Modifier.size(32.dp)
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Next month")
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (onSyncAttendanceToSheets != null) {
+                                OutlinedButton(
+                                    onClick = onSyncAttendanceToSheets,
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Text("Sync Sheet", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = AttendanceInk)
+                                }
+                            }
+                            IconButton(
+                                onClick = { onSelectMonth(shiftMonthKey(selectedMonthKey, 1)) },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "Next month")
+                            }
                         }
                     }
 
@@ -353,8 +366,15 @@ internal fun ManagerStaffDirectoryAndPayrollView(
                                             fontWeight = FontWeight.ExtraBold,
                                             color = AttendanceInk
                                         )
+                                        val todayInText = row.todayLog?.let { l ->
+                                            if (l.checkInTimestamp > 0L) {
+                                                val inT = AttendanceCalculator.formatIstTime12h(l.checkInTimestamp)
+                                                val outT = if (l.checkOutTimestamp > 0L) AttendanceCalculator.formatIstTime12h(l.checkOutTimestamp) else "On Duty"
+                                                "Today: $inT - $outT"
+                                            } else null
+                                        }
                                         Text(
-                                            text = "${member.roleTitle} • Joined ${member.joinedDateKey.ifBlank { "—" }}",
+                                            text = todayInText ?: "${member.roleTitle} • Joined ${member.joinedDateKey.ifBlank { "—" }}",
                                             fontSize = 11.sp,
                                             color = AttendanceMuted
                                         )
@@ -823,7 +843,11 @@ private fun ManagerEmployeeFullDetailPage(
         onSelectDateKey = onSelectDateKey,
         onEditSelectedDay = onEditDate
     )
-    DailyLogsCard(staffName = member.name, days = summary.days)
+    DailyLogsCard(
+        staffName = member.name,
+        days = summary.days,
+        onEditDay = onEditDate
+    )
 
     if (showSalaryKycDialog) {
         StaffSalaryAndKycDialog(

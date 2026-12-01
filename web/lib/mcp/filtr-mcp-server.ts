@@ -5,6 +5,7 @@ import {
   computeMonthlyPayroll,
   DEFAULT_CHECKLIST_TASKS,
   formatWorkedDuration,
+  isWithinOvernightWindowIst,
   normalizeStaffKey,
 } from '@/lib/domain/attendance';
 import {
@@ -205,14 +206,15 @@ async function computeOverviewSnapshot(params: {
 
   const rawMatrix = buildSkuPriceHistoryMatrix(invState.items, invState.orders);
   const combinedLogs = [...monthLogs, ...prevMonthLogs];
-  const openShiftCutMs = Date.now() - 36 * 60 * 60 * 1000;
+  const nowMs = Date.now();
   const onDutyStaff = combinedLogs
     .filter(
       (l) =>
         l.checkInTimestamp > 0 &&
         !l.checkOutTimestamp &&
         (l.dateKey === todayKey ||
-          (l.dateKey === yesterdayKey && l.checkInTimestamp >= openShiftCutMs))
+          (l.dateKey === yesterdayKey &&
+            isWithinOvernightWindowIst(l.checkInTimestamp, nowMs)))
     )
     .map((l) => ({
       staffName: l.staffName,
@@ -859,7 +861,7 @@ export function createFiltrAdminMcpServer(): McpServer {
         ]);
 
         const combinedLogs = [...monthLogs, ...prevMonthLogs];
-        const openCutMs = Date.now() - 36 * 60 * 60 * 1000;
+        const nowMs = Date.now();
 
         const team = roster.map((member) => {
           const monthlySummary = buildMonthlySummary(
@@ -880,7 +882,7 @@ export function createFiltrAdminMcpServer(): McpServer {
               l.dateKey === yesterdayKey &&
               l.checkInTimestamp > 0 &&
               !l.checkOutTimestamp &&
-              l.checkInTimestamp >= openCutMs
+              isWithinOvernightWindowIst(l.checkInTimestamp, nowMs)
           );
           const effectiveLog = dayCell?.log || openOvernight || null;
           return {
