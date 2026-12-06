@@ -174,11 +174,11 @@ export default function AdminKdsPage() {
         </Card>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-          {queue.map((unit) => {
+          {queue.map((unit, idx) => {
             const isMaking = unit.stage === 'MAKING';
             return (
               <Card
-                key={unit.claimKey}
+                key={`${unit.claimKey}_${unit.itemId}_${idx}`}
                 className="border-2 border-border flex flex-col justify-between"
                 style={
                   isMaking && unit.claimedColorHex

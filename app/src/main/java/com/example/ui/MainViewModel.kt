@@ -2075,6 +2075,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         refreshDateKeyIfNeeded()
         _uiState.update { it.copy(currentTab = tab) }
+        if (tab == FiltrTab.KDS) {
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.reconcileKdsClaimsFromCloud()
+            }
+        }
         if (tab == FiltrTab.KITCHEN_INVENTORY) {
             _kitchenRoute.value = if (_uiState.value.currentRole == "ADMIN") {
                 KitchenInventoryViewRoute.ManagerHub

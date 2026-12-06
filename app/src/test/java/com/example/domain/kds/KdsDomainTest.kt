@@ -239,4 +239,52 @@ class KdsDomainTest {
         assertEquals(KdsUnitStage.MAKING, queueOnPhoneB[0].stage)
         assertEquals("Kanha", queueOnPhoneB[0].claimedByStaff)
     }
+
+    @Test
+    fun `duplicate order_items rows in the same order are deduplicated with unique claimKeys`() {
+        val dupOrder = OrderWithItems(
+            order = OrderEntity(
+                orderId = "FLT-20261206-1007",
+                customerName = "ayush",
+                contactNumber = "",
+                totalAmount = 818.0,
+                timestamp = 10_000L,
+                isMade = false,
+                isPaid = false,
+                isDelivered = false,
+                syncStatus = "SYNCED",
+                notes = ""
+            ),
+            items = listOf(
+                OrderItemEntity(
+                    id = 11669,
+                    orderId = "FLT-20261206-1007",
+                    menuItemId = 1,
+                    itemName = "CRANBERRY COLD BREW",
+                    itemPrice = 120.0,
+                    quantity = 5,
+                    subtotal = 600.0,
+                    completedQuantity = 4
+                ),
+                OrderItemEntity(
+                    id = 11671, // duplicate synced row with identical itemName
+                    orderId = "FLT-20261206-1007",
+                    menuItemId = 1,
+                    itemName = "CRANBERRY COLD BREW",
+                    itemPrice = 120.0,
+                    quantity = 5,
+                    subtotal = 600.0,
+                    completedQuantity = 4
+                )
+            )
+        )
+
+        val queue = KdsQueueBuilder.buildFifoPendingQueue(
+            orders = listOf(dupOrder),
+            claimsByKey = emptyMap(),
+            rosterByNormalizedName = emptyMap()
+        )
+        assertEquals(1, queue.size)
+        assertEquals(1, queue.map { it.claimKey }.distinct().size)
+    }
 }

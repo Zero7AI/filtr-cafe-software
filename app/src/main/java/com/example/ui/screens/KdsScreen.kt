@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -376,10 +377,10 @@ fun KdsScreen(
                 contentPadding = PaddingValues(top = 4.dp, bottom = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(
+                itemsIndexed(
                     items = queueItems,
-                    key = { it.claimKey }
-                ) { unit ->
+                    key = { idx, unit -> "${unit.claimKey}_${unit.itemId}_$idx" }
+                ) { _, unit ->
                     KdsQueueCard(
                         unit = unit,
                         activeBaristaName = activeBaristaName,
@@ -412,7 +413,7 @@ private fun KdsQueueCard(
     val borderColor = if (isMaking) claimColor else Color(0xFFE4E4E7)
     val borderWidth = if (isMaking) 2.dp else 1.dp
 
-    val timeFormatted = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(unit.orderTimestamp))
+    val timeFormatted = AttendanceCalculator.formatIstTime12h(unit.orderTimestamp)
     val isClaimedByMe = isMaking && unit.claimedByStaff.equals(activeBaristaName.trim(), ignoreCase = true)
 
     Surface(

@@ -130,6 +130,7 @@ object KdsQueueBuilder {
         return try {
             val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
                 isLenient = false
+                timeZone = AttendanceCalculator.IST_TIME_ZONE
             }
             sdf.parse(trimmed)?.time
         } catch (_: Exception) {
@@ -152,6 +153,7 @@ object KdsQueueBuilder {
             .sortedWith(compareBy<OrderWithItems> { it.order.timestamp }.thenBy { it.order.orderId })
             .toList()
 
+        val seenClaimKeys = HashSet<String>()
         val rawUnits = mutableListOf<KdsQueueUnitItem>()
         for (orderWithItems in sortedActiveOrders) {
             val order = orderWithItems.order
@@ -160,6 +162,7 @@ object KdsQueueBuilder {
             for (item in orderWithItems.items) {
                 for (unitIndex in 1..item.quantity) {
                     val claimKey = buildCanonicalClaimKey(order.orderId, item.itemName, unitIndex)
+                    if (!seenClaimKeys.add(claimKey)) continue
                     val claim = findClaim(claimsByKey, order.orderId, item.id, item.itemName, unitIndex)
                     val isDone = unitIndex <= item.completedQuantity || claim?.status == "MADE"
                     if (isDone) continue

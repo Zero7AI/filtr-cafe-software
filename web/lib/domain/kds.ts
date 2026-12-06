@@ -129,6 +129,7 @@ export function buildFifoPendingQueue(params: {
       return a.order.order_id.localeCompare(b.order.order_id);
     });
 
+  const seenClaimKeys = new Set<string>();
   const units: KdsQueueUnitItem[] = [];
 
   for (const owi of activeOrders) {
@@ -139,6 +140,8 @@ export function buildFifoPendingQueue(params: {
       const itemId = item.id ?? item.menu_item_id;
       for (let unitIndex = 1; unitIndex <= item.quantity; unitIndex++) {
         const claimKey = buildCanonicalClaimKey(order.order_id, item.item_name, unitIndex);
+        if (seenClaimKeys.has(claimKey)) continue;
+        seenClaimKeys.add(claimKey);
         const claim = findClaim(
           claimsByKey,
           claims,

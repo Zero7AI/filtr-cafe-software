@@ -4198,12 +4198,18 @@ class FiltrRepository(
         val dao = kdsClaimDao ?: return
         try {
             val now = System.currentTimeMillis()
-            dao.deleteOldMadeClaims(now - 48L * 60L * 60L * 1000L)
+            val makingCutoff = now - 48L * 60L * 60L * 1000L
+            dao.deleteOldMadeClaims(makingCutoff)
             val cutoff = now - 24L * 60L * 60L * 1000L
             val localClaims = dao.getAllClaimsSync()
             val mergedBySemantic = linkedMapOf<String, KdsItemClaimEntity>()
             for (claim in localClaims) {
-                if (claim.status != "MAKING" && claim.updatedAt < cutoff) continue
+                val isStale = if (claim.status == "MAKING") {
+                    claim.updatedAt < makingCutoff
+                } else {
+                    claim.updatedAt < cutoff
+                }
+                if (isStale) continue
                 val semKey = resolveSemanticClaimKey(claim)
                 val existing = mergedBySemantic[semKey]
                 if (existing == null || claim.updatedAt >= existing.updatedAt) {
@@ -4221,7 +4227,12 @@ class FiltrRepository(
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val cloudClaim = kdsClaimFromJson(o) ?: continue
-                    if (cloudClaim.status != "MAKING" && cloudClaim.updatedAt < cutoff) continue
+                    val isStaleCloud = if (cloudClaim.status == "MAKING") {
+                        cloudClaim.updatedAt < makingCutoff
+                    } else {
+                        cloudClaim.updatedAt < cutoff
+                    }
+                    if (isStaleCloud) continue
                     val semKey = resolveSemanticClaimKey(cloudClaim)
                     val current = mergedBySemantic[semKey]
                     if (current == null || cloudClaim.updatedAt > current.updatedAt) {
@@ -4280,10 +4291,16 @@ class FiltrRepository(
                     if (toUpsert.isNotEmpty()) {
                         dao.upsertClaims(toUpsert)
                     }
-                    val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+                    val now = System.currentTimeMillis()
+                    val cutoff = now - 24L * 60L * 60L * 1000L
+                    val makingCutoff = now - 48L * 60L * 60L * 1000L
                     if (localClaims.any {
-                            resolveSemanticClaimKey(it) !in cloudSemanticKeys &&
-                                (it.status == "MAKING" || it.updatedAt >= cutoff)
+                            val isActiveUnexpired = if (it.status == "MAKING") {
+                                it.updatedAt >= makingCutoff
+                            } else {
+                                it.updatedAt >= cutoff
+                            }
+                            resolveSemanticClaimKey(it) !in cloudSemanticKeys && isActiveUnexpired
                         }
                     ) {
                         localHasNewer = true

@@ -87,6 +87,7 @@ export async function POST(request: NextRequest) {
     const targetNormName = itemName.trim() ? normalizeItemKey(itemName) : '';
     const now = Date.now();
     const cutoff = now - 24 * 60 * 60 * 1000;
+    const makingCutoff = now - 48 * 60 * 60 * 1000;
     const filteredClaims = claims.filter((c) => {
       if (c.key === key) return false;
       if (
@@ -97,7 +98,8 @@ export async function POST(request: NextRequest) {
       ) {
         return false;
       }
-      return c.status === 'MAKING' || c.updatedAt >= cutoff;
+      if (c.status === 'MAKING') return c.updatedAt >= makingCutoff;
+      return c.updatedAt >= cutoff;
     });
 
     const member = roster.find(
