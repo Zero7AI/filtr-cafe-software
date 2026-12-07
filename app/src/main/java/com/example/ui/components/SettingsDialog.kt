@@ -73,9 +73,14 @@ fun SettingsDialog(
     onManagePrinter: (() -> Unit)? = null,
     onNavigateToReceiptDesign: (() -> Unit)? = null,
     onSaveWebhookUrl: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    currentAiListeningWebhookUrl: String = "",
+    pendingAiListeningUploads: Int = 0,
+    onSaveAiListeningWebhookUrl: (String) -> Unit = {},
+    onRetryAiListeningUploads: () -> Unit = {}
 ) {
     var webhookUrlText by remember(currentWebhookUrl) { mutableStateOf(currentWebhookUrl) }
+    var aiListeningUrlText by remember(currentAiListeningWebhookUrl) { mutableStateOf(currentAiListeningWebhookUrl) }
     val context = LocalContext.current
 
     AlertDialog(
@@ -337,6 +342,42 @@ fun SettingsDialog(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
+                Text(
+                    text = "AI Listening Mode (Google Drive Upload)",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = CoffeeBrownPrimary
+                )
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                OutlinedTextField(
+                    value = aiListeningUrlText,
+                    onValueChange = { aiListeningUrlText = it },
+                    label = { Text("AI Listening Drive Upload URL") },
+                    placeholder = { Text("https://script.google.com/macros/s/.../exec") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_listening_upload_url_input"),
+                    shape = RoundedCornerShape(12.dp),
+                    singleLine = true
+                )
+
+                if (pendingAiListeningUploads > 0) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onRetryAiListeningUploads,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Icon(imageVector = Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Retry Pending Uploads ($pendingAiListeningUploads)", fontSize = 12.sp)
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)),
                     shape = RoundedCornerShape(12.dp),
@@ -383,7 +424,10 @@ fun SettingsDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSaveWebhookUrl(webhookUrlText) },
+                onClick = {
+                    onSaveAiListeningWebhookUrl(aiListeningUrlText)
+                    onSaveWebhookUrl(webhookUrlText)
+                },
                 colors = ButtonDefaults.buttonColors(containerColor = CoffeeBrownPrimary),
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.testTag("save_settings_button")

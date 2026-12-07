@@ -2,6 +2,7 @@ package com.example.ui.components
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -53,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.example.feedback.RapidTapCounter
 import com.example.util.AudioRecorderManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -69,7 +71,9 @@ fun VoiceOrderMicButton(
     onProcessTranscript: (String) -> Unit,
     onProcessAudio: (ByteArray, String, Long) -> Unit,
     onCancel: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isAdmin: Boolean = false,
+    onEnterAiListeningMode: () -> Unit = {}
 ) {
     var isHoldingToRecord by remember { mutableStateOf(false) }
     var recordDurationSeconds by remember { mutableIntStateOf(0) }
@@ -78,6 +82,8 @@ fun VoiceOrderMicButton(
     val currentIsHolding by rememberUpdatedState(isHoldingToRecord)
 
     val audioRecorderManager = remember { AudioRecorderManager(context) }
+    val rapidTapCounter = remember { RapidTapCounter(requiredTaps = 7, maxIntervalMs = 650L) }
+    var hintToast by remember { mutableStateOf<Toast?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -199,6 +205,27 @@ fun VoiceOrderMicButton(
             // TAP TO RECORD & TAP AGAIN TO SEND
             FloatingActionButton(
                 onClick = {
+                    if (isAdmin) {
+                        val tapResult = rapidTapCounter.onTap(SystemClock.uptimeMillis())
+                        if (tapResult.triggered) {
+                            hintToast?.cancel()
+                            if (isHoldingToRecord) {
+                                isHoldingToRecord = false
+                                audioRecorderManager.cancelAndRelease()
+                                onCancel()
+                            }
+                            onEnterAiListeningMode()
+                            return@FloatingActionButton
+                        } else if (tapResult.count in 4..6) {
+                            hintToast?.cancel()
+                            hintToast = Toast.makeText(
+                                context,
+                                "${tapResult.remaining} more taps for AI Listening Mode",
+                                Toast.LENGTH_SHORT
+                            ).also { it.show() }
+                        }
+                    }
+
                     if (!checkMicPermission()) return@FloatingActionButton
 
                     if (!isHoldingToRecord) {
@@ -219,6 +246,11 @@ fun VoiceOrderMicButton(
                         isHoldingToRecord = false
                         val audioFile = audioRecorderManager.stopRecording()
                         val durationMs = audioRecorderManager.lastRecordingDurationMs
+                        if (isAdmin && rapidTapCounter.currentCount >= 2 && durationMs < 800L) {
+                            audioFile?.delete()
+                            onCancel()
+                            return@FloatingActionButton
+                        }
                         if (audioFile != null) {
                             scope.launch {
                                 val bytes = withContext(Dispatchers.IO) {

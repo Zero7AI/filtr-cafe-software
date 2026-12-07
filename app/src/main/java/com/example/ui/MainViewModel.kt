@@ -181,6 +181,7 @@ data class BillingUiState(
     val orderNotes: String = "",
     val cartItems: Map<MenuItemEntity, Int> = emptyMap(),
     val googleSheetsWebhookUrl: String = "",
+    val aiListeningUploadWebhookUrl: String = "",
     val googleSheetsUrl: String = "",
     val priceAlertThresholdPct: Double = 5.0,
     val isPlacingOrder: Boolean = false,
@@ -400,6 +401,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(
         BillingUiState(
             googleSheetsWebhookUrl = prefs.getString("sheets_webhook_url", "") ?: "",
+            aiListeningUploadWebhookUrl = prefs.getString("ai_listening_upload_webhook_url", "")
+                ?.takeIf { it.isNotBlank() }
+                ?: com.example.BuildConfig.AI_LISTENING_UPLOAD_URL
+                    .takeIf { it.startsWith("http", ignoreCase = true) }
+                    .orEmpty(),
             googleSheetsUrl = prefs.getString("google_sheets_url", "") ?: "",
             priceAlertThresholdPct = (prefs.getString("price_alert_threshold_pct", "5.0") ?: "5.0").toDoubleOrNull() ?: 5.0,
             receiptStoryTitle = prefs.getString("receipt_story_title", "Testing of Hazelnut Iced Coffee") ?: "Testing of Hazelnut Iced Coffee",
@@ -3456,6 +3462,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissSettingsDialog() {
         _uiState.update { it.copy(showSettingsDialog = false) }
+    }
+
+    fun saveAiListeningUploadWebhookUrl(url: String) {
+        if (_uiState.value.currentRole != "ADMIN") return
+        val trimmedUrl = url.trim()
+        prefs.edit().putString("ai_listening_upload_webhook_url", trimmedUrl).apply()
+        _uiState.update {
+            it.copy(aiListeningUploadWebhookUrl = trimmedUrl)
+        }
     }
 
     fun saveGoogleSheetsWebhookUrl(url: String) {

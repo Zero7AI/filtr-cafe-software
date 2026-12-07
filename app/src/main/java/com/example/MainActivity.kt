@@ -1,12 +1,17 @@
 package com.example
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -114,6 +119,11 @@ import com.example.ui.components.OrderReceiptDialog
 import com.example.ui.components.PrinterConnectionDialog
 import com.example.ui.components.ReceiptStoryDialog
 import com.example.ui.components.SettingsDialog
+import com.example.feedback.AiListeningController
+import com.example.feedback.AiListeningDriveUploader
+import com.example.feedback.AiListeningFloatingStopButton
+import com.example.feedback.AiListeningRecorderService
+import com.example.feedback.AiListeningTouchOverlay
 import com.example.ui.components.VoiceOrderMicButton
 import com.example.ui.components.VoiceOrderReviewDialog
 import com.example.ui.screens.AddInventoryOrderDialog
@@ -194,6 +204,32 @@ class MainActivity : ComponentActivity() {
                         processSharedReceiptUris(uris, sharedText = "")
                     }
                 }
+                val mediaProjectionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.StartActivityForResult()
+                ) { result ->
+                    if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+                        val effectiveUploadUrl = uiState.aiListeningUploadWebhookUrl
+                            .ifBlank { uiState.googleSheetsWebhookUrl }
+                        val serviceIntent = Intent(context, AiListeningRecorderService::class.java).apply {
+                            action = AiListeningRecorderService.ACTION_START
+                            putExtra(AiListeningRecorderService.EXTRA_RESULT_CODE, result.resultCode)
+                            putExtra(AiListeningRecorderService.EXTRA_RESULT_DATA, result.data)
+                            putExtra(AiListeningRecorderService.EXTRA_UPLOAD_URL, effectiveUploadUrl)
+                            putExtra(AiListeningRecorderService.EXTRA_DEVICE_NAME, viewModel.currentDeviceModel)
+                        }
+                        ContextCompat.startForegroundService(context, serviceIntent)
+                    } else {
+                        AiListeningController.postStatus("Screen recording permission is required for AI Listening Mode")
+                    }
+                }
+                val isAiListeningRecording by AiListeningController.isRecording.collectAsStateWithLifecycle()
+                val isAiListeningUploading by AiListeningController.isUploading.collectAsStateWithLifecycle()
+                val pendingAiListeningUploads by AiListeningController.pendingUploadCount.collectAsStateWithLifecycle()
+                val aiListeningStatusMessage by AiListeningController.statusMessage.collectAsStateWithLifecycle()
+
+                LaunchedEffect(Unit) {
+                    AiListeningController.refreshPendingCount(context)
+                }
                 LaunchedEffect(uiState.deviceAccessStatus) {
                     if (uiState.deviceAccessStatus == "ACTIVE") {
                         val neededPermissions = buildList {
@@ -240,6 +276,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                LaunchedEffect(aiListeningStatusMessage) {
+                    aiListeningStatusMessage?.let { message ->
+                        snackbarHostState.showSnackbar(message)
+                        AiListeningController.clearStatus()
+                    }
+                }
+
+                Box(modifier = Modifier.fillMaxSize()) {
                 ModalNavigationDrawer(
                     drawerState = drawerState,
                     gesturesEnabled = uiState.deviceAccessStatus == "ACTIVE" && !uiState.isForceUpdate,
@@ -1497,7 +1541,7 @@ class MainActivity : ComponentActivity() {
                             }
 
                             // Prominent AI Voice Order Mic Button at Bottom Right (positioned above sticky cart bar when cart is active)
-                            if (uiState.currentTab == FiltrTab.BILLING) {
+                            if (uiState.currentTab == FiltrTab.BILLING && !isAiListeningRecording && !isAiListeningUploading) {
                                 VoiceOrderMicButton(
                                     isListening = uiState.isListeningVoice,
                                     isParsing = uiState.isParsingVoice,
@@ -1505,6 +1549,19 @@ class MainActivity : ComponentActivity() {
                                     onProcessTranscript = { viewModel.processVoiceTranscript(it) },
                                     onProcessAudio = { bytes, mimeType, durationMs -> viewModel.processVoiceAudio(bytes, mimeType, durationMs) },
                                     onCancel = { viewModel.cancelVoiceListening() },
+                                    isAdmin = !isStaffMode,
+                                    onEnterAiListeningMode = {
+                                        val hasMic = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECORD_AUDIO
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (!hasMic) {
+                                            permissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                        } else {
+                                            val pm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                            mediaProjectionLauncher.launch(pm.createScreenCaptureIntent())
+                                        }
+                                    },
                                     modifier = Modifier
                                         .align(Alignment.BottomEnd)
                                         .padding(
@@ -1631,7 +1688,21 @@ class MainActivity : ComponentActivity() {
                                         viewModel.selectTab(FiltrTab.RECEIPT_DESIGN)
                                     },
                                     onSaveWebhookUrl = { viewModel.saveGoogleSheetsWebhookUrl(it) },
-                                    onDismiss = { viewModel.dismissSettingsDialog() }
+                                    onDismiss = { viewModel.dismissSettingsDialog() },
+                                    currentAiListeningWebhookUrl = uiState.aiListeningUploadWebhookUrl,
+                                    pendingAiListeningUploads = pendingAiListeningUploads,
+                                    onSaveAiListeningWebhookUrl = { viewModel.saveAiListeningUploadWebhookUrl(it) },
+                                    onRetryAiListeningUploads = {
+                                        val effectiveUrl = uiState.aiListeningUploadWebhookUrl
+                                            .ifBlank { uiState.googleSheetsWebhookUrl }
+                                        scope.launch(Dispatchers.IO) {
+                                            AiListeningDriveUploader.uploadPendingRecordings(
+                                                context = context.applicationContext,
+                                                uploadWebhookUrl = effectiveUrl,
+                                                deviceName = viewModel.currentDeviceModel
+                                            )
+                                        }
+                                    }
                                 )
                             }
 
@@ -1920,8 +1991,49 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                AiListeningTouchOverlay()
+                AiListeningFloatingStopButton(
+                    onStopClick = {
+                        val stopIntent = Intent(context, AiListeningRecorderService::class.java).apply {
+                            action = AiListeningRecorderService.ACTION_STOP
+                        }
+                        context.startService(stopIntent)
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .windowInsetsPadding(WindowInsets.navigationBars)
+                        .padding(
+                            end = 16.dp,
+                            bottom = if (uiState.currentTab == FiltrTab.BILLING && uiState.cartItems.isNotEmpty()) 148.dp else 80.dp
+                        )
+                )
+                }
             }
         }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (AiListeningController.isRecording.value) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    AiListeningController.recordTouch(
+                        x = ev.x,
+                        y = ev.y,
+                        isTap = true,
+                        nowMs = SystemClock.uptimeMillis()
+                    )
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    AiListeningController.recordTouch(
+                        x = ev.x,
+                        y = ev.y,
+                        isTap = false,
+                        nowMs = SystemClock.uptimeMillis()
+                    )
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onResume() {
