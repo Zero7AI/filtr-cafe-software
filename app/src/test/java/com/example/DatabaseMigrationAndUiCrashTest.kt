@@ -109,7 +109,8 @@ class DatabaseMigrationAndUiCrashTest {
                 FiltrDatabase.MIGRATION_14_15,
                 FiltrDatabase.MIGRATION_15_16,
                 FiltrDatabase.MIGRATION_16_17,
-                FiltrDatabase.MIGRATION_17_18
+                FiltrDatabase.MIGRATION_17_18,
+                FiltrDatabase.MIGRATION_18_19
             )
             .allowMainThreadQueries()
             .build()
@@ -123,9 +124,11 @@ class DatabaseMigrationAndUiCrashTest {
             assertEquals(1, existingMenu.size)
             assertEquals("Vietnamese Iced Coffee", existingMenu.first().name)
 
-            // Populate & read v14 Kitchen Inventory, v15 Attendance, v16 Staff Roster tables
+            // Populate & read v14 Kitchen Inventory, v15 Attendance, v16 Staff Roster, v19 Cafe Inventory tables
             migratedDb.kitchenInventoryDao().insertItems(KitchenInventorySeedCatalog.defaultItems())
             assertEquals(47, migratedDb.kitchenInventoryDao().getItemCountSync())
+            FiltrDatabase.ensureCafeInventorySeeded(migratedDb.cafeInventoryDao())
+            assertEquals(41, migratedDb.cafeInventoryDao().getSkuCountSync())
 
             migratedDb.attendanceDao().upsertRosterMember(
                 StaffRosterEntity(

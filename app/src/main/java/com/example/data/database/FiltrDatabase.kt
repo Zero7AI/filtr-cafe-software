@@ -6,6 +6,7 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.dao.AttendanceDao
+import com.example.data.dao.CafeInventoryDao
 import com.example.data.dao.ChecklistDao
 import com.example.data.dao.CustomerDao
 import com.example.data.dao.FixedCostDao
@@ -16,6 +17,8 @@ import com.example.data.dao.MenuDao
 import com.example.data.dao.OrderDao
 import com.example.data.dao.UpiAccountDao
 import com.example.data.entity.AttendanceLogEntity
+import com.example.data.entity.CafeInventoryLogEntity
+import com.example.data.entity.CafeInventorySkuEntity
 import com.example.data.entity.ChecklistCompletionEntity
 import com.example.data.entity.ChecklistTaskEntity
 import com.example.data.entity.CustomerEntity
@@ -33,6 +36,7 @@ import com.example.data.entity.OrderEntity
 import com.example.data.entity.OrderItemEntity
 import com.example.data.entity.StaffRosterEntity
 import com.example.data.entity.UpiAccountEntity
+import com.example.domain.cafeinventory.CafeInventoryCatalog
 import com.example.domain.kitchen.KitchenInventorySeedCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,9 +55,10 @@ import java.util.Locale
         ChecklistTaskEntity::class, ChecklistCompletionEntity::class,
         KitchenInventoryItemEntity::class, KitchenInventoryShiftEntity::class,
         KitchenInventoryEntryEntity::class, AttendanceLogEntity::class,
-        StaffRosterEntity::class, KdsItemClaimEntity::class
+        StaffRosterEntity::class, KdsItemClaimEntity::class,
+        CafeInventorySkuEntity::class, CafeInventoryLogEntity::class
     ],
-    version = 18,
+    version = 19,
     exportSchema = false
 )
 abstract class FiltrDatabase : RoomDatabase() {
@@ -65,6 +70,7 @@ abstract class FiltrDatabase : RoomDatabase() {
     abstract fun fixedCostDao(): FixedCostDao
     abstract fun checklistDao(): ChecklistDao
     abstract fun kitchenInventoryDao(): KitchenInventoryDao
+    abstract fun cafeInventoryDao(): CafeInventoryDao
     abstract fun attendanceDao(): AttendanceDao
     abstract fun kdsClaimDao(): KdsClaimDao
 
@@ -336,7 +342,53 @@ abstract class FiltrDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_18_19 = object : androidx.room.migration.Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `cafe_inventory_skus` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `name` TEXT NOT NULL,
+                        `section` TEXT NOT NULL,
+                        `type` TEXT NOT NULL,
+                        `pairGroup` TEXT,
+                        `unit` TEXT NOT NULL DEFAULT '',
+                        `orderIndex` INTEGER NOT NULL DEFAULT 0,
+                        `sealed` INTEGER NOT NULL DEFAULT 0,
+                        `unsealed` REAL NOT NULL DEFAULT 0.0,
+                        `grams` INTEGER NOT NULL DEFAULT 0,
+                        `status` TEXT NOT NULL DEFAULT 'SUFFICIENT',
+                        `minThreshold` REAL NOT NULL DEFAULT 0.0,
+                        `usedToday` REAL NOT NULL DEFAULT 0.0,
+                        `openingSealed` INTEGER NOT NULL DEFAULT 0,
+                        `openingGrams` INTEGER NOT NULL DEFAULT 0,
+                        `stockInTodaySealed` INTEGER NOT NULL DEFAULT 0,
+                        `stockInTodayGrams` INTEGER NOT NULL DEFAULT 0,
+                        `updatedAt` INTEGER NOT NULL DEFAULT 0
+                    )
+                """.trimIndent())
+
+                db.execSQL("""
+                    CREATE TABLE IF NOT EXISTS `cafe_inventory_logs` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `dateKey` TEXT NOT NULL,
+                        `timestamp` INTEGER NOT NULL,
+                        `eventType` TEXT NOT NULL,
+                        `actorName` TEXT NOT NULL,
+                        `entriesJson` TEXT NOT NULL
+                    )
+                """.trimIndent())
+            }
+        }
+
         internal fun getInstanceOrNull(): FiltrDatabase? = INSTANCE
+
+        suspend fun ensureCafeInventorySeeded(cafeInventoryDao: CafeInventoryDao) {
+            val existingIds = cafeInventoryDao.getAllSkusSync().map { it.id }.toSet()
+            val missing = CafeInventoryCatalog.defaultSkus().filter { it.id !in existingIds }
+            if (missing.isNotEmpty()) {
+                cafeInventoryDao.upsertSkus(missing)
+            }
+        }
 
         fun getDatabase(context: Context, scope: CoroutineScope): FiltrDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -355,7 +407,8 @@ abstract class FiltrDatabase : RoomDatabase() {
                     MIGRATION_14_15,
                     MIGRATION_15_16,
                     MIGRATION_16_17,
-                    MIGRATION_17_18
+                    MIGRATION_17_18,
+                    MIGRATION_18_19
                 )
                 .fallbackToDestructiveMigration(true) // Last resort for ancient versions
                 .addCallback(FiltrDatabaseCallback(scope))
@@ -381,6 +434,7 @@ abstract class FiltrDatabase : RoomDatabase() {
                         populateInitialFixedCosts(database.fixedCostDao())
                         populateInitialChecklistTasks(database.checklistDao())
                         populateInitialKitchenInventory(database.kitchenInventoryDao())
+                        populateInitialCafeInventory(database.cafeInventoryDao())
                     }
                 }
             }
@@ -394,6 +448,7 @@ abstract class FiltrDatabase : RoomDatabase() {
                         // Do not re-seed fixed_costs on every open so admin deletions persist
                         populateInitialChecklistTasks(database.checklistDao())
                         populateInitialKitchenInventory(database.kitchenInventoryDao())
+                        populateInitialCafeInventory(database.cafeInventoryDao())
                     }
                 }
             }
@@ -708,6 +763,10 @@ abstract class FiltrDatabase : RoomDatabase() {
         suspend fun populateInitialKitchenInventory(kitchenInventoryDao: KitchenInventoryDao) {
             if (kitchenInventoryDao.getItemCountSync() > 0) return
             kitchenInventoryDao.insertItems(KitchenInventorySeedCatalog.defaultItems())
+        }
+
+        suspend fun populateInitialCafeInventory(cafeInventoryDao: CafeInventoryDao) {
+            ensureCafeInventorySeeded(cafeInventoryDao)
         }
     }
 }

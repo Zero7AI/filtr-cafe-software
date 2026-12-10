@@ -37,6 +37,11 @@ import java.util.Locale
 import com.example.data.entity.AttendanceLogEntity
 import com.example.data.entity.ChecklistCompletionEntity
 import com.example.data.entity.ChecklistTaskEntity
+import com.example.data.entity.CafeInventoryLogEntity
+import com.example.data.entity.CafeInventorySkuEntity
+import com.example.domain.cafeinventory.CafeInventoryMath
+import com.example.domain.cafeinventory.ClosingDraft
+import com.example.domain.cafeinventory.StockInDraft
 import com.example.data.entity.KitchenInventoryEntryEntity
 import com.example.data.entity.KitchenInventoryItemEntity
 import com.example.data.entity.KitchenInventoryShiftEntity
@@ -753,6 +758,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val kitchenEntriesToday: StateFlow<List<KitchenInventoryEntryEntity>> = _activeDateKey
         .flatMapLatest { dateKey -> repository.getKitchenEntriesForDate(dateKey) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val cafeInventorySkus: StateFlow<List<CafeInventorySkuEntity>> =
+        database.cafeInventoryDao().getAllSkus()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val cafeInventoryLogs: StateFlow<List<CafeInventoryLogEntity>> =
+        database.cafeInventoryDao().getAllLogs()
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _kitchenInternalEntries = MutableStateFlow<List<KitchenInternalUsageEntry>>(emptyList())
 
@@ -1594,6 +1607,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         refreshPendingReceiptQueue()
+        viewModelScope.launch(Dispatchers.IO) {
+            FiltrDatabase.ensureCafeInventorySeeded(database.cafeInventoryDao())
+        }
         // Monitor network connectivity in real-time
         val callback = object : android.net.ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: android.net.Network) {
@@ -5576,6 +5592,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .onFailure { err ->
                     _uiState.update { it.copy(snackbarMessage = "Failed to save item: ${err.message}") }
                 }
+        }
+    }
+
+    fun submitCafeStockIn(
+        drafts: Map<String, StockInDraft>,
+        onSubmitted: () -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dao = database.cafeInventoryDao()
+            val current = dao.getAllSkusSync()
+            val nowMs = System.currentTimeMillis()
+            val result = CafeInventoryMath.applyStockIn(current, drafts, nowMs)
+            if (result.logEntries.isEmpty()) {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Enter at least 1 received item to submit Stock In.")
+                }
+                return@launch
+            }
+            dao.upsertSkus(result.updatedSkus)
+            val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
+            val actor = _uiState.value.operatorName.ifBlank { _uiState.value.currentRole }
+            dao.insertLog(
+                CafeInventoryLogEntity(
+                    dateKey = dateKey,
+                    timestamp = nowMs,
+                    eventType = "STOCK_IN",
+                    actorName = actor,
+                    entriesJson = CafeInventoryMath.encodeLogEntries(result.logEntries)
+                )
+            )
+            withContext(Dispatchers.Main) {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Stock In saved (${result.logEntries.size} items updated)!")
+                }
+                onSubmitted()
+            }
+        }
+    }
+
+    fun submitCafeClosingStock(
+        drafts: Map<String, ClosingDraft>,
+        onSubmitted: () -> Unit = {}
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dao = database.cafeInventoryDao()
+            val current = dao.getAllSkusSync()
+            val nowMs = System.currentTimeMillis()
+            val result = CafeInventoryMath.applyClosingStock(current, drafts, nowMs)
+            dao.upsertSkus(result.updatedSkus)
+            val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
+            val actor = _uiState.value.operatorName.ifBlank { _uiState.value.currentRole }
+            dao.insertLog(
+                CafeInventoryLogEntity(
+                    dateKey = dateKey,
+                    timestamp = nowMs,
+                    eventType = "CLOSING",
+                    actorName = actor,
+                    entriesJson = CafeInventoryMath.encodeLogEntries(result.logEntries)
+                )
+            )
+            withContext(Dispatchers.Main) {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Closing Stock submitted & synced to Admin!")
+                }
+                onSubmitted()
+            }
+        }
+    }
+
+    fun updateCafeSkuMinThreshold(skuId: String, newMin: Double) {
+        if (!requireAdmin("Editing min reorder level")) return
+        val safeMin = newMin.coerceAtLeast(0.0)
+        viewModelScope.launch(Dispatchers.IO) {
+            val nowMs = System.currentTimeMillis()
+            database.cafeInventoryDao().updateMinThreshold(skuId, safeMin, nowMs)
+            withContext(Dispatchers.Main) {
+                _uiState.update {
+                    it.copy(snackbarMessage = "Reorder threshold updated")
+                }
+            }
         }
     }
 

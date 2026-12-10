@@ -105,7 +105,6 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.ui.FiltrTab
-import com.example.ui.KitchenInventoryViewRoute
 import com.example.ui.MainViewModel
 import com.example.ui.STAFF_ALLOWED_TABS
 import com.example.ui.components.AccountsUpiDialog
@@ -130,12 +129,12 @@ import com.example.ui.screens.AddInventoryOrderDialog
 import com.example.ui.screens.AddStockDialog
 import com.example.ui.screens.AttendanceScreen
 import com.example.ui.screens.BillingScreen
+import com.example.ui.screens.CafeInventoryScreen
 import com.example.ui.screens.ChecklistScreen
 import com.example.ui.screens.CustomersScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.InventoriesScreen
 import com.example.ui.screens.KdsScreen
-import com.example.ui.screens.KitchenInventoryScreen
 import com.example.ui.screens.InventoryOrderScreen
 import com.example.ui.screens.InventoryUsageScreen
 import com.example.ui.screens.MenuMasterScreen
@@ -1290,143 +1289,21 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                                 FiltrTab.KITCHEN_INVENTORY -> {
-                                    val summary by viewModel.kitchenDashboardSummary.collectAsStateWithLifecycle()
-                                    val route by viewModel.kitchenRoute.collectAsStateWithLifecycle()
-                                    val activeItems by viewModel.kitchenActiveItems.collectAsStateWithLifecycle()
-                                    val allItems by viewModel.kitchenAllItems.collectAsStateWithLifecycle()
-                                    val entriesToday by viewModel.kitchenEntriesToday.collectAsStateWithLifecycle()
-                                    val allShifts by viewModel.kitchenAllShifts.collectAsStateWithLifecycle()
-                                    val allEntries by viewModel.kitchenAllEntries.collectAsStateWithLifecycle()
-                                    val prevClosingShift by viewModel.previousClosingShift.collectAsStateWithLifecycle()
-                                    val prevClosingEntries by viewModel.previousClosingEntries.collectAsStateWithLifecycle()
-                                    val menuItemsList by viewModel.activeMasterMenuItems.collectAsStateWithLifecycle()
-                                    val alertRulesMap by viewModel.kitchenAlertRules.collectAsStateWithLifecycle()
-                                    val v2Balances by viewModel.kitchenV2Balances.collectAsStateWithLifecycle()
-                                    val v2Closings by viewModel.kitchenV2Closings.collectAsStateWithLifecycle()
-                                    val v2StockIns by viewModel.kitchenV2StockIns.collectAsStateWithLifecycle()
-                                    val v2AuditLog by viewModel.kitchenV2AuditLog.collectAsStateWithLifecycle()
+                                    val cafeSkus by viewModel.cafeInventorySkus.collectAsStateWithLifecycle()
+                                    val cafeLogs by viewModel.cafeInventoryLogs.collectAsStateWithLifecycle()
 
-                                    KitchenInventoryScreen(
-                                        isManager = !isStaffMode,
-                                        summary = summary,
-                                        route = route,
-                                        activeItems = activeItems,
-                                        allItems = allItems,
-                                        entriesToday = entriesToday,
-                                        allShifts = allShifts,
-                                        allEntries = allEntries,
-                                        previousClosingShift = prevClosingShift,
-                                        previousClosingEntries = prevClosingEntries,
-                                        onNavigate = { viewModel.navigateKitchenRoute(it) },
-                                        onStartOrResumeShift = { viewModel.startOrResumeKitchenShift(it) },
-                                        onOpenFirstUnchecked = { shiftType, secId ->
-                                            viewModel.openFirstUncheckedKitchenItem(shiftType, secId)
+                                    CafeInventoryScreen(
+                                        isAdmin = !isStaffMode,
+                                        skus = cafeSkus,
+                                        logs = cafeLogs,
+                                        onSubmitStockIn = { drafts, onDone ->
+                                            viewModel.submitCafeStockIn(drafts, onDone)
                                         },
-                                        onSaveItemAndAdvance = { shiftType, item, sealedQty, openedQty, openedRemainingQty, wastageQty, wastageReason, nextItemId, nextSectionId ->
-                                            viewModel.saveKitchenItemAndAdvance(
-                                                shiftType = shiftType,
-                                                item = item,
-                                                sealedQty = sealedQty,
-                                                openedQty = openedQty,
-                                                openedRemainingQty = openedRemainingQty,
-                                                wastageQty = wastageQty,
-                                                wastageReason = wastageReason,
-                                                nextItemId = nextItemId,
-                                                nextSectionId = nextSectionId
-                                            )
+                                        onSubmitClosingStock = { drafts, onDone ->
+                                            viewModel.submitCafeClosingStock(drafts, onDone)
                                         },
-                                        onSubmitShift = { shiftType, notes ->
-                                            viewModel.submitKitchenShift(shiftType, notes)
-                                        },
-                                        onSaveItemConfig = { existingId, name, emoji, sectionId, countingMode, unitLabel, containerLabel, packSize, minThreshold, targetLevel, isActive ->
-                                            viewModel.saveKitchenCatalogItemConfig(
-                                                existingId = existingId,
-                                                name = name,
-                                                iconEmoji = emoji,
-                                                sectionId = sectionId,
-                                                countingMode = countingMode,
-                                                unitLabel = unitLabel,
-                                                containerLabel = containerLabel,
-                                                packSize = packSize,
-                                                minStockThreshold = minThreshold,
-                                                targetStockLevel = targetLevel,
-                                                isActive = isActive
-                                            )
-                                        },
-                                        onRefresh = { viewModel.refreshKitchenInventory() },
-                                        onRecordStockIn = { item, sealedIn, looseIn, rate, supplier ->
-                                            viewModel.recordKitchenStockIn(
-                                                item = item,
-                                                sealedInQty = sealedIn,
-                                                looseInQty = looseIn,
-                                                ratePerPack = rate,
-                                                supplierName = supplier
-                                            )
-                                        },
-                                        menuItems = menuItemsList,
-                                        onLogInternalUsage = { category, sourceType, menuItem, menuQty, kitchenItem, rawQty, note ->
-                                            viewModel.recordKitchenInternalUsage(
-                                                category = category,
-                                                sourceType = sourceType,
-                                                menuItem = menuItem,
-                                                menuQty = menuQty,
-                                                kitchenItem = kitchenItem,
-                                                rawQuantity = rawQty,
-                                                note = note
-                                            )
-                                        },
-                                        onDeleteInternalUsage = { entryId ->
-                                            viewModel.deleteKitchenInternalUsage(entryId)
-                                        },
-                                        alertRules = alertRulesMap,
-                                        onSaveAlertRule = { itemId, minQty, minSealed, supplier, notify, tier ->
-                                            viewModel.saveKitchenAlertRule(
-                                                itemId = itemId,
-                                                alertThresholdQty = minQty,
-                                                alertMinSealedPacks = minSealed,
-                                                supplierName = supplier,
-                                                notifyEnabled = notify,
-                                                priorityTier = tier
-                                            )
-                                        },
-                                        v2Balances = v2Balances,
-                                        v2Closings = v2Closings,
-                                        v2StockIns = v2StockIns,
-                                        v2AuditLog = v2AuditLog,
-                                        onRecordStockInBatchV2 = { itemsList, supplier, idemKey ->
-                                            viewModel.recordKitchenStockInBatchV2(
-                                                items = itemsList,
-                                                supplierName = supplier,
-                                                idempotencyKey = idemKey
-                                            )
-                                        },
-                                        onRecordStockInV2 = { item, sealedRec, unsealedRec, weightRec, inputUnit, supplier, idemKey ->
-                                            viewModel.recordKitchenStockInV2(
-                                                item = item,
-                                                sealedReceived = sealedRec,
-                                                unsealedReceived = unsealedRec,
-                                                weightReceived = weightRec,
-                                                inputUnit = inputUnit,
-                                                supplierName = supplier,
-                                                idempotencyKey = idemKey
-                                            )
-                                        },
-                                        onSubmitDailyClosingV2 = { submissions, status, idemKey ->
-                                            viewModel.submitKitchenDailyClosingV2(
-                                                submissions = submissions,
-                                                status = status,
-                                                idempotencyKey = idemKey
-                                            )
-                                        },
-                                        onRecordAdminCorrectionV2 = { item, sealedQty, hasUnsealed, weightQty, reason, idemKey ->
-                                            viewModel.recordAdminStockCorrectionV2(
-                                                item = item,
-                                                sealedQty = sealedQty,
-                                                hasUnsealed = hasUnsealed,
-                                                weightQty = weightQty,
-                                                reason = reason,
-                                                idempotencyKey = idemKey
-                                            )
+                                        onUpdateMinThreshold = { skuId, newMin ->
+                                            viewModel.updateCafeSkuMinThreshold(skuId, newMin)
                                         }
                                     )
                                 }

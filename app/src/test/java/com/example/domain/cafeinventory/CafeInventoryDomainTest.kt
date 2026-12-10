@@ -1,0 +1,134 @@
+package com.example.domain.cafeinventory
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class CafeInventoryDomainTest {
+
+    @Test
+    fun catalog_hasExact41UniqueSkus_with34KitchenAnd7Packaging() {
+        val skus = CafeInventoryCatalog.defaultSkus(nowMs = 1000L)
+        assertEquals(41, skus.size)
+        assertEquals(41, skus.map { it.id }.distinct().size)
+        assertEquals(34, skus.count { it.section == "KITCHEN" })
+        assertEquals(7, skus.count { it.section == "PACKAGING" })
+
+        val byId = skus.associateBy { it.id }
+        assertEquals("DUAL_MILK", byId.getValue("milk").type)
+        assertEquals(4.0, byId.getValue("milk").minThreshold, 0.001)
+        assertEquals("GRAMS", byId.getValue("paneer").type)
+        assertEquals(500.0, byId.getValue("paneer").minThreshold, 0.001)
+        assertEquals("HYBRID", byId.getValue("green_chutney").type)
+        assertEquals("olives_jalapeno", byId.getValue("olives").pairGroup)
+        assertEquals("olives_jalapeno", byId.getValue("jalapeno").pairGroup)
+        assertEquals("dressings", byId.getValue("thousand_island").pairGroup)
+        assertEquals("dressings", byId.getValue("cheese_dip").pairGroup)
+        assertEquals("veg_pair", byId.getValue("onion").pairGroup)
+        assertEquals("veg_pair", byId.getValue("cucumber").pairGroup)
+        assertEquals(3, skus.count { it.pairGroup == "spice_trio" })
+        assertEquals("straws", byId.getValue("straw_6mm").pairGroup)
+        assertEquals("straws", byId.getValue("straw_8mm").pairGroup)
+    }
+
+    @Test
+    fun isLow_evaluatesAllSkuTypesCorrectly() {
+        val skus = CafeInventoryCatalog.defaultSkus(nowMs = 1000L).associateBy { it.id }
+
+        val milkLow = skus.getValue("milk").copy(sealed = 4)
+        val milkOk = skus.getValue("milk").copy(sealed = 5)
+        assertTrue(CafeInventoryMath.isLow(milkLow))
+        assertFalse(CafeInventoryMath.isLow(milkOk))
+
+        val paneerLow = skus.getValue("paneer").copy(grams = 500)
+        val paneerOk = skus.getValue("paneer").copy(grams = 501)
+        assertTrue(CafeInventoryMath.isLow(paneerLow))
+        assertFalse(CafeInventoryMath.isLow(paneerOk))
+
+        val breadLow = skus.getValue("bread").copy(status = "NOT_SUFFICIENT")
+        val breadOk = skus.getValue("bread").copy(status = "SUFFICIENT")
+        assertTrue(CafeInventoryMath.isLow(breadLow))
+        assertFalse(CafeInventoryMath.isLow(breadOk))
+
+        val chutneyLowByStatus = skus.getValue("green_chutney").copy(status = "NOT_SUFFICIENT", sealed = 5)
+        val chutneyLowByCount = skus.getValue("green_chutney").copy(status = "SUFFICIENT", sealed = 1)
+        val chutneyOk = skus.getValue("green_chutney").copy(status = "SUFFICIENT", sealed = 2)
+        assertTrue(CafeInventoryMath.isLow(chutneyLowByStatus))
+        assertTrue(CafeInventoryMath.isLow(chutneyLowByCount))
+        assertFalse(CafeInventoryMath.isLow(chutneyOk))
+    }
+
+    @Test
+    fun connectedMath_stockInThenClosing_computesExpectedAndUsedAccurately() {
+        val initial = CafeInventoryCatalog.defaultSkus(nowMs = 1000L).map { s ->
+            when (s.id) {
+                "coffee_packet" -> s.copy(sealed = 6, openingSealed = 6)
+                "paneer" -> s.copy(grams = 200, openingGrams = 200)
+                "bread" -> s.copy(status = "NOT_SUFFICIENT")
+                else -> s
+            }
+        }
+
+        // Stock In: +60 Coffee Packet, +1000g Paneer, Restocked Bread, blank Milk ignored
+        val stockInResult = CafeInventoryMath.applyStockIn(
+            skus = initial,
+            drafts = mapOf(
+                "coffee_packet" to StockInDraft(addSealed = 60),
+                "paneer" to StockInDraft(addGrams = 1000),
+                "bread" to StockInDraft(restocked = true),
+                "milk" to StockInDraft()
+            ),
+            nowMs = 2000L
+        )
+        assertEquals(3, stockInResult.logEntries.size)
+        val afterSi = stockInResult.updatedSkus.associateBy { it.id }
+        assertEquals(66, afterSi.getValue("coffee_packet").sealed)
+        assertEquals(1200, afterSi.getValue("paneer").grams)
+        assertEquals("SUFFICIENT", afterSi.getValue("bread").status)
+
+        // Closing Stock: Coffee Packet 44 remaining -> Used = 22
+        val closingResult = CafeInventoryMath.applyClosingStock(
+            skus = stockInResult.updatedSkus,
+            drafts = mapOf(
+                "coffee_packet" to ClosingDraft(sealed = 44, checked = true),
+                "paneer" to ClosingDraft(grams = 850, checked = true)
+            ),
+            nowMs = 3000L
+        )
+        val afterClose = closingResult.updatedSkus.associateBy { it.id }
+        assertEquals(44, afterClose.getValue("coffee_packet").sealed)
+        assertEquals(22.0, afterClose.getValue("coffee_packet").usedToday, 0.001)
+        assertEquals(850, afterClose.getValue("paneer").grams)
+        assertEquals(350.0, afterClose.getValue("paneer").usedToday, 0.001)
+        assertEquals(0, afterClose.getValue("coffee_packet").stockInTodaySealed)
+        assertEquals(44, afterClose.getValue("coffee_packet").openingSealed)
+
+        val coffeeLog = closingResult.logEntries.first { it.skuId == "coffee_packet" }
+        assertTrue(coffeeLog.detail.contains("Opening 6 + Stock In 60 − Closing 44 = Used 22"))
+    }
+
+    @Test
+    fun whatsappOrderList_andLogJsonRoundTrip_formatCorrectly() {
+        val skus = CafeInventoryCatalog.defaultSkus(nowMs = 1000L).map { s ->
+            when (s.id) {
+                "milk" -> s.copy(sealed = 3)
+                "bread" -> s.copy(status = "NOT_SUFFICIENT")
+                else -> s.copy(sealed = 99, grams = 9999, status = "SUFFICIENT")
+            }
+        }
+        val text = CafeInventoryMath.formatWhatsAppOrderList(skus)
+        assertTrue(text.startsWith("*FILTR COFFEE — ORDER LIST*"))
+        assertTrue(text.contains("• Milk: 3 pkts left (Min 4)"))
+        assertTrue(text.contains("• Bread: Restock needed"))
+
+        val entries = listOf(CafeLogEntryItem("milk", "Milk", "Stock In: 3 + 5 = 8 pkts"))
+        val decoded = CafeInventoryMath.decodeLogEntries(CafeInventoryMath.encodeLogEntries(entries))
+        assertEquals(entries, decoded)
+    }
+}
