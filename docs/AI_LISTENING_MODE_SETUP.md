@@ -1,23 +1,19 @@
 # FILTR AI Listening Mode — Google Drive Upload Setup
 
-This guide connects the Android app's **7-Tap AI Listening Mode** to your Google Drive folder (`FILTR_AI_Listening_Recordings`, ID: `1GS7YiL3xt18Q1DCN3WmheKwKf-6NrtDB`) via a lightweight Google Apps Script resumable upload bridge.
+The Android app's **AI Listening Mode** (Top-Bar Mic or 7-Tap Mic) and the Web Admin Portal's **AI Feedback** recorder are pre-configured to upload recordings directly to `admin@zero7.space`'s Google Drive folder hierarchy:
 
-## 1. Deploy the Apps Script Web App
-1. Open [script.google.com](https://script.google.com) signed in as **`admin@zero7.space`** and create a **New Project** (e.g., `FILTR AI Listening Upload Bridge`).
-2. Paste the contents of [`apps_script_ai_listening_upload.gs`](./apps_script_ai_listening_upload.gs) into `Code.gs` and save.
-3. Click **Deploy -> New deployment -> Web app**:
-   - **Execute as**: `Me (admin@zero7.space)`
-   - **Who has access**: `Anyone`
-   - Authorize the Drive permission prompt when asked, then copy the generated **Web app URL** (`https://script.google.com/macros/s/.../exec`).
+- **Google Drive Path:** `My Drive / FILTR_COFFEE / application / FILTR_AI_Listening_Recordings`
+  - `FILTR_COFFEE` ID: `1Vnnfb53iC4OKh2p7TVX4YXeZ8ow7A67w`
+  - `application` ID: `19ya48U574goehDsk6DKA7MAf9DAQNg1e`
+  - `FILTR_AI_Listening_Recordings` (Inbox) ID: `1GS7YiL3xt18Q1DCN3WmheKwKf-6NrtDB`
+  - `processed` ID: `10G1LeJLV1NXA4nkAUNjqGcwe6q4NRCxz`
+- **Default Deployed Web App URL:**
+  `https://script.google.com/macros/s/AKfycbxXjg6POvBPOO4wyN3t-o_V79B4tvWhgKlZTUQjI81oHakLjFEc-IFck6h5GCRs_ZPiEg/exec`
 
-## 2. Configure the Android App
-Set the Web App URL in **either** place:
-- **In-App Settings (Recommended for existing installs):** Open **Settings -> Sync & Database Settings -> AI Listening Drive Upload URL**, paste the Web App URL, and tap **Save**.
-- **Build-Time `.env`:** Add `AI_LISTENING_UPLOAD_URL=https://script.google.com/macros/s/.../exec` to `.env` before building the APK.
+## Overriding the URL (Optional)
+- **Android:** **Settings → Sync & Database Settings → AI Listening Drive Upload URL** (defaults automatically to the deployed Web App URL above).
+- **Web Admin Portal:** Click the gear icon next to **AI Feedback** in the top bar (or set `NEXT_PUBLIC_AI_LISTENING_UPLOAD_URL`).
 
-## 3. Using AI Listening Mode on the POS
-1. Switch to **Admin** mode and go to the **New Order (Billing)** tab.
-2. **Tap the floating Mic button 7 times rapidly** to enter AI Listening Mode and grant the screen-capture permission.
-3. Navigate anywhere in the app while speaking your update requests — every tap and drag renders a disappearing red/orange marker in the recording.
-4. Tap the **same bottom-right floating Stop button** to finish. The MP4 is saved locally first and uploaded in 2 MB chunks directly to `FILTR_AI_Listening_Recordings` in Google Drive (and retained locally for retry if offline).
-5. Processed recordings are moved automatically into `FILTR_AI_Listening_Recordings/processed` (`10G1LeJLV1NXA4nkAUNjqGcwe6q4NRCxz`).
+## Using AI Listening Mode
+1. **Android:** Tap the **Mic** icon in the top bar (or tap the floating Mic button **7 times** on New Order), grant screen capture, navigate & speak, then tap **Stop**. Any pending recordings can also be retried from **Settings → Retry Pending Uploads**.
+2. **Web / Laptop:** Click **AI Feedback** in the top bar (or use the **Mobile App View** page in the left sidebar), navigate & speak, then click **Stop & Save**.

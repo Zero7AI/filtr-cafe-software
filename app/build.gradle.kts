@@ -17,8 +17,8 @@ android {
     applicationId = "filtr.coffee"
     minSdk = 24
     targetSdk = 36
-    versionCode = 43
-    versionName = "2.6.13"
+    versionCode = 44
+    versionName = "2.6.14"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

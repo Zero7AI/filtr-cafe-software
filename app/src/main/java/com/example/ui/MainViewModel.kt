@@ -409,7 +409,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ?.takeIf { it.isNotBlank() }
                 ?: com.example.BuildConfig.AI_LISTENING_UPLOAD_URL
                     .takeIf { it.startsWith("http", ignoreCase = true) }
-                    .orEmpty(),
+                ?: com.example.feedback.AiListeningDriveUploader.DEFAULT_UPLOAD_WEBHOOK_URL,
             googleSheetsUrl = prefs.getString("google_sheets_url", "") ?: "",
             priceAlertThresholdPct = (prefs.getString("price_alert_threshold_pct", "5.0") ?: "5.0").toDoubleOrNull() ?: 5.0,
             receiptStoryTitle = prefs.getString("receipt_story_title", "Testing of Hazelnut Iced Coffee") ?: "Testing of Hazelnut Iced Coffee",

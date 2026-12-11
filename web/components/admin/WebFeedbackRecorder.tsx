@@ -15,6 +15,8 @@ import {
 import { useToast } from './ToastContext';
 
 const STORAGE_KEY = 'filtr_ai_listening_upload_url';
+const DEFAULT_UPLOAD_URL =
+  'https://script.google.com/macros/s/AKfycbxXjg6POvBPOO4wyN3t-o_V79B4tvWhgKlZTUQjI81oHakLjFEc-IFck6h5GCRs_ZPiEg/exec';
 const CHUNK_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB resumable chunks
 const TOGGLE_EVENT = 'filtr:toggle-ai-feedback';
 
@@ -187,11 +189,12 @@ export function WebFeedbackRecorder() {
       const saved =
         localStorage.getItem(STORAGE_KEY) ||
         process.env.NEXT_PUBLIC_AI_LISTENING_UPLOAD_URL ||
-        '';
+        DEFAULT_UPLOAD_URL;
       setUploadUrl(saved);
       setDraftUrl(saved);
     } catch {
-      const envUrl = process.env.NEXT_PUBLIC_AI_LISTENING_UPLOAD_URL || '';
+      const envUrl =
+        process.env.NEXT_PUBLIC_AI_LISTENING_UPLOAD_URL || DEFAULT_UPLOAD_URL;
       setUploadUrl(envUrl);
       setDraftUrl(envUrl);
     }
@@ -234,7 +237,9 @@ export function WebFeedbackRecorder() {
         // ignore storage access errors
       }
       if (!targetUrl) {
-        targetUrl = (process.env.NEXT_PUBLIC_AI_LISTENING_UPLOAD_URL || '').trim();
+        targetUrl = (
+          process.env.NEXT_PUBLIC_AI_LISTENING_UPLOAD_URL || DEFAULT_UPLOAD_URL
+        ).trim();
       }
 
       if (!targetUrl) {

@@ -204,7 +204,7 @@ class MainActivity : ComponentActivity() {
                 ) { result ->
                     if (result.resultCode == Activity.RESULT_OK && result.data != null) {
                         val effectiveUploadUrl = uiState.aiListeningUploadWebhookUrl
-                            .ifBlank { uiState.googleSheetsWebhookUrl }
+                            .ifBlank { AiListeningDriveUploader.DEFAULT_UPLOAD_WEBHOOK_URL }
                         val serviceIntent = Intent(context, AiListeningRecorderService::class.java).apply {
                             action = AiListeningRecorderService.ACTION_START
                             putExtra(AiListeningRecorderService.EXTRA_RESULT_CODE, result.resultCode)
@@ -1517,7 +1517,7 @@ class MainActivity : ComponentActivity() {
                                     onSaveAiListeningWebhookUrl = { viewModel.saveAiListeningUploadWebhookUrl(it) },
                                     onRetryAiListeningUploads = {
                                         val effectiveUrl = uiState.aiListeningUploadWebhookUrl
-                                            .ifBlank { uiState.googleSheetsWebhookUrl }
+                                            .ifBlank { AiListeningDriveUploader.DEFAULT_UPLOAD_WEBHOOK_URL }
                                         scope.launch(Dispatchers.IO) {
                                             AiListeningDriveUploader.uploadPendingRecordings(
                                                 context = context.applicationContext,

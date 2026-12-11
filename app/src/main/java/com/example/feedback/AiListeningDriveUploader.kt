@@ -40,6 +40,8 @@ fun computeChunkRanges(
  */
 object AiListeningDriveUploader {
     private const val TAG = "AiListeningUploader"
+    const val DEFAULT_UPLOAD_WEBHOOK_URL =
+        "https://script.google.com/macros/s/AKfycbxXjg6POvBPOO4wyN3t-o_V79B4tvWhgKlZTUQjI81oHakLjFEc-IFck6h5GCRs_ZPiEg/exec"
     const val PENDING_DIR_NAME = "ai_listening_pending"
     private const val CHUNK_SIZE_BYTES = 2L * 1024L * 1024L
     private const val MAX_CHUNK_RETRIES = 2
