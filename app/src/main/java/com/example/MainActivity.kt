@@ -910,6 +910,26 @@ class MainActivity : ComponentActivity() {
                                 isSupabaseConnected = uiState.isSupabaseConnected,
                                 isNetworkAvailable = uiState.isNetworkAvailable,
                                 isStaffMode = isStaffMode,
+                                isAiListeningRecording = isAiListeningRecording,
+                                onToggleAiListeningMode = {
+                                    if (isAiListeningRecording) {
+                                        val stopIntent = Intent(context, AiListeningRecorderService::class.java).apply {
+                                            action = AiListeningRecorderService.ACTION_STOP
+                                        }
+                                        context.startService(stopIntent)
+                                    } else if (!isAiListeningUploading) {
+                                        val hasMic = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECORD_AUDIO
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (!hasMic) {
+                                            permissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                        } else {
+                                            val pm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                            mediaProjectionLauncher.launch(pm.createScreenCaptureIntent())
+                                        }
+                                    }
+                                },
                                 onSelectTab = { viewModel.selectTab(it) },
                                 onOpenSettings = { viewModel.openSettingsDialog() },
                                 onOpenDrawer = { scope.launch { drawerState.open() } }

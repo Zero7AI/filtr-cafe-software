@@ -45,16 +45,20 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Stop
 import com.example.ui.FiltrTab
 
 @Composable
 fun FiltrTopBar(
     currentTab: FiltrTab = FiltrTab.BILLING,
-    hasSheetsWebhook: Boolean,
+    @Suppress("UNUSED_PARAMETER") hasSheetsWebhook: Boolean = false,
     isFirestoreConnected: Boolean = false,
     isSupabaseConnected: Boolean = false,
     isNetworkAvailable: Boolean = true,
     isStaffMode: Boolean = true,
+    isAiListeningRecording: Boolean = false,
+    onToggleAiListeningMode: (() -> Unit)? = null,
     onSelectTab: (FiltrTab) -> Unit = {},
     onOpenSettings: (() -> Unit)? = null,
     onOpenDrawer: (() -> Unit)? = null
@@ -164,69 +168,27 @@ fun FiltrTopBar(
                     }
                 }
 
-                // Cloud DB Status Indicator
+                // Cloud DB Status Indicator (icon-only pill: green tick when connected, red cross when offline)
                 val cloudConnected = isSupabaseConnected || isFirestoreConnected
-                val cloudLabel = if (isSupabaseConnected) "Supabase" else if (isFirestoreConnected) "Firebase" else "Local"
-                val cloudColor = if (isSupabaseConnected) Color(0xFF10B981) else if (isFirestoreConnected) Color(0xFF1565C0) else Color(0xFF9E9E9E)
+                val cloudColor = if (cloudConnected) Color(0xFF10B981) else Color(0xFFDC2626)
                 Surface(
                     color = cloudColor,
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .padding(horizontal = 2.dp)
+                        .testTag("cloud_status_pill")
                         .then(
                             if (onOpenSettings != null && !isStaffMode) Modifier.clickable { onOpenSettings() } else Modifier
                         )
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = if (cloudConnected) Icons.Default.CloudDone else Icons.Default.CloudOff,
-                            contentDescription = "Cloud Status",
-                            tint = Color.White,
-                            modifier = Modifier.size(11.dp)
-                        )
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text(
-                            text = cloudLabel,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-
-                // Google Sheets Status Indicator
-                Surface(
-                    color = if (hasSheetsWebhook) Color(0xFF15803D) else Color(0xFFB91C1C),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .padding(horizontal = 2.dp)
-                        .then(
-                            if (onOpenSettings != null && !isStaffMode) Modifier.clickable { onOpenSettings() } else Modifier
-                        )
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = if (hasSheetsWebhook) Icons.Default.CloudDone else Icons.Default.CloudOff,
-                            contentDescription = "Sheets Status",
-                            tint = Color.White,
-                            modifier = Modifier.size(11.dp)
-                        )
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text(
-                            text = if (hasSheetsWebhook) "Sheets" else "Offline",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                    Icon(
+                        imageVector = if (cloudConnected) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                        contentDescription = if (cloudConnected) "Cloud Connected" else "Cloud Offline",
+                        tint = Color.White,
+                        modifier = Modifier
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
+                            .size(14.dp)
+                    )
                 }
 
                 // Network connectivity indicator
@@ -255,6 +217,19 @@ fun FiltrTopBar(
                                 fontWeight = FontWeight.Bold
                             )
                         }
+                    }
+                }
+
+                if (!isStaffMode && onToggleAiListeningMode != null) {
+                    IconButton(
+                        onClick = onToggleAiListeningMode,
+                        modifier = Modifier.testTag("top_bar_ai_listening_mic")
+                    ) {
+                        Icon(
+                            imageVector = if (isAiListeningRecording) Icons.Default.Stop else Icons.Default.Mic,
+                            contentDescription = if (isAiListeningRecording) "Stop AI Listening Mode" else "Start AI Listening Mode",
+                            tint = if (isAiListeningRecording) Color(0xFFEF4444) else Color.White
+                        )
                     }
                 }
 

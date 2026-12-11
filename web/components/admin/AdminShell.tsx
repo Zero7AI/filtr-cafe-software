@@ -40,8 +40,10 @@ import {
   Eye,
   EyeOff,
   ShieldCheck,
+  Smartphone,
 } from 'lucide-react';
 import { ToastProvider } from './ToastContext';
+import { WebFeedbackRecorder } from './WebFeedbackRecorder';
 
 interface AdminContextValue {
   theme: 'dark' | 'light';
@@ -115,6 +117,12 @@ const NAV_GROUPS: NavGroup[] = [
         label: 'Live KDS Queue',
         subtitle: 'Real-time barista claims & FIFO drink queue',
         icon: Flame,
+      },
+      {
+        href: '/mobile-preview',
+        label: 'Mobile App View',
+        subtitle: 'Interactive 390px Android POS simulator for laptop walkthroughs & feedback',
+        icon: Smartphone,
       },
     ],
   },
@@ -615,6 +623,8 @@ export default function AdminShell({ children }: { children: React.ReactNode }) 
               </div>
 
               <div className="flex items-center gap-2">
+                <WebFeedbackRecorder />
+
                 <Tooltip delay={300}>
                   <Tooltip.Trigger>
                     <Button
