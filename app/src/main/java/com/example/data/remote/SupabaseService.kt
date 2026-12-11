@@ -1751,6 +1751,22 @@ class SupabaseService private constructor() {
         saveSyncMetadata("kds_claims_active", json)
     }
 
+    suspend fun fetchCafeInventorySkus(): String? = withContext(Dispatchers.IO) {
+        fetchSyncMetadata("cafe_inventory_skus_v1")
+    }
+
+    suspend fun saveCafeInventorySkus(json: String): Result<String> = withContext(Dispatchers.IO) {
+        saveSyncMetadata("cafe_inventory_skus_v1", json)
+    }
+
+    suspend fun fetchCafeInventoryLogs(): String? = withContext(Dispatchers.IO) {
+        fetchSyncMetadata("cafe_inventory_logs_v1")
+    }
+
+    suspend fun saveCafeInventoryLogs(json: String): Result<String> = withContext(Dispatchers.IO) {
+        saveSyncMetadata("cafe_inventory_logs_v1", json)
+    }
+
     // ==================== DEEPGRAM REMOTE CONFIG ====================
 
     data class DeepgramConfig(

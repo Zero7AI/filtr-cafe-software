@@ -1038,9 +1038,14 @@ fun OrderCard(
                                             fontWeight = if (isUnitMade || isUnitMaking) FontWeight.Bold else FontWeight.Medium,
                                             color = if (isUnitMade) Color(0xFF15803D) else Color(0xFF09090B)
                                         )
-                                        if (baristaAttribution.isNotBlank()) {
+                                        if (baristaAttribution.isNotBlank() || isUnitMaking) {
                                             Text(
-                                                text = if (isUnitMade) "Made by $baristaAttribution ✓" else "Making: $baristaAttribution",
+                                                text = when {
+                                                    isUnitMade && baristaAttribution.isNotBlank() -> "Delivered by $baristaAttribution ✓"
+                                                    isUnitMade -> "Delivered ✓"
+                                                    isUnitMaking && baristaAttribution.isNotBlank() -> "Making • $baristaAttribution"
+                                                    else -> "Making"
+                                                },
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = claimColor
@@ -1067,8 +1072,8 @@ fun OrderCard(
                                 ) {
                                     Text(
                                         text = when {
-                                            isUnitMade -> "Completed ✓"
-                                            isUnitMaking -> "Making • Finish"
+                                            isUnitMade -> "Delivered ✓"
+                                            isUnitMaking -> "Making"
                                             else -> "Mark Made"
                                         },
                                         fontSize = 11.sp,
@@ -1083,19 +1088,12 @@ fun OrderCard(
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-            // Status Badges Row (Directly Clickable Cards)
+            // Status Badges Row (Paid & Sync status)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                StatusBadge(
-                    text = if (order.isMade) "Coffee Ready" else "Making",
-                    isPositive = order.isMade,
-                    icon = Icons.Default.Coffee,
-                    onClick = onToggleMade,
-                    modifier = Modifier.weight(1f).testTag("badge_made_${order.orderId}")
-                )
                 StatusBadge(
                     text = if (order.isPaid) "Paid (${order.paymentMode.ifBlank { "CASH" }})" else "Unpaid",
                     isPositive = order.isPaid,
@@ -1103,13 +1101,6 @@ fun OrderCard(
                     icon = Icons.Default.Payment,
                     onClick = onOpenPaymentDialog,
                     modifier = Modifier.weight(1f).testTag("badge_paid_${order.orderId}")
-                )
-                StatusBadge(
-                    text = if (order.isDelivered) "Delivered" else "Preparing",
-                    isPositive = order.isDelivered,
-                    icon = Icons.Default.DoneAll,
-                    onClick = onToggleDelivered,
-                    modifier = Modifier.weight(1f).testTag("badge_delivered_${order.orderId}")
                 )
                 StatusBadge(
                     text = when (order.syncStatus) {

@@ -139,7 +139,6 @@ enum class FiltrTab {
     CUSTOMERS,
     RECEIPT_DESIGN,
     PROFIT_LOSS,
-    VOICE_ORDER,
     CHECKLIST,
     KITCHEN_INVENTORY,
     ATTENDANCE
@@ -305,7 +304,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         database.menuDao(), database.orderDao(), database.upiAccountDao(),
         database.inventoryDao(), database.customerDao(), database.fixedCostDao(),
         database.checklistDao(), database.kitchenInventoryDao(), database.attendanceDao(),
-        database.kdsClaimDao()
+        database.kdsClaimDao(), database.cafeInventoryDao()
     )
 
     private val prefs = application.getSharedPreferences("filtr_prefs", Context.MODE_PRIVATE)
@@ -1354,16 +1353,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _selectedCheckInStaffName = MutableStateFlow("")
     val selectedCheckInStaffName: StateFlow<String> = combine(
         _selectedCheckInStaffName,
-        _uiState.map { it.linkedMemberName.ifBlank { it.operatorName }.trim().ifBlank { "Staff" } }.distinctUntilChanged(),
+        _uiState.map {
+            (it.currentRole == "ADMIN") to it.linkedMemberName.ifBlank { it.operatorName }.trim().ifBlank { "Staff" }
+        }.distinctUntilChanged(),
         availableAttendanceStaffNames
-    ) { selected, operatorName, available ->
-        val cleanSelected = selected.trim()
-        if (cleanSelected.isNotBlank()) {
-            available.firstOrNull { it.equals(cleanSelected, ignoreCase = true) } ?: cleanSelected
+    ) { selected, (isAdmin, operatorName), available ->
+        if (!isAdmin) {
+            available.firstOrNull { it.equals(operatorName, ignoreCase = true) } ?: operatorName
         } else {
-            available.firstOrNull { it.equals(operatorName, ignoreCase = true) }
-                ?: available.firstOrNull()
-                ?: operatorName
+            val cleanSelected = selected.trim()
+            if (cleanSelected.isNotBlank()) {
+                available.firstOrNull { it.equals(cleanSelected, ignoreCase = true) } ?: cleanSelected
+            } else {
+                available.firstOrNull { it.equals(operatorName, ignoreCase = true) }
+                    ?: available.firstOrNull()
+                    ?: operatorName
+            }
         }
     }.stateIn(
         viewModelScope,
@@ -1711,6 +1716,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     repository.reconcileStaffRosterFromCloud()
                     reconcileStaffProfilesFromCloud()
                     repository.reconcileKdsClaimsFromCloud()
+                    repository.reconcileCafeInventoryFromCloud()
                 } else {
                     Log.w("MainViewModel", "Supabase init failed — falling back to Firestore")
                     initFirestoreFallback()
@@ -1768,6 +1774,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     repository.reconcileStaffRosterFromCloud()
                     repository.reconcileKdsClaimsFromCloud()
+                    repository.reconcileCafeInventoryFromCloud()
                 } catch (e: Exception) {
                     Log.w("MainViewModel", "Periodic checklist reconcile failed: ${e.message}")
                 }
@@ -5622,6 +5629,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     entriesJson = CafeInventoryMath.encodeLogEntries(result.logEntries)
                 )
             )
+            repository.syncCafeInventoryToCloud()
             withContext(Dispatchers.Main) {
                 _uiState.update {
                     it.copy(snackbarMessage = "Stock In saved (${result.logEntries.size} items updated)!")
@@ -5652,6 +5660,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     entriesJson = CafeInventoryMath.encodeLogEntries(result.logEntries)
                 )
             )
+            repository.syncCafeInventoryToCloud()
             withContext(Dispatchers.Main) {
                 _uiState.update {
                     it.copy(snackbarMessage = "Closing Stock submitted & synced to Admin!")
@@ -5667,10 +5676,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val nowMs = System.currentTimeMillis()
             database.cafeInventoryDao().updateMinThreshold(skuId, safeMin, nowMs)
+            repository.syncCafeInventoryToCloud()
             withContext(Dispatchers.Main) {
                 _uiState.update {
                     it.copy(snackbarMessage = "Reorder threshold updated")
                 }
+            }
+        }
+    }
+
+    fun refreshCafeInventory() {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.reconcileCafeInventoryFromCloud()
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(snackbarMessage = "Inventory synced from cloud") }
             }
         }
     }
@@ -5680,6 +5699,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val key = _activeDateKey.value
         _kitchenInternalEntries.value = loadInternalEntriesFromPrefs(key)
         viewModelScope.launch(Dispatchers.IO) {
+            repository.reconcileCafeInventoryFromCloud()
             repository.reconcileKitchenInventoryFromCloud(key)
             reconcileKitchenAlertRulesFromCloud()
             refreshPreviousClosingReferenceInternal(key)
@@ -6268,18 +6288,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun resolveActiveCheckInStaffName(): String {
-        val explicit = _selectedCheckInStaffName.value.trim()
         val available = availableAttendanceStaffNames.value
-        if (explicit.isNotBlank()) {
-            return available.firstOrNull { it.equals(explicit, ignoreCase = true) } ?: explicit
-        }
         val operator = _uiState.value.linkedMemberName.ifBlank { _uiState.value.operatorName }
             .trim()
             .ifBlank { "Staff" }
+        if (_uiState.value.currentRole != "ADMIN") {
+            return available.firstOrNull { it.equals(operator, ignoreCase = true) } ?: operator
+        }
+        val explicit = _selectedCheckInStaffName.value.trim()
+        if (explicit.isNotBlank()) {
+            return available.firstOrNull { it.equals(explicit, ignoreCase = true) } ?: explicit
+        }
         return available.firstOrNull { it.equals(operator, ignoreCase = true) } ?: operator
     }
 
     fun selectCheckInStaff(staffName: String) {
+        if (_uiState.value.currentRole != "ADMIN") return
         _selectedCheckInStaffName.value = staffName.trim()
     }
 

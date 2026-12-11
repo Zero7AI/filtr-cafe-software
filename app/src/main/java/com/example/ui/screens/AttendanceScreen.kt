@@ -842,66 +842,7 @@ private fun CheckInOutCard(
                 }
             }
 
-            if (availableStaffNames.size > 1 || staffRosterEmpty) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = if (staffRosterEmpty) {
-                            "Checking in as (add full team in Manager View → Roster & GPS):"
-                        } else {
-                            "Checking in as:"
-                        },
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = AttendanceMuted
-                    )
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(availableStaffNames) { staffName ->
-                            val isSelected = staffName.equals(selectedCheckInStaffName, ignoreCase = true)
-                            val isOnDuty = AttendanceCalculator.normalizeStaffKey(staffName) in onDutyStaffKeys
-                            FilterChip(
-                                selected = isSelected,
-                                onClick = { onSelectCheckInStaff(staffName) },
-                                label = {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                    ) {
-                                        if (isOnDuty) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(7.dp)
-                                                    .clip(CircleShape)
-                                                    .background(if (isSelected) Color(0xFF86EFAC) else AttendanceGreen)
-                                            )
-                                        }
-                                        Text(
-                                            text = staffName,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1
-                                        )
-                                    }
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = AttendanceInk,
-                                    selectedLabelColor = Color.White,
-                                    containerColor = AttendanceNeutralBg,
-                                    labelColor = AttendanceInk
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
-                                    selected = isSelected,
-                                    borderColor = AttendanceBorder,
-                                    selectedBorderColor = AttendanceInk
-                                ),
-                                modifier = Modifier.height(36.dp)
-                            )
-                        }
-                    }
-                }
-            }
+            // Staff mode is strictly locked to the logged-in staff member; no other-staff switcher.
 
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (isClockedInOpen) {

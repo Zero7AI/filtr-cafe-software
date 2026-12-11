@@ -356,8 +356,9 @@ class DatabaseMigrationAndUiCrashTest {
             }
         }
 
-        // Staff View renders Check-Out cleanly
+        // Staff View renders Check-Out cleanly and hides other staff members' attendance/check-in chips
         composeTestRule.onNodeWithText("CHECK OUT (END SHIFT)").assertExists()
+        composeTestRule.onNodeWithText("Asha").assertDoesNotExist()
 
         // Admin Mode opens Staff Directory directly (no My Attendance or Check-In/Out clutter)
         composeTestRule.runOnUiThread { managerMode = true }
@@ -542,8 +543,8 @@ class DatabaseMigrationAndUiCrashTest {
             }
         }
 
-        composeTestRule.onNodeWithText("Made by Somesh ✓").assertExists()
-        composeTestRule.onNodeWithText("Making: Kanha").assertExists()
+        composeTestRule.onNodeWithText("Delivered by Somesh ✓").assertExists()
+        composeTestRule.onNodeWithText("Making • Kanha").assertExists()
     }
 
     @Test

@@ -142,7 +142,7 @@ fun KdsScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "1st tap Make • 2nd tap Done • Hold Unclaim",
+                        text = "1st tap Making • 2nd tap Delivered • Hold Unclaim",
                         fontSize = 11.sp,
                         color = Color.White.copy(alpha = 0.7f),
                         maxLines = 1,

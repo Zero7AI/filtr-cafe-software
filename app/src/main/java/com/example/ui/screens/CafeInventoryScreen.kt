@@ -33,12 +33,14 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -122,6 +124,7 @@ fun CafeInventoryScreen(
     onSubmitStockIn: (Map<String, StockInDraft>, () -> Unit) -> Unit,
     onSubmitClosingStock: (Map<String, ClosingDraft>, () -> Unit) -> Unit,
     onUpdateMinThreshold: (String, Double) -> Unit,
+    onRefreshFromCloud: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -179,6 +182,7 @@ fun CafeInventoryScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(
+                        modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -214,24 +218,42 @@ fun CafeInventoryScreen(
                         }
                     }
 
-                    if (isAdmin) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(MaterialTheme.colorScheme.background)
-                                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp))
-                                .padding(2.dp)
-                        ) {
-                            RolePill(
-                                label = "Staff",
-                                selected = roleView == CafeRoleView.STAFF,
-                                onClick = { roleView = CafeRoleView.STAFF }
-                            )
-                            RolePill(
-                                label = "Admin",
-                                selected = roleView == CafeRoleView.ADMIN,
-                                onClick = { roleView = CafeRoleView.ADMIN }
-                            )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (onRefreshFromCloud != null) {
+                            IconButton(
+                                onClick = onRefreshFromCloud,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Refresh Inventory",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        if (isAdmin) {
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.background)
+                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(10.dp))
+                                    .padding(2.dp)
+                            ) {
+                                RolePill(
+                                    label = "Staff",
+                                    selected = roleView == CafeRoleView.STAFF,
+                                    onClick = { roleView = CafeRoleView.STAFF }
+                                )
+                                RolePill(
+                                    label = "Admin",
+                                    selected = roleView == CafeRoleView.ADMIN,
+                                    onClick = { roleView = CafeRoleView.ADMIN }
+                                )
+                            }
                         }
                     }
                 }
@@ -435,7 +457,9 @@ private fun RolePill(label: String, selected: Boolean, onClick: () -> Unit) {
             text = label,
             fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+            color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }

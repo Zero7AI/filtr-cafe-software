@@ -64,8 +64,6 @@ import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.RestaurantMenu
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warehouse
-import com.example.voice.ui.VoiceOrderScreen
-import com.example.voice.viewmodel.VoiceOrderViewModel
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -123,8 +121,6 @@ import com.example.feedback.AiListeningDriveUploader
 import com.example.feedback.AiListeningFloatingStopButton
 import com.example.feedback.AiListeningRecorderService
 import com.example.feedback.AiListeningTouchOverlay
-import com.example.ui.components.VoiceOrderMicButton
-import com.example.ui.components.VoiceOrderReviewDialog
 import com.example.ui.screens.AddInventoryOrderDialog
 import com.example.ui.screens.AddStockDialog
 import com.example.ui.screens.AttendanceScreen
@@ -531,24 +527,35 @@ class MainActivity : ComponentActivity() {
                                         modifier = Modifier.padding(vertical = 2.dp)
                                     )
 
-                                    NavigationDrawerItem(
-                                        label = { Text("Voice Ordering", fontWeight = FontWeight.Bold) },
-                                        icon = { Icon(imageVector = Icons.Default.Mic, contentDescription = null) },
-                                        selected = uiState.currentTab == FiltrTab.VOICE_ORDER,
-                                        onClick = {
-                                            viewModel.selectTab(FiltrTab.VOICE_ORDER)
-                                            scope.launch { drawerState.close() }
-                                        },
-                                        colors = NavigationDrawerItemDefaults.colors(
-                                            selectedContainerColor = Color(0xFFF59E0B).copy(alpha = 0.2f),
-                                            selectedIconColor = Color(0xFFF59E0B),
-                                            selectedTextColor = Color(0xFFF59E0B),
-                                            unselectedIconColor = Color.White.copy(alpha = 0.7f),
-                                            unselectedTextColor = Color.White.copy(alpha = 0.7f)
-                                        ),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.padding(vertical = 2.dp)
-                                    )
+                                    if (!isStaffMode && !isAiListeningRecording && !isAiListeningUploading) {
+                                        NavigationDrawerItem(
+                                            label = { Text("AI Listening Mode", fontWeight = FontWeight.Bold) },
+                                            icon = { Icon(imageVector = Icons.Default.Mic, contentDescription = null) },
+                                            selected = false,
+                                            onClick = {
+                                                scope.launch { drawerState.close() }
+                                                val hasMic = ContextCompat.checkSelfPermission(
+                                                    context,
+                                                    Manifest.permission.RECORD_AUDIO
+                                                ) == PackageManager.PERMISSION_GRANTED
+                                                if (!hasMic) {
+                                                    permissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                                } else {
+                                                    val pm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                                    mediaProjectionLauncher.launch(pm.createScreenCaptureIntent())
+                                                }
+                                            },
+                                            colors = NavigationDrawerItemDefaults.colors(
+                                                selectedContainerColor = Color(0xFFF59E0B).copy(alpha = 0.2f),
+                                                selectedIconColor = Color(0xFFF59E0B),
+                                                selectedTextColor = Color(0xFFF59E0B),
+                                                unselectedIconColor = Color.White.copy(alpha = 0.7f),
+                                                unselectedTextColor = Color.White.copy(alpha = 0.7f)
+                                            ),
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.padding(vertical = 2.dp)
+                                        )
+                                    }
 
                                     NavigationDrawerItem(
                                         label = { Text("Order Records & Status", fontWeight = FontWeight.Bold) },
@@ -931,67 +938,35 @@ class MainActivity : ComponentActivity() {
                                     modifier = Modifier.testTag("tab_billing")
                                 )
 
-                                if (isStaffMode) {
-                                    NavigationBarItem(
-                                        selected = uiState.currentTab == FiltrTab.ORDERS,
-                                        onClick = { viewModel.selectTab(FiltrTab.ORDERS) },
-                                        icon = { Icon(imageVector = Icons.AutoMirrored.Filled.ListAlt, contentDescription = "Orders") },
-                                        label = { Text("Orders", fontWeight = FontWeight.Bold) },
-                                        colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = Color(0xFF09090B),
-                                            selectedTextColor = Color.White,
-                                            indicatorColor = Color.White,
-                                            unselectedIconColor = Color.White.copy(alpha = 0.6f),
-                                            unselectedTextColor = Color.White.copy(alpha = 0.6f)
-                                        ),
-                                        modifier = Modifier.testTag("tab_orders")
-                                    )
+                                NavigationBarItem(
+                                    selected = uiState.currentTab == FiltrTab.ORDERS,
+                                    onClick = { viewModel.selectTab(FiltrTab.ORDERS) },
+                                    icon = { Icon(imageVector = Icons.AutoMirrored.Filled.ListAlt, contentDescription = "Orders") },
+                                    label = { Text("Orders", fontWeight = FontWeight.Bold) },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = Color(0xFF09090B),
+                                        selectedTextColor = Color.White,
+                                        indicatorColor = Color.White,
+                                        unselectedIconColor = Color.White.copy(alpha = 0.6f),
+                                        unselectedTextColor = Color.White.copy(alpha = 0.6f)
+                                    ),
+                                    modifier = Modifier.testTag("tab_orders")
+                                )
 
-                                    NavigationBarItem(
-                                        selected = uiState.currentTab == FiltrTab.KDS,
-                                        onClick = { viewModel.selectTab(FiltrTab.KDS) },
-                                        icon = { Icon(imageVector = Icons.Default.LocalCafe, contentDescription = "KDS") },
-                                        label = { Text("KDS", fontWeight = FontWeight.Bold, maxLines = 1) },
-                                        colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = Color(0xFF09090B),
-                                            selectedTextColor = Color.White,
-                                            indicatorColor = Color(0xFFF59E0B),
-                                            unselectedIconColor = Color.White.copy(alpha = 0.6f),
-                                            unselectedTextColor = Color.White.copy(alpha = 0.6f)
-                                        ),
-                                        modifier = Modifier.testTag("tab_kds")
-                                    )
-                                } else {
-                                    NavigationBarItem(
-                                        selected = uiState.currentTab == FiltrTab.VOICE_ORDER,
-                                        onClick = { viewModel.selectTab(FiltrTab.VOICE_ORDER) },
-                                        icon = { Icon(imageVector = Icons.Default.Mic, contentDescription = "Voice Order") },
-                                        label = { Text("Voice Order", fontWeight = FontWeight.Bold) },
-                                        colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = Color(0xFF09090B),
-                                            selectedTextColor = Color.White,
-                                            indicatorColor = Color(0xFFF59E0B),
-                                            unselectedIconColor = Color.White.copy(alpha = 0.6f),
-                                            unselectedTextColor = Color.White.copy(alpha = 0.6f)
-                                        ),
-                                        modifier = Modifier.testTag("tab_voice_order")
-                                    )
-
-                                    NavigationBarItem(
-                                        selected = uiState.currentTab == FiltrTab.ORDERS,
-                                        onClick = { viewModel.selectTab(FiltrTab.ORDERS) },
-                                        icon = { Icon(imageVector = Icons.AutoMirrored.Filled.ListAlt, contentDescription = "Orders") },
-                                        label = { Text("Orders", fontWeight = FontWeight.Bold) },
-                                        colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = Color(0xFF09090B),
-                                            selectedTextColor = Color.White,
-                                            indicatorColor = Color.White,
-                                            unselectedIconColor = Color.White.copy(alpha = 0.6f),
-                                            unselectedTextColor = Color.White.copy(alpha = 0.6f)
-                                        ),
-                                        modifier = Modifier.testTag("tab_orders")
-                                    )
-                                }
+                                NavigationBarItem(
+                                    selected = uiState.currentTab == FiltrTab.KDS,
+                                    onClick = { viewModel.selectTab(FiltrTab.KDS) },
+                                    icon = { Icon(imageVector = Icons.Default.LocalCafe, contentDescription = "KDS") },
+                                    label = { Text("KDS", fontWeight = FontWeight.Bold, maxLines = 1) },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = Color(0xFF09090B),
+                                        selectedTextColor = Color.White,
+                                        indicatorColor = Color(0xFFF59E0B),
+                                        unselectedIconColor = Color.White.copy(alpha = 0.6f),
+                                        unselectedTextColor = Color.White.copy(alpha = 0.6f)
+                                    ),
+                                    modifier = Modifier.testTag("tab_kds")
+                                )
                             }
                         },
                         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
@@ -1022,19 +997,6 @@ class MainActivity : ComponentActivity() {
                                         onSelectCustomerSuggestion = { viewModel.selectCustomerSuggestion(it) },
                                         onDismissCustomerSuggestions = { viewModel.dismissCustomerSuggestions() }
                                     )
-                                }
-                                FiltrTab.VOICE_ORDER -> {
-                                    if (!isStaffMode) {
-                                        val allMenuItems by viewModel.availableBillingAllItems.collectAsStateWithLifecycle()
-                                        val voiceViewModel: VoiceOrderViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
-                                        VoiceOrderScreen(
-                                            viewModel = voiceViewModel,
-                                            availableMenuItems = allMenuItems,
-                                            onTransferToBilling = { voiceItems, notes ->
-                                                viewModel.transferVoiceOrderToCart(voiceItems, notes)
-                                            }
-                                        )
-                                    }
                                 }
                                 FiltrTab.ORDERS -> {
                                     val ordersList by viewModel.ordersList.collectAsStateWithLifecycle()
@@ -1304,6 +1266,9 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onUpdateMinThreshold = { skuId, newMin ->
                                             viewModel.updateCafeSkuMinThreshold(skuId, newMin)
+                                        },
+                                        onRefreshFromCloud = {
+                                            viewModel.refreshCafeInventory()
                                         }
                                     )
                                 }
@@ -1417,37 +1382,6 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
 
-                            // Prominent AI Voice Order Mic Button at Bottom Right (positioned above sticky cart bar when cart is active)
-                            if (uiState.currentTab == FiltrTab.BILLING && !isAiListeningRecording && !isAiListeningUploading) {
-                                VoiceOrderMicButton(
-                                    isListening = uiState.isListeningVoice,
-                                    isParsing = uiState.isParsingVoice,
-                                    onStartListening = { viewModel.startListeningVoice() },
-                                    onProcessTranscript = { viewModel.processVoiceTranscript(it) },
-                                    onProcessAudio = { bytes, mimeType, durationMs -> viewModel.processVoiceAudio(bytes, mimeType, durationMs) },
-                                    onCancel = { viewModel.cancelVoiceListening() },
-                                    isAdmin = !isStaffMode,
-                                    onEnterAiListeningMode = {
-                                        val hasMic = ContextCompat.checkSelfPermission(
-                                            context,
-                                            Manifest.permission.RECORD_AUDIO
-                                        ) == PackageManager.PERMISSION_GRANTED
-                                        if (!hasMic) {
-                                            permissionsLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                                        } else {
-                                            val pm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                                            mediaProjectionLauncher.launch(pm.createScreenCaptureIntent())
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(
-                                            end = 16.dp,
-                                            bottom = if (uiState.cartItems.isNotEmpty()) 148.dp else 16.dp
-                                        )
-                                )
-                            }
-
                             // Admin Confirmation Dialogs
                             uiState.itemToDeleteConfirmation?.takeIf { !isStaffMode }?.let { item ->
                                 AlertDialog(
@@ -1474,7 +1408,7 @@ class MainActivity : ComponentActivity() {
                                     text = {
                                         Text(
                                             "'${item.name}' appears in past order records, so those financial and billing logs will be preserved. " +
-                                                "Removing it hides it completely from Item Master, POS billing, Voice ordering & Sync Master."
+                                                "Removing it hides it completely from Item Master, POS billing & Sync Master."
                                         )
                                     },
                                     confirmButton = {
@@ -1540,14 +1474,6 @@ class MainActivity : ComponentActivity() {
                             }
 
                             // Modals & Dialogs
-                            if (uiState.showVoiceOrderReviewDialog && uiState.parsedVoiceOrder != null) {
-                                VoiceOrderReviewDialog(
-                                    parsedVoiceOrder = uiState.parsedVoiceOrder!!,
-                                    onConfirmOrder = { viewModel.applyVoiceOrderToCart(it) },
-                                    onDismiss = { viewModel.dismissVoiceOrderDialog() }
-                                )
-                            }
-
                             if (uiState.showSettingsDialog && !isStaffMode) {
                                 SettingsDialog(
                                     currentWebhookUrl = uiState.googleSheetsWebhookUrl,

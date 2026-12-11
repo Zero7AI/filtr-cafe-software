@@ -32,6 +32,12 @@ interface CafeInventoryDao {
     @Query("SELECT * FROM cafe_inventory_logs ORDER BY timestamp DESC")
     fun getAllLogs(): Flow<List<CafeInventoryLogEntity>>
 
+    @Query("SELECT * FROM cafe_inventory_logs ORDER BY timestamp DESC")
+    suspend fun getAllLogsSync(): List<CafeInventoryLogEntity>
+
     @Insert
     suspend fun insertLog(log: CafeInventoryLogEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertLogs(logs: List<CafeInventoryLogEntity>)
 }

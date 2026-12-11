@@ -222,6 +222,7 @@ class KdsIntegrationTest {
         val midOrder = db.orderDao().getOrderById("FLT-20261126-1040")!!
         // Unit 1 is still MAKING so completedQuantity stays 0 & order stays pending in FIFO queue!
         assertFalse(midOrder.order.isMade)
+        assertFalse(midOrder.order.isDelivered)
         assertEquals(0, midOrder.items.first().completedQuantity)
 
         val claimsMid = db.kdsClaimDao().getAllClaims().first().associateBy { it.key }
@@ -245,6 +246,7 @@ class KdsIntegrationTest {
         assertTrue(completeUnit1 is FiltrRepository.KdsTapOutcome.Completed)
         val doneOrder = db.orderDao().getOrderById("FLT-20261126-1040")!!
         assertTrue(doneOrder.order.isMade)
+        assertTrue(doneOrder.order.isDelivered)
         assertEquals(2, doneOrder.items.first().completedQuantity)
 
         // Cloud metadata received active claims payload

@@ -3,6 +3,7 @@ package com.example.data.repository
 import android.util.Log
 import androidx.room.withTransaction
 import com.example.data.dao.AttendanceDao
+import com.example.data.dao.CafeInventoryDao
 import com.example.data.dao.ChecklistDao
 import com.example.data.dao.CustomerDao
 import com.example.data.dao.FixedCostDao
@@ -14,6 +15,8 @@ import com.example.data.dao.OrderDao
 import com.example.data.dao.UpiAccountDao
 import com.example.data.database.FiltrDatabase
 import com.example.data.entity.AttendanceLogEntity
+import com.example.data.entity.CafeInventoryLogEntity
+import com.example.data.entity.CafeInventorySkuEntity
 import com.example.data.entity.ChecklistCompletionEntity
 import com.example.data.entity.ChecklistTaskEntity
 import com.example.data.entity.CustomerEntity
@@ -86,6 +89,7 @@ class FiltrRepository(
     private val kitchenInventoryDao: KitchenInventoryDao? = null,
     private val attendanceDao: AttendanceDao? = null,
     private val kdsClaimDao: KdsClaimDao? = null,
+    private val cafeInventoryDao: CafeInventoryDao? = null,
     private val sheetsSyncService: GoogleSheetsSyncService = GoogleSheetsSyncService(),
     private val geminiVoiceService: GeminiVoiceOrderService = GeminiVoiceOrderService(),
     private val deepgramVoiceService: DeepgramVoiceService = DeepgramVoiceService.getInstance(),
@@ -106,6 +110,7 @@ class FiltrRepository(
     private val customerSyncMutex = Mutex()
     private val attendanceSyncMutex = Mutex()
     private val kdsSyncMutex = Mutex()
+    private val cafeInventorySyncMutex = Mutex()
 
     @Volatile
     private var managedScope: CoroutineScope? = externalScope
@@ -1280,8 +1285,12 @@ class FiltrRepository(
             val allCompleted = orderWithItems.items.isNotEmpty() && orderWithItems.items.all { it.completedQuantity >= it.quantity }
             val orderCompletedTs = if (allCompleted) now else 0L
             val madeChanged = allCompleted != orderWithItems.order.isMade
+            val deliveredChanged = allCompleted != orderWithItems.order.isDelivered
             if (madeChanged) {
                 orderDao.updateMadeStatus(orderId, allCompleted, completedTimestamp = orderCompletedTs)
+            }
+            if (deliveredChanged) {
+                orderDao.updateDeliveredStatus(orderId, allCompleted)
             }
 
             val targetItem = orderWithItems.items.find { it.id == itemId }
@@ -1356,9 +1365,10 @@ class FiltrRepository(
             if (supabaseService.isInitialized && itemName.isNotBlank()) {
                 try {
                     val itemRes = supabaseService.updateOrderItemCompletion(orderId, itemName, completedQty, completedTs)
-                    val fieldsOk = if (madeChanged) {
+                    val fieldsOk = if (madeChanged || deliveredChanged) {
                         supabaseService.updateOrderFields(orderId, mapOf(
                             "isMade" to allCompleted,
+                            "isDelivered" to allCompleted,
                             "completedTimestamp" to orderCompletedTs,
                             "syncStatus" to "SYNCED"
                         )).isSuccess
@@ -1372,9 +1382,10 @@ class FiltrRepository(
             }
             if (firestoreService.isInitialized) {
                 try {
-                    if (madeChanged) {
+                    if (madeChanged || deliveredChanged) {
                         firestoreService.updateOrderFields(orderId, mapOf(
                             "isMade" to allCompleted,
+                            "isDelivered" to allCompleted,
                             "completedTimestamp" to orderCompletedTs
                         ))
                     }
@@ -4060,14 +4071,19 @@ class FiltrRepository(
                     u <= orderItem.completedQuantity || claimsForThisItem[u]?.status == "MADE"
                 }
             }
-            if (allOrderUnitsDone && !refreshedOrder.order.isMade) {
-                // Ensure every item reflects full completedQuantity when order completes
-                for (orderItem in refreshedOrder.items) {
-                    if (orderItem.completedQuantity < orderItem.quantity) {
-                        orderDao.updateOrderItemCompletedQuantity(orderItem.id, orderItem.quantity, completedTimestamp = now)
+            if (allOrderUnitsDone) {
+                if (!refreshedOrder.order.isMade) {
+                    // Ensure every item reflects full completedQuantity when order completes
+                    for (orderItem in refreshedOrder.items) {
+                        if (orderItem.completedQuantity < orderItem.quantity) {
+                            orderDao.updateOrderItemCompletedQuantity(orderItem.id, orderItem.quantity, completedTimestamp = now)
+                        }
                     }
+                    orderDao.updateMadeStatus(orderId, true, completedTimestamp = now)
                 }
-                orderDao.updateMadeStatus(orderId, true, completedTimestamp = now)
+                if (!refreshedOrder.order.isDelivered) {
+                    orderDao.updateDeliveredStatus(orderId, true)
+                }
             }
         }
 
@@ -4084,6 +4100,7 @@ class FiltrRepository(
                         orderId,
                         mapOf(
                             "isMade" to true,
+                            "isDelivered" to true,
                             "completedTimestamp" to now,
                             "syncStatus" to "SYNCED"
                         )
@@ -4103,7 +4120,7 @@ class FiltrRepository(
                 if (allOrderUnitsDone) {
                     firestoreService.updateOrderFields(
                         orderId,
-                        mapOf("isMade" to true, "completedTimestamp" to now)
+                        mapOf("isMade" to true, "isDelivered" to true, "completedTimestamp" to now)
                     )
                 }
                 firestoreService.updateOrderItemCompletion(orderId, itemId, qtyToSync, now)
@@ -4313,6 +4330,170 @@ class FiltrRepository(
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "reconcileKdsClaimsFromCloud failed: ${e.message}")
+            }
+        }
+    }
+
+    // ==================== CAFE INVENTORY (41 SKUs & AUDIT LOGS) CLOUD SYNC ====================
+
+    private fun cafeInventorySkuToJson(sku: CafeInventorySkuEntity): JSONObject = JSONObject().apply {
+        put("id", sku.id)
+        put("name", sku.name)
+        put("section", sku.section)
+        put("type", sku.type)
+        put("pairGroup", sku.pairGroup ?: JSONObject.NULL)
+        put("unit", sku.unit)
+        put("orderIndex", sku.orderIndex)
+        put("sealed", sku.sealed)
+        put("unsealed", sku.unsealed)
+        put("grams", sku.grams)
+        put("status", sku.status)
+        put("minThreshold", sku.minThreshold)
+        put("usedToday", sku.usedToday)
+        put("openingSealed", sku.openingSealed)
+        put("openingGrams", sku.openingGrams)
+        put("stockInTodaySealed", sku.stockInTodaySealed)
+        put("stockInTodayGrams", sku.stockInTodayGrams)
+        put("updatedAt", sku.updatedAt)
+    }
+
+    private fun cafeInventorySkuFromJson(o: JSONObject): CafeInventorySkuEntity? {
+        val id = o.optString("id", "").trim()
+        if (id.isBlank()) return null
+        val pairGroupRaw = if (o.isNull("pairGroup")) null else o.optString("pairGroup", "").takeIf { it.isNotBlank() }
+        return CafeInventorySkuEntity(
+            id = id,
+            name = o.optString("name", id),
+            section = o.optString("section", "KITCHEN"),
+            type = o.optString("type", "SEALED"),
+            pairGroup = pairGroupRaw,
+            unit = o.optString("unit", ""),
+            orderIndex = o.optInt("orderIndex", 0),
+            sealed = o.optInt("sealed", 0),
+            unsealed = o.optDouble("unsealed", 0.0),
+            grams = o.optInt("grams", 0),
+            status = o.optString("status", "SUFFICIENT"),
+            minThreshold = o.optDouble("minThreshold", 0.0),
+            usedToday = o.optDouble("usedToday", 0.0),
+            openingSealed = o.optInt("openingSealed", 0),
+            openingGrams = o.optInt("openingGrams", 0),
+            stockInTodaySealed = o.optInt("stockInTodaySealed", 0),
+            stockInTodayGrams = o.optInt("stockInTodayGrams", 0),
+            updatedAt = o.optLong("updatedAt", 0L)
+        )
+    }
+
+    private fun cafeInventoryLogToJson(log: CafeInventoryLogEntity): JSONObject = JSONObject().apply {
+        put("dateKey", log.dateKey)
+        put("timestamp", log.timestamp)
+        put("eventType", log.eventType)
+        put("actorName", log.actorName)
+        put("entriesJson", log.entriesJson)
+    }
+
+    private fun cafeInventoryLogFromJson(o: JSONObject): CafeInventoryLogEntity? {
+        val dateKey = o.optString("dateKey", "").trim()
+        val timestamp = o.optLong("timestamp", 0L)
+        if (dateKey.isBlank() || timestamp <= 0L) return null
+        return CafeInventoryLogEntity(
+            id = 0L,
+            dateKey = dateKey,
+            timestamp = timestamp,
+            eventType = o.optString("eventType", "STOCK_IN"),
+            actorName = o.optString("actorName", "Staff"),
+            entriesJson = o.optString("entriesJson", "[]")
+        )
+    }
+
+    private fun cafeInventoryLogKey(log: CafeInventoryLogEntity): String =
+        "${log.dateKey}|${log.timestamp}|${log.eventType}|${log.actorName}"
+
+    suspend fun syncCafeInventoryToCloud() {
+        syncOrReconcileCafeInventory(pushLocal = true)
+    }
+
+    suspend fun reconcileCafeInventoryFromCloud() {
+        syncOrReconcileCafeInventory(pushLocal = false)
+    }
+
+    private suspend fun syncOrReconcileCafeInventory(pushLocal: Boolean) {
+        val dao = cafeInventoryDao ?: return
+        if (!supabaseService.isInitialized) return
+        cafeInventorySyncMutex.withLock {
+            try {
+                // 1. Reconcile & merge SKUs (last-write-wins per SKU by updatedAt)
+                val localSkus = dao.getAllSkusSync()
+                val mergedById = localSkus.associateBy { it.id }.toMutableMap()
+                val rawSkusJson = supabaseService.fetchCafeInventorySkus()
+                val cloudById = linkedMapOf<String, CafeInventorySkuEntity>()
+                if (!rawSkusJson.isNullOrBlank() && rawSkusJson.trimStart().startsWith("[")) {
+                    val arr = JSONArray(rawSkusJson)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val cloudSku = cafeInventorySkuFromJson(o) ?: continue
+                        cloudById[cloudSku.id] = cloudSku
+                    }
+                }
+
+                val toUpsertLocal = mutableListOf<CafeInventorySkuEntity>()
+                var localHasNewerSkus = false
+                for ((id, cloudSku) in cloudById) {
+                    val localSku = mergedById[id]
+                    if (localSku == null || cloudSku.updatedAt > localSku.updatedAt) {
+                        toUpsertLocal.add(cloudSku)
+                        mergedById[id] = cloudSku
+                    } else if (localSku.updatedAt > cloudSku.updatedAt) {
+                        localHasNewerSkus = true
+                    }
+                }
+                if (localSkus.any { it.updatedAt > 0L && it.id !in cloudById }) {
+                    localHasNewerSkus = true
+                }
+                if (toUpsertLocal.isNotEmpty()) {
+                    dao.upsertSkus(toUpsertLocal)
+                }
+                if ((pushLocal || localHasNewerSkus) && mergedById.isNotEmpty()) {
+                    val outArr = JSONArray()
+                    mergedById.values.sortedBy { it.orderIndex }.forEach { sku ->
+                        outArr.put(cafeInventorySkuToJson(sku))
+                    }
+                    supabaseService.saveCafeInventorySkus(outArr.toString())
+                }
+
+                // 2. Reconcile & merge Audit Logs (deduplicated by dateKey|timestamp|eventType|actorName)
+                val localLogs = dao.getAllLogsSync()
+                val localKeys = localLogs.map { cafeInventoryLogKey(it) }.toMutableSet()
+                val rawLogsJson = supabaseService.fetchCafeInventoryLogs()
+                val cloudLogs = mutableListOf<CafeInventoryLogEntity>()
+                val cloudKeys = mutableSetOf<String>()
+                if (!rawLogsJson.isNullOrBlank() && rawLogsJson.trimStart().startsWith("[")) {
+                    val arr = JSONArray(rawLogsJson)
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val cloudLog = cafeInventoryLogFromJson(o) ?: continue
+                        cloudLogs.add(cloudLog)
+                        cloudKeys.add(cafeInventoryLogKey(cloudLog))
+                    }
+                }
+
+                val missingLocalLogs = cloudLogs.filter { cafeInventoryLogKey(it) !in localKeys }
+                if (missingLocalLogs.isNotEmpty()) {
+                    dao.insertLogs(missingLocalLogs)
+                }
+                val localHasNewerLogs = localLogs.any { cafeInventoryLogKey(it) !in cloudKeys }
+                if (pushLocal || localHasNewerLogs) {
+                    val mergedLogs = (localLogs + missingLocalLogs)
+                        .distinctBy { cafeInventoryLogKey(it) }
+                        .sortedByDescending { it.timestamp }
+                        .take(200)
+                    if (mergedLogs.isNotEmpty()) {
+                        val logArr = JSONArray()
+                        mergedLogs.forEach { logArr.put(cafeInventoryLogToJson(it)) }
+                        supabaseService.saveCafeInventoryLogs(logArr.toString())
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "syncOrReconcileCafeInventory failed: ${e.message}")
             }
         }
     }
