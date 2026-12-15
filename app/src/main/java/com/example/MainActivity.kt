@@ -1516,6 +1516,7 @@ class MainActivity : ComponentActivity() {
                                     currentAiListeningWebhookUrl = uiState.aiListeningUploadWebhookUrl,
                                     pendingAiListeningUploads = pendingAiListeningUploads,
                                     onSaveAiListeningWebhookUrl = { viewModel.saveAiListeningUploadWebhookUrl(it) },
+                                    onPushLocalHistoryToCloud = { viewModel.triggerManualCloudBackfill() },
                                     onRetryAiListeningUploads = {
                                         val effectiveUrl = uiState.aiListeningUploadWebhookUrl
                                             .ifBlank { AiListeningDriveUploader.DEFAULT_UPLOAD_WEBHOOK_URL }

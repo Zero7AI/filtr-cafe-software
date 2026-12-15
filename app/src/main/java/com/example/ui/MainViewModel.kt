@@ -1729,6 +1729,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     reconcileStaffProfilesFromCloud()
                     repository.reconcileKdsClaimsFromCloud()
                     repository.reconcileCafeInventoryFromCloud()
+                    if (!prefs.getBoolean("turso_migration_backfill_v1_done", false)) {
+                        val backfillRes = repository.backfillLocalDataToTurso(1794873600000L)
+                        if (backfillRes.isSuccess) {
+                            prefs.edit().putBoolean("turso_migration_backfill_v1_done", true).apply()
+                            val s = backfillRes.getOrNull()
+                            Log.d("MainViewModel", "Turso one-time backfill complete: orders=${s?.ordersSynced}, inv=${s?.inventoryOrdersSynced}")
+                        }
+                    }
                 } else {
                     Log.w("MainViewModel", "Supabase init failed — falling back to Firestore")
                     initFirestoreFallback()
@@ -1932,6 +1940,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(snackbarMessage = "FILTR Menu restored to defaults!") }
             } catch (e: Exception) {
                 _uiState.update { it.copy(snackbarMessage = "Failed to restore menu: ${e.message}") }
+            }
+        }
+    }
+
+    fun triggerManualCloudBackfill() {
+        if (!requireAdmin("Syncing local history to Turso")) return
+        viewModelScope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(snackbarMessage = "Syncing local device history to Turso...") }
+            val res = repository.backfillLocalDataToTurso(1794873600000L)
+            res.onSuccess { summary ->
+                prefs.edit().putBoolean("turso_migration_backfill_v1_done", true).apply()
+                _uiState.update {
+                    it.copy(
+                        snackbarMessage = "Synced ${summary.ordersSynced} orders & ${summary.inventoryOrdersSynced} purchase bills to Turso!"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(snackbarMessage = "Cloud history sync failed: ${err.message}")
+                }
             }
         }
     }

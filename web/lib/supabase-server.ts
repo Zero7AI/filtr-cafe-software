@@ -1,4 +1,5 @@
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { SupabaseClient } from '@supabase/supabase-js';
+import { createTursoAdminClient } from './turso-client';
 import {
   AccessPolicyConfig,
   DeviceRegistration,
@@ -33,17 +34,7 @@ export function getSupabaseServerKey(): string {
 
 export function getSupabaseAdmin(): SupabaseClient {
   if (cachedClient) return cachedClient;
-  const url = getSupabaseServerUrl();
-  const key = getSupabaseServerKey();
-  if (!url || !key) {
-    throw new Error('Supabase server environment variables are not configured.');
-  }
-  cachedClient = createClient(url, key, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-    },
-  });
+  cachedClient = createTursoAdminClient() as unknown as SupabaseClient;
   return cachedClient;
 }
 

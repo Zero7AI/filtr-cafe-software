@@ -4603,5 +4603,82 @@ class FiltrRepository(
             priceMatrix = priceMatrix
         )
     }
+
+    data class LocalBackfillSummary(
+        val ordersSynced: Int,
+        val inventoryOrdersSynced: Int,
+        val menuItemsSynced: Int
+    )
+
+    suspend fun backfillLocalDataToTurso(sinceMs: Long): Result<LocalBackfillSummary> {
+        if (!supabaseService.isInitialized) {
+            return Result.failure(Exception("Cloud backend not initialized"))
+        }
+        if (supabaseService.isInQuotaCooldown()) {
+            return Result.failure(Exception("Cloud quota cooldown active"))
+        }
+        return try {
+            var ordersSynced = 0
+            val localOrders = try {
+                orderDao.getAllOrdersWithItems().first()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            for (orderWithItems in localOrders) {
+                if (orderWithItems.order.timestamp >= sinceMs) {
+                    val res = supabaseService.saveOrder(orderWithItems)
+                    if (res.isSuccess) {
+                        orderDao.updateSyncStatus(orderWithItems.order.orderId, "SYNCED")
+                        ordersSynced++
+                    }
+                }
+            }
+
+            var invOrdersSynced = 0
+            val localInvOrders = try {
+                inventoryDao?.getAllInventoryOrdersWithItems()?.first().orEmpty()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            for (inv in localInvOrders) {
+                if (inv.order.timestamp >= sinceMs) {
+                    val res = supabaseService.saveInventoryOrder(inv.order, inv.items)
+                    if (res.isSuccess) {
+                        inventoryDao?.updateInventoryOrderSyncStatus(inv.order.orderId, "SYNCED")
+                        invOrdersSynced++
+                    }
+                }
+            }
+
+            var menuSynced = 0
+            val localMenu = try {
+                menuDao.getAllMenuItemsList()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (localMenu.isNotEmpty()) {
+                val menuRes = supabaseService.syncAllMenuItems(localMenu)
+                if (menuRes.isSuccess) {
+                    menuSynced = localMenu.size
+                }
+            }
+
+            try {
+                reconcileCafeInventoryFromCloud()
+            } catch (e: Exception) {
+                Log.w(TAG, "Backfill cafe inventory reconcile warning: ${e.message}")
+            }
+
+            Result.success(
+                LocalBackfillSummary(
+                    ordersSynced = ordersSynced,
+                    inventoryOrdersSynced = invOrdersSynced,
+                    menuItemsSynced = menuSynced
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 }
 

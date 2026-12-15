@@ -78,7 +78,8 @@ fun SettingsDialog(
     currentAiListeningWebhookUrl: String = "",
     pendingAiListeningUploads: Int = 0,
     onSaveAiListeningWebhookUrl: (String) -> Unit = {},
-    onRetryAiListeningUploads: () -> Unit = {}
+    onRetryAiListeningUploads: () -> Unit = {},
+    onPushLocalHistoryToCloud: (() -> Unit)? = null
 ) {
     var webhookUrlText by remember(currentWebhookUrl) { mutableStateOf(currentWebhookUrl) }
     var aiListeningUrlText by remember(currentAiListeningWebhookUrl) { mutableStateOf(currentAiListeningWebhookUrl) }
@@ -114,8 +115,8 @@ fun SettingsDialog(
                 val hasCloudWarning = !cloudStatusWarning.isNullOrBlank()
                 val cloudConnected = !hasCloudWarning && (isSupabaseConnected || isFirestoreConnected)
                 val primaryLabel = when {
-                    hasCloudWarning -> "Supabase Restricted"
-                    isSupabaseConnected -> "Supabase (Primary)"
+                    hasCloudWarning -> "Turso Cloud Restricted"
+                    isSupabaseConnected -> "Turso Cloud (Primary)"
                     else -> "Firebase Firestore"
                 }
                 val primaryColor = when {
@@ -153,7 +154,7 @@ fun SettingsDialog(
                                 text = when {
                                     hasCloudWarning -> cloudStatusWarning!!
                                     isSupabaseConnected ->
-                                        "Connected — Real-time multi-device sync active (PostgreSQL)"
+                                        "Connected — Real-time multi-device sync active (Turso Edge SQLite)"
                                     isFirestoreConnected ->
                                         "Connected — Firestore fallback active"
                                     else ->
@@ -164,6 +165,16 @@ fun SettingsDialog(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                    }
+                }
+
+                if (onPushLocalHistoryToCloud != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onPushLocalHistoryToCloud,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Push Local History to Turso Cloud", fontSize = 12.sp)
                     }
                 }
 

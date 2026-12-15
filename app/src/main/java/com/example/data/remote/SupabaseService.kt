@@ -30,6 +30,8 @@ class SupabaseService private constructor() {
         private const val TAG = "SupabaseService"
         private const val SUPABASE_URL = "https://bpeqfynknwuaqfjjqmlh.supabase.co"
         private const val SERVICE_ROLE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJwZXFmeW5rbnd1YXFmampxbWxoIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc4Njk0MTcxMiwiZXhwIjoyMTAyNTE3NzEyfQ.FpXVlPZsro_Lvsw3UFKho_LLEH2Kqy4JOstP2VVCJAM"
+        internal const val TURSO_URL = "https://filtr-backup-db-filtr-coffee.aws-ap-south-1.turso.io/v2/pipeline"
+        internal const val TURSO_TOKEN = "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicnciLCJpYXQiOjE3OTQ5MDc0NzMsImlkIjoiMDFhMWU4ZDEtZDIwMS03NDY2LTgyZTEtZjlhZGJjOTljYzkzIiwia2lkIjoidFdRNTFoaFNrcGJpN19CMms4bWlQWklGVGV3bE1fTGt2VVl0UldVQWhpcyIsInJpZCI6ImZkMTgwNmQzLTJlMGYtNDNlNS1hODg4LWZmNjk4YjUzZjMzYSJ9.9Gxe_yTP8gOYtWOZ2QyPh_T6XIluOAJbfN8S0LF7ludxFGyKVqsOmVBhMswXbGoKb7nx_joW7zbxlygq-7RQAQ"
 
         @Volatile
         private var INSTANCE: SupabaseService? = null
@@ -106,6 +108,14 @@ class SupabaseService private constructor() {
 
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private var client: OkHttpClient? = null
+    private val turso: TursoHttpClient by lazy {
+        TursoHttpClient(
+            tursoUrl = TURSO_URL,
+            authToken = TURSO_TOKEN,
+            onHttpOutcome = { code, body -> recordHttpOutcome(code, body) },
+            clientProvider = { client }
+        )
+    }
 
     private var _isInitialized = false
     val isInitialized: Boolean get() = _isInitialized
@@ -228,75 +238,113 @@ class SupabaseService private constructor() {
 
     // ==================== ORDER OPERATIONS ====================
 
+    private fun tursoRowToOrderEntity(row: Map<String, String?>): OrderEntity = OrderEntity(
+        orderId = row.tursoString("order_id"),
+        customerName = row.tursoString("customer_name", "Walk-in").ifBlank { "Walk-in" },
+        contactNumber = row.tursoString("contact_number"),
+        totalAmount = row.tursoDouble("total_amount", 0.0),
+        timestamp = row.tursoLong("timestamp", 0L),
+        isMade = row.tursoBool("is_made", false),
+        isPaid = row.tursoBool("is_paid", false),
+        isDelivered = row.tursoBool("is_delivered", false),
+        syncStatus = "SYNCED",
+        notes = row.tursoString("notes"),
+        paymentMode = row.tursoString("payment_mode", "UNPAID").ifBlank { "UNPAID" },
+        completedTimestamp = row.tursoLong("completed_timestamp", 0L)
+    )
+
+    private fun tursoRowToOrderItemEntity(row: Map<String, String?>): OrderItemEntity = OrderItemEntity(
+        id = row.tursoInt("id", 0),
+        orderId = row.tursoString("order_id"),
+        menuItemId = row.tursoInt("menu_item_id", 0),
+        itemName = row.tursoString("item_name"),
+        itemPrice = row.tursoDouble("item_price", 0.0),
+        quantity = row.tursoInt("quantity", 1),
+        subtotal = row.tursoDouble("subtotal", 0.0),
+        completedQuantity = row.tursoInt("completed_quantity", 0),
+        completedTimestamp = row.tursoLong("completed_timestamp", 0L)
+    )
+
+    private fun fetchOrderItemsForOrderIds(orderIds: List<String>): Result<Map<String, List<OrderItemEntity>>> {
+        if (orderIds.isEmpty()) return Result.success(emptyMap())
+        val grouped = LinkedHashMap<String, MutableList<OrderItemEntity>>()
+        for (chunk in orderIds.chunked(100)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            val res = turso.execute(
+                "SELECT id, order_id, menu_item_id, item_name, item_price, quantity, subtotal, completed_quantity, completed_timestamp FROM order_items WHERE order_id IN ($placeholders) ORDER BY id ASC",
+                chunk,
+                "fetchOrderItems"
+            )
+            if (res.isFailure) {
+                return Result.failure(res.exceptionOrNull() ?: Exception("Failed to fetch order_items"))
+            }
+            for (row in res.getOrThrow().rows) {
+                val item = tursoRowToOrderItemEntity(row)
+                grouped.getOrPut(item.orderId) { mutableListOf() }.add(item)
+            }
+        }
+        return Result.success(grouped)
+    }
+
     suspend fun saveOrder(orderWithItems: OrderWithItems): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("saveOrder skipped: quota cooldown active"))
         try {
-            val encodedOrderId = encodeQueryParam(orderWithItems.order.orderId)
-            val orderObj = JSONObject().apply {
-                put("order_id", orderWithItems.order.orderId)
-                put("customer_name", orderWithItems.order.customerName)
-                put("contact_number", orderWithItems.order.contactNumber)
-                put("total_amount", orderWithItems.order.totalAmount)
-                put("timestamp", orderWithItems.order.timestamp)
-                put("is_made", orderWithItems.order.isMade)
-                put("is_paid", orderWithItems.order.isPaid)
-                put("is_delivered", orderWithItems.order.isDelivered)
-                put("sync_status", orderWithItems.order.syncStatus)
-                put("notes", orderWithItems.order.notes)
-                put("payment_mode", orderWithItems.order.paymentMode)
-                put("completed_timestamp", orderWithItems.order.completedTimestamp)
+            val order = orderWithItems.order
+            val stmts = mutableListOf<TursoStmt>()
+            stmts.add(
+                TursoStmt(
+                    sql = """
+                        INSERT INTO orders (order_id, customer_name, contact_number, total_amount, timestamp, is_made, is_paid, is_delivered, sync_status, notes, payment_mode, completed_timestamp)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(order_id) DO UPDATE SET
+                            customer_name = excluded.customer_name,
+                            contact_number = excluded.contact_number,
+                            total_amount = excluded.total_amount,
+                            timestamp = excluded.timestamp,
+                            is_made = excluded.is_made,
+                            is_paid = excluded.is_paid,
+                            is_delivered = excluded.is_delivered,
+                            sync_status = excluded.sync_status,
+                            notes = excluded.notes,
+                            payment_mode = excluded.payment_mode,
+                            completed_timestamp = excluded.completed_timestamp
+                    """.trimIndent(),
+                    args = listOf(
+                        order.orderId,
+                        order.customerName,
+                        order.contactNumber,
+                        order.totalAmount,
+                        order.timestamp,
+                        order.isMade,
+                        order.isPaid,
+                        order.isDelivered,
+                        order.syncStatus,
+                        order.notes,
+                        order.paymentMode,
+                        order.completedTimestamp
+                    )
+                )
+            )
+            stmts.add(TursoStmt("DELETE FROM order_items WHERE order_id = ?", listOf(order.orderId)))
+            for (item in orderWithItems.items) {
+                stmts.add(
+                    TursoStmt(
+                        sql = "INSERT INTO order_items (order_id, menu_item_id, item_name, item_price, quantity, subtotal, completed_quantity, completed_timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        args = listOf(
+                            order.orderId,
+                            item.menuItemId,
+                            item.itemName,
+                            item.itemPrice,
+                            item.quantity,
+                            item.subtotal,
+                            item.completedQuantity,
+                            item.completedTimestamp
+                        )
+                    )
+                )
             }
-
-            val upsertOrderReq = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/orders")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                .post(orderObj.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            val upsertRes = executeMutation(upsertOrderReq, "saveOrder upsert")
-            if (upsertRes.isFailure) {
-                return@withContext Result.failure(upsertRes.exceptionOrNull() ?: Exception("Supabase order upsert failed"))
-            }
-
-            val deleteItemsReq = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/order_items?order_id=eq.$encodedOrderId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            val delRes = executeMutation(deleteItemsReq, "saveOrder deleteItems")
-            if (delRes.isFailure) {
-                return@withContext Result.failure(delRes.exceptionOrNull() ?: Exception("Supabase order items delete failed"))
-            }
-
-            if (orderWithItems.items.isNotEmpty()) {
-                val itemsArr = JSONArray()
-                for (item in orderWithItems.items) {
-                    itemsArr.put(JSONObject().apply {
-                        put("order_id", orderWithItems.order.orderId)
-                        put("menu_item_id", item.menuItemId)
-                        put("item_name", item.itemName)
-                        put("item_price", item.itemPrice)
-                        put("quantity", item.quantity)
-                        put("subtotal", item.subtotal)
-                        put("completed_quantity", item.completedQuantity)
-                        put("completed_timestamp", item.completedTimestamp)
-                    })
-                }
-                val insertItemsReq = Request.Builder()
-                    .url("$SUPABASE_URL/rest/v1/order_items")
-                    .addHeader("apikey", SERVICE_ROLE_KEY)
-                    .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                    .addHeader("Prefer", "return=minimal")
-                    .post(itemsArr.toString().toRequestBody(JSON_MEDIA_TYPE))
-                    .build()
-                val insRes = executeMutation(insertItemsReq, "saveOrder insertItems")
-                if (insRes.isFailure) {
-                    return@withContext Result.failure(insRes.exceptionOrNull() ?: Exception("Supabase order items insert failed"))
-                }
-            }
-            Result.success("Order saved")
+            turso.executeBatch(stmts, "saveOrder(${order.orderId})").map { "Order saved" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -304,9 +352,14 @@ class SupabaseService private constructor() {
 
     suspend fun updateOrderFields(orderId: String, fields: Map<String, Any>): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("updateOrderFields skipped: quota cooldown active"))
         try {
-            val encodedOrderId = encodeQueryParam(orderId)
-            val json = JSONObject()
+            val allowedCols = setOf(
+                "customer_name", "contact_number", "total_amount", "is_made", "is_paid",
+                "is_delivered", "sync_status", "notes", "payment_mode", "completed_timestamp"
+            )
+            val setClauses = mutableListOf<String>()
+            val args = mutableListOf<Any?>()
             for ((k, v) in fields) {
                 val snakeKey = when (k) {
                     "isMade" -> "is_made"
@@ -317,15 +370,18 @@ class SupabaseService private constructor() {
                     "syncStatus" -> "sync_status"
                     else -> k
                 }
-                json.put(snakeKey, v)
+                if (snakeKey in allowedCols) {
+                    setClauses.add("$snakeKey = ?")
+                    args.add(v)
+                }
             }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/orders?order_id=eq.$encodedOrderId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .patch(json.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeMutation(req, "updateOrderFields($orderId)").map { "Order fields updated" }
+            if (setClauses.isEmpty()) return@withContext Result.success("No valid fields to update")
+            args.add(orderId)
+            turso.execute(
+                "UPDATE orders SET ${setClauses.joinToString(", ")} WHERE order_id = ?",
+                args,
+                "updateOrderFields($orderId)"
+            ).map { "Order fields updated" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -338,20 +394,13 @@ class SupabaseService private constructor() {
         completedTimestamp: Long
     ): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("updateOrderItemCompletion skipped: quota cooldown active"))
         try {
-            val encodedOrderId = encodeQueryParam(orderId)
-            val encodedName = encodeQueryParam(itemName)
-            val json = JSONObject().apply {
-                put("completed_quantity", completedQuantity)
-                put("completed_timestamp", completedTimestamp)
-            }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/order_items?order_id=eq.$encodedOrderId&item_name=eq.$encodedName")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .patch(json.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeMutation(req, "updateOrderItemCompletion($orderId, $itemName)").map { "Order item completion updated" }
+            turso.execute(
+                "UPDATE order_items SET completed_quantity = ?, completed_timestamp = ? WHERE order_id = ? AND item_name = ?",
+                listOf(completedQuantity, completedTimestamp, orderId, itemName),
+                "updateOrderItemCompletion($orderId, $itemName)"
+            ).map { "Order item completion updated" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -363,19 +412,13 @@ class SupabaseService private constructor() {
         completedTimestamp: Long
     ): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("updateAllOrderItemsCompletion skipped: quota cooldown active"))
         try {
-            val encodedOrderId = encodeQueryParam(orderId)
-            val json = JSONObject().apply {
-                put("completed_quantity", completedQuantity)
-                put("completed_timestamp", completedTimestamp)
-            }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/order_items?order_id=eq.$encodedOrderId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .patch(json.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeMutation(req, "updateAllOrderItemsCompletion($orderId)").map { "Order items completion updated" }
+            turso.execute(
+                "UPDATE order_items SET completed_quantity = ?, completed_timestamp = ? WHERE order_id = ?",
+                listOf(completedQuantity, completedTimestamp, orderId),
+                "updateAllOrderItemsCompletion($orderId)"
+            ).map { "Order items completion updated" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -383,46 +426,32 @@ class SupabaseService private constructor() {
 
     suspend fun deleteOrder(orderId: String): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("deleteOrder skipped: quota cooldown active"))
         try {
-            val encodedOrderId = encodeQueryParam(orderId)
-            val delItems = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/order_items?order_id=eq.$encodedOrderId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            val delItemsRes = executeMutation(delItems, "deleteOrder items($orderId)")
-            if (delItemsRes.isFailure) {
-                return@withContext Result.failure(delItemsRes.exceptionOrNull() ?: Exception("Delete order items failed"))
-            }
-
-            val delOrder = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/orders?order_id=eq.$encodedOrderId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            executeMutation(delOrder, "deleteOrder($orderId)").map { "Order deleted" }
+            turso.executeBatch(
+                listOf(
+                    TursoStmt("DELETE FROM order_items WHERE order_id = ?", listOf(orderId)),
+                    TursoStmt("DELETE FROM orders WHERE order_id = ?", listOf(orderId))
+                ),
+                "deleteOrder($orderId)"
+            ).map { "Order deleted" }
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
     suspend fun fetchOrdersForDateRange(startMs: Long, endMs: Long): List<OrderWithItems> = withContext(Dispatchers.IO) {
-        if (!isInitialized) return@withContext emptyList()
+        if (!isInitialized || isInQuotaCooldown()) return@withContext emptyList()
         try {
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/orders?select=*,order_items(*)&timestamp=gte.$startMs&timestamp=lte.$endMs&order=timestamp.desc&limit=5000")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .get()
-                .build()
-            val arr = executeJsonArrayGet(req, "fetchOrdersForDateRange").getOrNull() ?: return@withContext emptyList()
-            val list = mutableListOf<OrderWithItems>()
-            for (i in 0 until arr.length()) {
-                list.add(jsonToOrderWithItems(arr.getJSONObject(i)))
-            }
-            list
+            val ordersRes = turso.execute(
+                "SELECT order_id, customer_name, contact_number, total_amount, timestamp, is_made, is_paid, is_delivered, sync_status, notes, payment_mode, completed_timestamp FROM orders WHERE timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT 5000",
+                listOf(startMs, endMs),
+                "fetchOrdersForDateRange"
+            )
+            val rows = ordersRes.getOrNull()?.rows ?: return@withContext emptyList()
+            val orders = rows.map(::tursoRowToOrderEntity)
+            val itemsMap = fetchOrderItemsForOrderIds(orders.map { it.orderId }).getOrNull().orEmpty()
+            orders.map { OrderWithItems(it, itemsMap[it.orderId].orEmpty()) }
         } catch (e: Exception) {
             Log.e(TAG, "fetchOrdersForDateRange failed: ${e.message}")
             emptyList()
@@ -430,19 +459,25 @@ class SupabaseService private constructor() {
     }
 
     suspend fun getOrderWithItems(orderId: String): OrderWithItems? = withContext(Dispatchers.IO) {
-        if (!isInitialized) return@withContext null
+        if (!isInitialized || isInQuotaCooldown()) return@withContext null
         try {
-            val encodedOrderId = encodeQueryParam(orderId)
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/orders?select=*,order_items(*)&order_id=eq.$encodedOrderId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .get()
-                .build()
-            val arr = executeJsonArrayGet(req, "getOrderWithItems($orderId)").getOrNull() ?: return@withContext null
-            if (arr.length() > 0) {
-                jsonToOrderWithItems(arr.getJSONObject(0))
-            } else null
+            val batchRes = turso.executeBatch(
+                listOf(
+                    TursoStmt(
+                        "SELECT order_id, customer_name, contact_number, total_amount, timestamp, is_made, is_paid, is_delivered, sync_status, notes, payment_mode, completed_timestamp FROM orders WHERE order_id = ? LIMIT 1",
+                        listOf(orderId)
+                    ),
+                    TursoStmt(
+                        "SELECT id, order_id, menu_item_id, item_name, item_price, quantity, subtotal, completed_quantity, completed_timestamp FROM order_items WHERE order_id = ? ORDER BY id ASC",
+                        listOf(orderId)
+                    )
+                ),
+                "getOrderWithItems($orderId)"
+            ).getOrNull() ?: return@withContext null
+            val orderRow = batchRes.getOrNull(0)?.firstOrNull() ?: return@withContext null
+            val order = tursoRowToOrderEntity(orderRow)
+            val items = batchRes.getOrNull(1)?.rows.orEmpty().map(::tursoRowToOrderItemEntity)
+            OrderWithItems(order, items)
         } catch (e: Exception) {
             Log.e(TAG, "getOrderWithItems failed: ${e.message}")
             null
@@ -459,36 +494,43 @@ class SupabaseService private constructor() {
         syncWindowMs: Long = defaultTodayStartMs(),
         maxTotal: Int = 600
     ): Result<RemoteOrdersSnapshot> = withContext(Dispatchers.IO) {
-        if (!isInitialized) return@withContext Result.failure(Exception("Supabase not initialized"))
+        if (!isInitialized) return@withContext Result.failure(Exception("Turso not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("fetchOrdersSnapshot skipped: quota cooldown active"))
         val pageSize = 200
-        val list = mutableListOf<OrderWithItems>()
+        val orders = mutableListOf<OrderEntity>()
         var offset = 0
 
         while (offset < maxTotal) {
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/orders?select=*,order_items(*)&timestamp=gte.$syncWindowMs&order=timestamp.desc&limit=$pageSize&offset=$offset")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .get()
-                .build()
-            val pageResult = executeJsonArrayGet(req, "fetchOrdersSnapshot")
-            if (pageResult.isFailure) {
+            val pageRes = turso.execute(
+                "SELECT order_id, customer_name, contact_number, total_amount, timestamp, is_made, is_paid, is_delivered, sync_status, notes, payment_mode, completed_timestamp FROM orders WHERE timestamp >= ? ORDER BY timestamp DESC LIMIT ? OFFSET ?",
+                listOf(syncWindowMs, pageSize, offset),
+                "fetchOrdersSnapshot"
+            )
+            if (pageRes.isFailure) {
                 return@withContext Result.failure(
-                    pageResult.exceptionOrNull() ?: Exception("Failed to fetch orders snapshot")
+                    pageRes.exceptionOrNull() ?: Exception("Failed to fetch orders snapshot")
                 )
             }
-            val arr = pageResult.getOrNull() ?: break
-            for (i in 0 until arr.length()) {
-                list.add(jsonToOrderWithItems(arr.getJSONObject(i)))
+            val rows = pageRes.getOrThrow().rows
+            for (row in rows) {
+                orders.add(tursoRowToOrderEntity(row))
             }
-            if (arr.length() < pageSize) break
+            if (rows.size < pageSize) break
             offset += pageSize
         }
 
-        val isTruncated = list.size >= maxTotal
+        val itemsRes = fetchOrderItemsForOrderIds(orders.map { it.orderId })
+        if (itemsRes.isFailure) {
+            return@withContext Result.failure(
+                itemsRes.exceptionOrNull() ?: Exception("Failed to fetch snapshot order_items")
+            )
+        }
+        val itemsMap = itemsRes.getOrThrow()
+        val combined = orders.map { OrderWithItems(it, itemsMap[it.orderId].orEmpty()) }
+        val isTruncated = combined.size >= maxTotal
         Result.success(
             RemoteOrdersSnapshot(
-                orders = list,
+                orders = combined,
                 windowStartMs = syncWindowMs,
                 isTruncated = isTruncated
             )
@@ -538,123 +580,122 @@ class SupabaseService private constructor() {
     suspend fun getNextOrderSequence(datePart: String): Result<Int> = withContext(Dispatchers.IO) {
         if (!isInitialized || isInQuotaCooldown()) return@withContext Result.failure(Exception("Not initialized or quota cooldown"))
         try {
-            val json = JSONObject().apply { put("p_date_part", datePart) }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/rpc/get_next_order_sequence")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .post(json.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            val response = executeRequest(req) ?: return@withContext Result.failure(Exception("No response"))
-            response.use { resp ->
-                val bodyStr = resp.body?.string()?.trim().orEmpty()
-                if (!resp.isSuccessful) {
-                    recordHttpOutcome(resp.code, bodyStr)
-                    Log.w(TAG, "getNextOrderSequence HTTP ${resp.code}: ${bodyStr.take(200)}")
-                    return@withContext Result.failure(Exception("Sequence RPC failed with HTTP ${resp.code}"))
-                }
-                recordHttpOutcome(resp.code, "")
-                val seq = bodyStr.toIntOrNull()
-                    ?: return@withContext Result.failure(Exception("Invalid sequence response: $bodyStr"))
-                Result.success(seq)
+            val todayMax = getTodayMaxOrderSequence(datePart)
+            val initSeq = maxOf(1001, todayMax + 1)
+            val res = turso.execute(
+                """
+                INSERT INTO order_sequences (date_part, last_seq)
+                VALUES (?, ?)
+                ON CONFLICT(date_part) DO UPDATE SET last_seq = MAX(last_seq, ?) + 1
+                RETURNING last_seq
+                """.trimIndent(),
+                listOf(datePart, initSeq, todayMax),
+                "getNextOrderSequence($datePart)"
+            )
+            if (res.isFailure) {
+                return@withContext Result.failure(res.exceptionOrNull() ?: Exception("Sequence query failed"))
             }
+            val seq = res.getOrThrow().firstOrNull()?.tursoInt("last_seq", 0) ?: 0
+            if (seq <= 0) {
+                return@withContext Result.failure(Exception("Invalid sequence returned from Turso"))
+            }
+            Result.success(seq)
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
 
     suspend fun getCurrentMaxSequence(datePart: String): Int = withContext(Dispatchers.IO) {
-        if (!isInitialized) return@withContext 1000
+        if (!isInitialized || isInQuotaCooldown()) return@withContext 1000
         try {
-            val encodedDate = encodeQueryParam(datePart)
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/sync_metadata?key=eq.$encodedDate")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .get()
-                .build()
-            val arr = executeJsonArrayGet(req, "getCurrentMaxSequence").getOrNull() ?: return@withContext 1000
-            if (arr.length() > 0) {
-                val valueStr = arr.getJSONObject(0).optNonNullString("value", "")
-                return@withContext valueStr.toIntOrNull() ?: 1000
-            }
-            1000
-        } catch (e: Exception) {
+            val res = turso.execute(
+                "SELECT last_seq FROM order_sequences WHERE date_part = ? LIMIT 1",
+                listOf(datePart),
+                "getCurrentMaxSequence"
+            ).getOrNull()
+            val seq = res?.firstOrNull()?.tursoInt("last_seq", 0) ?: 0
+            if (seq > 0) return@withContext seq
+            val metaRes = turso.execute(
+                "SELECT value FROM sync_metadata WHERE key = ? LIMIT 1",
+                listOf(datePart),
+                "getCurrentMaxSequenceMeta"
+            ).getOrNull()
+            metaRes?.firstOrNull()?.tursoString("value")?.toIntOrNull() ?: 1000
+        } catch (_: Exception) {
             1000
         }
     }
 
     suspend fun getTodayMaxOrderSequence(datePart: String): Int = withContext(Dispatchers.IO) {
-        if (!isInitialized) return@withContext 1000
+        if (!isInitialized || isInQuotaCooldown()) return@withContext 1000
         try {
-            val encodedDate = encodeQueryParam(datePart)
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/orders?select=order_id&order_id=like.FLT-$encodedDate-%25&limit=5000")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .get()
-                .build()
-            val arr = executeJsonArrayGet(req, "getTodayMaxOrderSequence").getOrNull() ?: return@withContext 1000
+            val res = turso.execute(
+                "SELECT order_id FROM orders WHERE order_id LIKE ? LIMIT 5000",
+                listOf("FLT-$datePart-%"),
+                "getTodayMaxOrderSequence"
+            ).getOrNull() ?: return@withContext 1000
             var maxSeq = 1000
-            for (i in 0 until arr.length()) {
-                val orderId = arr.getJSONObject(i).optNonNullString("order_id", "")
+            for (row in res.rows) {
+                val orderId = row.tursoString("order_id")
                 val seq = orderId.substringAfterLast("-", "").toIntOrNull()
-                if (seq != null && seq > maxSeq) {
-                    maxSeq = seq
-                }
+                if (seq != null && seq > maxSeq) maxSeq = seq
             }
             maxSeq
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             1000
         }
     }
 
     suspend fun getTodayMaxInventoryOrderSequence(datePrefix: String): Int = withContext(Dispatchers.IO) {
-        if (!isInitialized) return@withContext 0
+        if (!isInitialized || isInQuotaCooldown()) return@withContext 0
         try {
-            val encodedDate = encodeQueryParam(datePrefix)
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/inventory_orders?select=order_id&order_id=like.INV-$encodedDate-%25&limit=5000")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .get()
-                .build()
-            val arr = executeJsonArrayGet(req, "getTodayMaxInventoryOrderSequence").getOrNull() ?: return@withContext 0
+            val res = turso.execute(
+                "SELECT order_id FROM inventory_orders WHERE order_id LIKE ? LIMIT 5000",
+                listOf("INV-$datePrefix-%"),
+                "getTodayMaxInventoryOrderSequence"
+            ).getOrNull() ?: return@withContext 0
             var maxSeq = 0
-            for (i in 0 until arr.length()) {
-                val orderId = arr.getJSONObject(i).optNonNullString("order_id", "")
+            for (row in res.rows) {
+                val orderId = row.tursoString("order_id")
                 val seq = orderId.substringAfterLast("-", "").toIntOrNull()
-                if (seq != null && seq > maxSeq) {
-                    maxSeq = seq
-                }
+                if (seq != null && seq > maxSeq) maxSeq = seq
             }
             maxSeq
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             0
         }
     }
 
     // ==================== MENU ITEM OPERATIONS ====================
 
+    private fun menuItemUpsertStmt(item: MenuItemEntity): TursoStmt =
+        if (item.id != 0) {
+            TursoStmt(
+                sql = """
+                    INSERT INTO menu_items (id, name, category, price, description, is_available)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        name = excluded.name,
+                        category = excluded.category,
+                        price = excluded.price,
+                        description = excluded.description,
+                        is_available = excluded.is_available
+                """.trimIndent(),
+                args = listOf(item.id, item.name, item.category, item.price, item.description, item.isAvailable)
+            )
+        } else {
+            TursoStmt(
+                sql = "INSERT INTO menu_items (name, category, price, description, is_available) VALUES (?, ?, ?, ?, ?)",
+                args = listOf(item.name, item.category, item.price, item.description, item.isAvailable)
+            )
+        }
+
     suspend fun saveMenuItem(item: MenuItemEntity): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("saveMenuItem skipped: quota cooldown active"))
         try {
-            val json = JSONObject().apply {
-                if (item.id != 0) put("id", item.id)
-                put("name", item.name)
-                put("category", item.category)
-                put("price", item.price)
-                put("description", item.description)
-                put("is_available", item.isAvailable)
-            }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/menu_items")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                .post(json.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeMutation(req, "saveMenuItem(${item.name})").map { "Menu item saved" }
+            turso.executeBatch(listOf(menuItemUpsertStmt(item)), "saveMenuItem(${item.name})")
+                .map { "Menu item saved" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -662,14 +703,10 @@ class SupabaseService private constructor() {
 
     suspend fun deleteMenuItem(itemId: Int): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("deleteMenuItem skipped: quota cooldown active"))
         try {
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/menu_items?id=eq.$itemId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            executeMutation(req, "deleteMenuItem($itemId)").map { "Menu item deleted" }
+            turso.execute("DELETE FROM menu_items WHERE id = ?", listOf(itemId), "deleteMenuItem($itemId)")
+                .map { "Menu item deleted" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -677,26 +714,16 @@ class SupabaseService private constructor() {
 
     suspend fun syncAllMenuItems(items: List<MenuItemEntity>): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("syncAllMenuItems skipped: quota cooldown active"))
         try {
-            val arr = JSONArray()
-            items.forEach { item ->
-                arr.put(JSONObject().apply {
-                    if (item.id != 0) put("id", item.id)
-                    put("name", item.name)
-                    put("category", item.category)
-                    put("price", item.price)
-                    put("description", item.description)
-                    put("is_available", item.isAvailable)
-                })
+            val stmts = items.map(::menuItemUpsertStmt)
+            for (chunk in stmts.chunked(100)) {
+                val res = turso.executeBatch(chunk, "syncAllMenuItems")
+                if (res.isFailure) {
+                    return@withContext Result.failure(res.exceptionOrNull() ?: Exception("syncAllMenuItems failed"))
+                }
             }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/menu_items")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                .post(arr.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeMutation(req, "syncAllMenuItems").map { "All menu items synced" }
+            Result.success("All menu items synced")
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -704,28 +731,22 @@ class SupabaseService private constructor() {
 
     fun listenToMenuItems(): Flow<List<MenuItemEntity>> = flow {
         while (true) {
-            if (isInitialized) {
+            if (isInitialized && !isInQuotaCooldown()) {
                 try {
-                    val req = Request.Builder()
-                        .url("$SUPABASE_URL/rest/v1/menu_items")
-                        .addHeader("apikey", SERVICE_ROLE_KEY)
-                        .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                        .get()
-                        .build()
-                    val arr = executeJsonArrayGet(req, "listenToMenuItems").getOrNull()
-                    if (arr != null) {
-                        val list = mutableListOf<MenuItemEntity>()
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.getJSONObject(i)
-                            list.add(
-                                MenuItemEntity(
-                                    id = obj.optInt("id", 0),
-                                    name = obj.optNonNullString("name", ""),
-                                    category = obj.optNonNullString("category", ""),
-                                    price = obj.optDouble("price", 0.0),
-                                    description = obj.optNonNullString("description", ""),
-                                    isAvailable = obj.optBoolean("is_available", true)
-                                )
+                    val res = turso.execute(
+                        "SELECT id, name, category, price, description, is_available FROM menu_items ORDER BY id ASC",
+                        emptyList(),
+                        "listenToMenuItems"
+                    ).getOrNull()
+                    if (res != null) {
+                        val list = res.rows.map { row ->
+                            MenuItemEntity(
+                                id = row.tursoInt("id", 0),
+                                name = row.tursoString("name"),
+                                category = row.tursoString("category"),
+                                price = row.tursoDouble("price", 0.0),
+                                description = row.tursoString("description"),
+                                isAvailable = row.tursoBool("is_available", true)
                             )
                         }
                         emit(list)
@@ -742,22 +763,28 @@ class SupabaseService private constructor() {
 
     suspend fun saveUpiAccount(account: UpiAccountEntity): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("saveUpiAccount skipped: quota cooldown active"))
         try {
-            val json = JSONObject().apply {
-                if (account.id != 0) put("id", account.id)
-                put("vpa", account.vpa)
-                put("payee_name", account.payeeName)
-                put("is_default", account.isDefault)
-                put("note", account.note)
+            val stmt = if (account.id != 0) {
+                TursoStmt(
+                    sql = """
+                        INSERT INTO upi_accounts (id, vpa, payee_name, is_default, note)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            vpa = excluded.vpa,
+                            payee_name = excluded.payee_name,
+                            is_default = excluded.is_default,
+                            note = excluded.note
+                    """.trimIndent(),
+                    args = listOf(account.id, account.vpa, account.payeeName, account.isDefault, account.note)
+                )
+            } else {
+                TursoStmt(
+                    sql = "INSERT INTO upi_accounts (vpa, payee_name, is_default, note) VALUES (?, ?, ?, ?)",
+                    args = listOf(account.vpa, account.payeeName, account.isDefault, account.note)
+                )
             }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/upi_accounts")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                .post(json.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeMutation(req, "saveUpiAccount").map { "UPI account saved" }
+            turso.executeBatch(listOf(stmt), "saveUpiAccount").map { "UPI account saved" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -765,14 +792,10 @@ class SupabaseService private constructor() {
 
     suspend fun deleteUpiAccount(accountId: Int): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("deleteUpiAccount skipped: quota cooldown active"))
         try {
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/upi_accounts?id=eq.$accountId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            executeMutation(req, "deleteUpiAccount($accountId)").map { "UPI account deleted" }
+            turso.execute("DELETE FROM upi_accounts WHERE id = ?", listOf(accountId), "deleteUpiAccount($accountId)")
+                .map { "UPI account deleted" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -780,27 +803,21 @@ class SupabaseService private constructor() {
 
     fun listenToUpiAccounts(): Flow<List<UpiAccountEntity>> = flow {
         while (true) {
-            if (isInitialized) {
+            if (isInitialized && !isInQuotaCooldown()) {
                 try {
-                    val req = Request.Builder()
-                        .url("$SUPABASE_URL/rest/v1/upi_accounts")
-                        .addHeader("apikey", SERVICE_ROLE_KEY)
-                        .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                        .get()
-                        .build()
-                    val arr = executeJsonArrayGet(req, "listenToUpiAccounts").getOrNull()
-                    if (arr != null) {
-                        val list = mutableListOf<UpiAccountEntity>()
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.getJSONObject(i)
-                            list.add(
-                                UpiAccountEntity(
-                                    id = obj.optInt("id", 0),
-                                    vpa = obj.optNonNullString("vpa", ""),
-                                    payeeName = obj.optNonNullString("payee_name", ""),
-                                    isDefault = obj.optBoolean("is_default", false),
-                                    note = obj.optNonNullString("note", "")
-                                )
+                    val res = turso.execute(
+                        "SELECT id, vpa, payee_name, is_default, note FROM upi_accounts ORDER BY id ASC",
+                        emptyList(),
+                        "listenToUpiAccounts"
+                    ).getOrNull()
+                    if (res != null) {
+                        val list = res.rows.map { row ->
+                            UpiAccountEntity(
+                                id = row.tursoInt("id", 0),
+                                vpa = row.tursoString("vpa"),
+                                payeeName = row.tursoString("payee_name"),
+                                isDefault = row.tursoBool("is_default", false),
+                                note = row.tursoString("note")
                             )
                         }
                         emit(list)
@@ -817,25 +834,31 @@ class SupabaseService private constructor() {
 
     suspend fun saveInventoryItem(item: InventoryItemEntity): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("saveInventoryItem skipped: quota cooldown active"))
         try {
-            val json = JSONObject().apply {
-                if (item.id != 0) put("id", item.id)
-                put("name", item.name)
-                put("category", item.category)
-                put("unit", item.unit)
-                put("standard_quantity", item.standardQuantity)
-                put("default_price", item.defaultPrice)
-                put("current_stock", item.currentStock)
-                put("is_active", item.isActive)
+            val stmt = if (item.id != 0) {
+                TursoStmt(
+                    sql = """
+                        INSERT INTO inventory_items (id, name, category, unit, standard_quantity, default_price, current_stock, is_active)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            name = excluded.name,
+                            category = excluded.category,
+                            unit = excluded.unit,
+                            standard_quantity = excluded.standard_quantity,
+                            default_price = excluded.default_price,
+                            current_stock = excluded.current_stock,
+                            is_active = excluded.is_active
+                    """.trimIndent(),
+                    args = listOf(item.id, item.name, item.category, item.unit, item.standardQuantity, item.defaultPrice, item.currentStock, item.isActive)
+                )
+            } else {
+                TursoStmt(
+                    sql = "INSERT INTO inventory_items (name, category, unit, standard_quantity, default_price, current_stock, is_active) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    args = listOf(item.name, item.category, item.unit, item.standardQuantity, item.defaultPrice, item.currentStock, item.isActive)
+                )
             }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/inventory_items")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                .post(json.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeMutation(req, "saveInventoryItem(${item.name})").map { "Inventory item saved" }
+            turso.executeBatch(listOf(stmt), "saveInventoryItem(${item.name})").map { "Inventory item saved" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -843,14 +866,10 @@ class SupabaseService private constructor() {
 
     suspend fun deleteInventoryItem(itemId: Int): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("deleteInventoryItem skipped: quota cooldown active"))
         try {
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/inventory_items?id=eq.$itemId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            executeMutation(req, "deleteInventoryItem($itemId)").map { "Inventory item deleted" }
+            turso.execute("DELETE FROM inventory_items WHERE id = ?", listOf(itemId), "deleteInventoryItem($itemId)")
+                .map { "Inventory item deleted" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -858,17 +877,10 @@ class SupabaseService private constructor() {
 
     suspend fun updateInventoryStock(itemId: Int, newStock: Double): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("updateInventoryStock skipped: quota cooldown active"))
         try {
-            val json = JSONObject().apply {
-                put("current_stock", newStock)
-            }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/inventory_items?id=eq.$itemId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .patch(json.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeMutation(req, "updateInventoryStock($itemId)").map { "Inventory stock updated" }
+            turso.execute("UPDATE inventory_items SET current_stock = ? WHERE id = ?", listOf(newStock, itemId), "updateInventoryStock($itemId)")
+                .map { "Inventory stock updated" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -876,64 +888,34 @@ class SupabaseService private constructor() {
 
     suspend fun saveInventoryOrder(order: InventoryOrderEntity, items: List<InventoryOrderItemEntity>): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("saveInventoryOrder skipped: quota cooldown active"))
         try {
-            val encodedOrderId = encodeQueryParam(order.orderId)
-            val orderJson = JSONObject().apply {
-                put("order_id", order.orderId)
-                put("timestamp", order.timestamp)
-                put("supplier_name", order.supplierName)
-                put("total_amount", order.totalAmount)
-                put("notes", order.notes)
-                put("sync_status", order.syncStatus)
+            val stmts = mutableListOf<TursoStmt>()
+            stmts.add(
+                TursoStmt(
+                    sql = """
+                        INSERT INTO inventory_orders (order_id, timestamp, supplier_name, total_amount, notes, sync_status)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(order_id) DO UPDATE SET
+                            timestamp = excluded.timestamp,
+                            supplier_name = excluded.supplier_name,
+                            total_amount = excluded.total_amount,
+                            notes = excluded.notes,
+                            sync_status = excluded.sync_status
+                    """.trimIndent(),
+                    args = listOf(order.orderId, order.timestamp, order.supplierName, order.totalAmount, order.notes, order.syncStatus)
+                )
+            )
+            stmts.add(TursoStmt("DELETE FROM inventory_order_items WHERE order_id = ?", listOf(order.orderId)))
+            for (item in items) {
+                stmts.add(
+                    TursoStmt(
+                        sql = "INSERT INTO inventory_order_items (order_id, item_name, quantity, unit, unit_price, subtotal) VALUES (?, ?, ?, ?, ?, ?)",
+                        args = listOf(order.orderId, item.itemName, item.quantity, item.unit, item.unitPrice, item.subtotal)
+                    )
+                )
             }
-            val reqOrder = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/inventory_orders")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                .post(orderJson.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            val orderRes = executeMutation(reqOrder, "saveInventoryOrder(${order.orderId})")
-            if (orderRes.isFailure) {
-                return@withContext Result.failure(orderRes.exceptionOrNull() ?: Exception("Inventory order upsert failed"))
-            }
-
-            val delItemsReq = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/inventory_order_items?order_id=eq.$encodedOrderId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            val delRes = executeMutation(delItemsReq, "saveInventoryOrder deleteItems(${order.orderId})")
-            if (delRes.isFailure) {
-                return@withContext Result.failure(delRes.exceptionOrNull() ?: Exception("Inventory order items delete failed"))
-            }
-
-            if (items.isNotEmpty()) {
-                val arr = JSONArray()
-                for (item in items) {
-                    arr.put(JSONObject().apply {
-                        put("order_id", order.orderId)
-                        put("item_name", item.itemName)
-                        put("quantity", item.quantity)
-                        put("unit", item.unit)
-                        put("unit_price", item.unitPrice)
-                        put("subtotal", item.subtotal)
-                    })
-                }
-                val reqItems = Request.Builder()
-                    .url("$SUPABASE_URL/rest/v1/inventory_order_items")
-                    .addHeader("apikey", SERVICE_ROLE_KEY)
-                    .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                    .addHeader("Prefer", "return=minimal")
-                    .post(arr.toString().toRequestBody(JSON_MEDIA_TYPE))
-                    .build()
-                val insRes = executeMutation(reqItems, "saveInventoryOrder insertItems(${order.orderId})")
-                if (insRes.isFailure) {
-                    return@withContext Result.failure(insRes.exceptionOrNull() ?: Exception("Inventory order items insert failed"))
-                }
-            }
-            Result.success("Inventory order saved")
+            turso.executeBatch(stmts, "saveInventoryOrder(${order.orderId})").map { "Inventory order saved" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -941,26 +923,15 @@ class SupabaseService private constructor() {
 
     suspend fun deleteInventoryOrder(orderId: String): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("deleteInventoryOrder skipped: quota cooldown active"))
         try {
-            val encodedOrderId = encodeQueryParam(orderId)
-            val reqItems = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/inventory_order_items?order_id=eq.$encodedOrderId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            val delItemsRes = executeMutation(reqItems, "deleteInventoryOrder items($orderId)")
-            if (delItemsRes.isFailure) {
-                return@withContext Result.failure(delItemsRes.exceptionOrNull() ?: Exception("Delete inventory order items failed"))
-            }
-
-            val reqOrder = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/inventory_orders?order_id=eq.$encodedOrderId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            executeMutation(reqOrder, "deleteInventoryOrder($orderId)").map { "Inventory order deleted" }
+            turso.executeBatch(
+                listOf(
+                    TursoStmt("DELETE FROM inventory_order_items WHERE order_id = ?", listOf(orderId)),
+                    TursoStmt("DELETE FROM inventory_orders WHERE order_id = ?", listOf(orderId))
+                ),
+                "deleteInventoryOrder($orderId)"
+            ).map { "Inventory order deleted" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -968,24 +939,30 @@ class SupabaseService private constructor() {
 
     suspend fun saveInventoryUsage(usage: InventoryUsageEntity): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("saveInventoryUsage skipped: quota cooldown active"))
         try {
-            val json = JSONObject().apply {
-                if (usage.id != 0) put("id", usage.id)
-                put("menu_item_id", usage.menuItemId)
-                put("menu_item_name", usage.menuItemName)
-                put("inventory_item_id", usage.inventoryItemId)
-                put("inventory_item_name", usage.inventoryItemName)
-                put("quantity_used", usage.quantityUsed)
-                put("unit", usage.unit)
+            val stmt = if (usage.id != 0) {
+                TursoStmt(
+                    sql = """
+                        INSERT INTO inventory_usage (id, menu_item_id, menu_item_name, inventory_item_id, inventory_item_name, quantity_used, unit)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            menu_item_id = excluded.menu_item_id,
+                            menu_item_name = excluded.menu_item_name,
+                            inventory_item_id = excluded.inventory_item_id,
+                            inventory_item_name = excluded.inventory_item_name,
+                            quantity_used = excluded.quantity_used,
+                            unit = excluded.unit
+                    """.trimIndent(),
+                    args = listOf(usage.id, usage.menuItemId, usage.menuItemName, usage.inventoryItemId, usage.inventoryItemName, usage.quantityUsed, usage.unit)
+                )
+            } else {
+                TursoStmt(
+                    sql = "INSERT INTO inventory_usage (menu_item_id, menu_item_name, inventory_item_id, inventory_item_name, quantity_used, unit) VALUES (?, ?, ?, ?, ?, ?)",
+                    args = listOf(usage.menuItemId, usage.menuItemName, usage.inventoryItemId, usage.inventoryItemName, usage.quantityUsed, usage.unit)
+                )
             }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/inventory_usage")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                .post(json.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeMutation(req, "saveInventoryUsage").map { "Inventory usage saved" }
+            turso.executeBatch(listOf(stmt), "saveInventoryUsage").map { "Inventory usage saved" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -993,14 +970,10 @@ class SupabaseService private constructor() {
 
     suspend fun deleteInventoryUsage(usageId: Int): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("deleteInventoryUsage skipped: quota cooldown active"))
         try {
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/inventory_usage?id=eq.$usageId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            executeMutation(req, "deleteInventoryUsage($usageId)").map { "Inventory usage deleted" }
+            turso.execute("DELETE FROM inventory_usage WHERE id = ?", listOf(usageId), "deleteInventoryUsage($usageId)")
+                .map { "Inventory usage deleted" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1008,14 +981,10 @@ class SupabaseService private constructor() {
 
     suspend fun deleteInventoryUsagesForMenuItem(menuItemId: Int): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("deleteInventoryUsagesForMenuItem skipped: quota cooldown active"))
         try {
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/inventory_usage?menu_item_id=eq.$menuItemId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            executeMutation(req, "deleteInventoryUsagesForMenuItem($menuItemId)").map { "Inventory usages deleted for menu item" }
+            turso.execute("DELETE FROM inventory_usage WHERE menu_item_id = ?", listOf(menuItemId), "deleteInventoryUsagesForMenuItem($menuItemId)")
+                .map { "Inventory usages deleted for menu item" }
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -1028,49 +997,52 @@ class SupabaseService private constructor() {
         while (true) {
             if (isInitialized && !isInQuotaCooldown()) {
                 try {
-                    // Fetch 30 days on startup, 7 days on periodic refreshes to conserve egress
                     val lookbackDays = if (firstCycle) 30L else 7L
                     val cutoffMs = System.currentTimeMillis() - (lookbackDays * 24 * 60 * 60 * 1000)
-                    val req = Request.Builder()
-                        .url("$SUPABASE_URL/rest/v1/inventory_orders?select=*,inventory_order_items(*)&timestamp=gte.$cutoffMs&order=timestamp.desc")
-                        .addHeader("apikey", SERVICE_ROLE_KEY)
-                        .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                        .get()
-                        .build()
-                    val arr = executeJsonArrayGet(req, "listenToInventoryOrders").getOrNull()
-                    if (arr != null) {
-                        val list = mutableListOf<Pair<InventoryOrderEntity, List<InventoryOrderItemEntity>>>()
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.getJSONObject(i)
-                            val orderId = obj.optNonNullString("order_id", "")
-                            if (orderId.isBlank()) continue
-                            val order = InventoryOrderEntity(
+                    val ordersRes = turso.execute(
+                        "SELECT order_id, timestamp, supplier_name, total_amount, notes, sync_status FROM inventory_orders WHERE timestamp >= ? ORDER BY timestamp DESC",
+                        listOf(cutoffMs),
+                        "listenToInventoryOrders"
+                    ).getOrNull()
+                    if (ordersRes != null) {
+                        val orders = ordersRes.rows.mapNotNull { row ->
+                            val orderId = row.tursoString("order_id")
+                            if (orderId.isBlank()) null
+                            else InventoryOrderEntity(
                                 orderId = orderId,
-                                timestamp = obj.optLong("timestamp", 0L),
-                                supplierName = obj.optNonNullString("supplier_name", ""),
-                                totalAmount = obj.optDouble("total_amount", 0.0),
-                                notes = obj.optNonNullString("notes", ""),
+                                timestamp = row.tursoLong("timestamp", 0L),
+                                supplierName = row.tursoString("supplier_name"),
+                                totalAmount = row.tursoDouble("total_amount", 0.0),
+                                notes = row.tursoString("notes"),
                                 syncStatus = "SYNCED"
                             )
-                            val items = mutableListOf<InventoryOrderItemEntity>()
-                            val itemsArr = obj.optJSONArray("inventory_order_items")
-                            if (itemsArr != null) {
-                                for (j in 0 until itemsArr.length()) {
-                                    val itemObj = itemsArr.getJSONObject(j)
-                                    items.add(InventoryOrderItemEntity(
-                                        id = itemObj.optInt("id", 0),
-                                        orderId = orderId,
-                                        itemName = itemObj.optNonNullString("item_name", ""),
-                                        quantity = itemObj.optDouble("quantity", 0.0),
-                                        unit = itemObj.optNonNullString("unit", "pcs"),
-                                        unitPrice = itemObj.optDouble("unit_price", 0.0),
-                                        subtotal = itemObj.optDouble("subtotal", 0.0)
-                                    ))
+                        }
+                        val itemsMap = LinkedHashMap<String, MutableList<InventoryOrderItemEntity>>()
+                        for (chunk in orders.map { it.orderId }.chunked(100)) {
+                            val placeholders = chunk.joinToString(",") { "?" }
+                            val itemsRes = turso.execute(
+                                "SELECT id, order_id, item_name, quantity, unit, unit_price, subtotal FROM inventory_order_items WHERE order_id IN ($placeholders) ORDER BY id ASC",
+                                chunk,
+                                "listenToInventoryOrderItems"
+                            ).getOrNull()
+                            if (itemsRes != null) {
+                                for (row in itemsRes.rows) {
+                                    val oid = row.tursoString("order_id")
+                                    itemsMap.getOrPut(oid) { mutableListOf() }.add(
+                                        InventoryOrderItemEntity(
+                                            id = row.tursoInt("id", 0),
+                                            orderId = oid,
+                                            itemName = row.tursoString("item_name"),
+                                            quantity = row.tursoDouble("quantity", 0.0),
+                                            unit = row.tursoString("unit", "pcs").ifBlank { "pcs" },
+                                            unitPrice = row.tursoDouble("unit_price", 0.0),
+                                            subtotal = row.tursoDouble("subtotal", 0.0)
+                                        )
+                                    )
                                 }
                             }
-                            list.add(Pair(order, items))
                         }
-                        emit(list)
+                        emit(orders.map { Pair(it, itemsMap[it.orderId].orEmpty()) })
                         firstCycle = false
                     }
                 } catch (e: Exception) {
@@ -1083,29 +1055,25 @@ class SupabaseService private constructor() {
 
     fun listenToInventoryItems(): Flow<List<InventoryItemEntity>> = flow {
         while (true) {
-            if (isInitialized) {
+            if (isInitialized && !isInQuotaCooldown()) {
                 try {
-                    val req = Request.Builder()
-                        .url("$SUPABASE_URL/rest/v1/inventory_items?order=id.asc")
-                        .addHeader("apikey", SERVICE_ROLE_KEY)
-                        .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                        .get()
-                        .build()
-                    val arr = executeJsonArrayGet(req, "listenToInventoryItems").getOrNull()
-                    if (arr != null) {
-                        val list = mutableListOf<InventoryItemEntity>()
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.getJSONObject(i)
-                            list.add(InventoryItemEntity(
-                                id = obj.optInt("id", 0),
-                                name = obj.optNonNullString("name", ""),
-                                category = obj.optNonNullString("category", ""),
-                                unit = obj.optNonNullString("unit", "kg"),
-                                standardQuantity = obj.optDouble("standard_quantity", 1.0),
-                                defaultPrice = obj.optDouble("default_price", 0.0),
-                                currentStock = obj.optDouble("current_stock", 0.0),
-                                isActive = obj.optBoolean("is_active", true)
-                            ))
+                    val res = turso.execute(
+                        "SELECT id, name, category, unit, standard_quantity, default_price, current_stock, is_active FROM inventory_items ORDER BY id ASC",
+                        emptyList(),
+                        "listenToInventoryItems"
+                    ).getOrNull()
+                    if (res != null) {
+                        val list = res.rows.map { row ->
+                            InventoryItemEntity(
+                                id = row.tursoInt("id", 0),
+                                name = row.tursoString("name"),
+                                category = row.tursoString("category"),
+                                unit = row.tursoString("unit", "kg").ifBlank { "kg" },
+                                standardQuantity = row.tursoDouble("standard_quantity", 1.0),
+                                defaultPrice = row.tursoDouble("default_price", 0.0),
+                                currentStock = row.tursoDouble("current_stock", 0.0),
+                                isActive = row.tursoBool("is_active", true)
+                            )
                         }
                         emit(list)
                     }
@@ -1119,29 +1087,23 @@ class SupabaseService private constructor() {
 
     fun listenToInventoryUsage(): Flow<List<InventoryUsageEntity>> = flow {
         while (true) {
-            if (isInitialized) {
+            if (isInitialized && !isInQuotaCooldown()) {
                 try {
-                    val req = Request.Builder()
-                        .url("$SUPABASE_URL/rest/v1/inventory_usage?order=id.asc")
-                        .addHeader("apikey", SERVICE_ROLE_KEY)
-                        .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                        .get()
-                        .build()
-                    val arr = executeJsonArrayGet(req, "listenToInventoryUsage").getOrNull()
-                    if (arr != null) {
-                        val list = mutableListOf<InventoryUsageEntity>()
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.getJSONObject(i)
-                            list.add(
-                                InventoryUsageEntity(
-                                    id = obj.optInt("id", 0),
-                                    menuItemId = obj.optInt("menu_item_id", 0),
-                                    menuItemName = obj.optNonNullString("menu_item_name", ""),
-                                    inventoryItemId = obj.optInt("inventory_item_id", 0),
-                                    inventoryItemName = obj.optNonNullString("inventory_item_name", ""),
-                                    quantityUsed = obj.optDouble("quantity_used", 0.0),
-                                    unit = obj.optNonNullString("unit", "g")
-                                )
+                    val res = turso.execute(
+                        "SELECT id, menu_item_id, menu_item_name, inventory_item_id, inventory_item_name, quantity_used, unit FROM inventory_usage ORDER BY id ASC",
+                        emptyList(),
+                        "listenToInventoryUsage"
+                    ).getOrNull()
+                    if (res != null) {
+                        val list = res.rows.map { row ->
+                            InventoryUsageEntity(
+                                id = row.tursoInt("id", 0),
+                                menuItemId = row.tursoInt("menu_item_id", 0),
+                                menuItemName = row.tursoString("menu_item_name"),
+                                inventoryItemId = row.tursoInt("inventory_item_id", 0),
+                                inventoryItemName = row.tursoString("inventory_item_name"),
+                                quantityUsed = row.tursoDouble("quantity_used", 0.0),
+                                unit = row.tursoString("unit", "g").ifBlank { "g" }
                             )
                         }
                         emit(list)
@@ -1200,25 +1162,37 @@ class SupabaseService private constructor() {
 
     suspend fun saveCustomer(customer: CustomerEntity): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("saveCustomer skipped: quota cooldown active"))
         try {
-            val json = JSONObject().apply {
-                if (customer.id != 0) put("id", customer.id)
-                put("name", customer.name)
-                put("contact_number", customer.contactNumber)
-                put("total_orders", customer.totalOrders)
-                put("total_spent", customer.totalSpent)
-                put("last_order_timestamp", customer.lastOrderTimestamp)
-                put("created_at", customer.createdAt)
+            val stmt = if (customer.id != 0) {
+                TursoStmt(
+                    sql = """
+                        INSERT INTO customers (id, name, contact_number, total_orders, total_spent, last_order_timestamp, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(id) DO UPDATE SET
+                            name = excluded.name,
+                            contact_number = excluded.contact_number,
+                            total_orders = excluded.total_orders,
+                            total_spent = excluded.total_spent,
+                            last_order_timestamp = excluded.last_order_timestamp
+                    """.trimIndent(),
+                    args = listOf(customer.id, customer.name, customer.contactNumber, customer.totalOrders, customer.totalSpent, customer.lastOrderTimestamp, customer.createdAt)
+                )
+            } else {
+                TursoStmt(
+                    sql = """
+                        INSERT INTO customers (name, contact_number, total_orders, total_spent, last_order_timestamp, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(contact_number) DO UPDATE SET
+                            name = excluded.name,
+                            total_orders = excluded.total_orders,
+                            total_spent = excluded.total_spent,
+                            last_order_timestamp = excluded.last_order_timestamp
+                    """.trimIndent(),
+                    args = listOf(customer.name, customer.contactNumber, customer.totalOrders, customer.totalSpent, customer.lastOrderTimestamp, customer.createdAt)
+                )
             }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/customers")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .addHeader("Content-Type", "application/json")
-                .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                .post(json.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-            executeMutation(req, "saveCustomer(${customer.name})").map { customer.name }
+            turso.executeBatch(listOf(stmt), "saveCustomer(${customer.name})").map { customer.name }
         } catch (e: Exception) {
             Log.e(TAG, "saveCustomer error: ${e.message}")
             Result.failure(e)
@@ -1227,14 +1201,10 @@ class SupabaseService private constructor() {
 
     suspend fun deleteCustomer(customerId: Int): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (isInQuotaCooldown()) return@withContext Result.failure(Exception("deleteCustomer skipped: quota cooldown active"))
         try {
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/customers?id=eq.$customerId")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            executeMutation(req, "deleteCustomer($customerId)").map { "Deleted" }
+            turso.execute("DELETE FROM customers WHERE id = ?", listOf(customerId), "deleteCustomer($customerId)")
+                .map { "Deleted" }
         } catch (e: Exception) {
             Log.e(TAG, "deleteCustomer error: ${e.message}")
             Result.failure(e)
@@ -1243,29 +1213,23 @@ class SupabaseService private constructor() {
 
     fun listenToCustomers(): Flow<List<CustomerEntity>> = flow {
         while (true) {
-            if (isInitialized) {
+            if (isInitialized && !isInQuotaCooldown()) {
                 try {
-                    val req = Request.Builder()
-                        .url("$SUPABASE_URL/rest/v1/customers?order=name.asc")
-                        .addHeader("apikey", SERVICE_ROLE_KEY)
-                        .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                        .get()
-                        .build()
-                    val arr = executeJsonArrayGet(req, "listenToCustomers").getOrNull()
-                    if (arr != null) {
-                        val list = mutableListOf<CustomerEntity>()
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.getJSONObject(i)
-                            list.add(
-                                CustomerEntity(
-                                    id = obj.optInt("id", 0),
-                                    name = obj.optNonNullString("name", ""),
-                                    contactNumber = obj.optNonNullString("contact_number", ""),
-                                    totalOrders = obj.optInt("total_orders", 0),
-                                    totalSpent = obj.optDouble("total_spent", 0.0),
-                                    lastOrderTimestamp = obj.optLong("last_order_timestamp", 0L),
-                                    createdAt = obj.optLong("created_at", 0L)
-                                )
+                    val res = turso.execute(
+                        "SELECT id, name, contact_number, total_orders, total_spent, last_order_timestamp, created_at FROM customers ORDER BY name ASC",
+                        emptyList(),
+                        "listenToCustomers"
+                    ).getOrNull()
+                    if (res != null) {
+                        val list = res.rows.map { row ->
+                            CustomerEntity(
+                                id = row.tursoInt("id", 0),
+                                name = row.tursoString("name"),
+                                contactNumber = row.tursoString("contact_number"),
+                                totalOrders = row.tursoInt("total_orders", 0),
+                                totalSpent = row.tursoDouble("total_spent", 0.0),
+                                lastOrderTimestamp = row.tursoLong("last_order_timestamp", 0L),
+                                createdAt = row.tursoLong("created_at", 0L)
                             )
                         }
                         emit(list)
@@ -1292,28 +1256,21 @@ class SupabaseService private constructor() {
     suspend fun uploadStoryPhoto(fileName: String, imageBytes: ByteArray): Result<String> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
         try {
-            val encodedFile = encodeQueryParam(fileName)
-            val body = imageBytes.toRequestBody("image/jpeg".toMediaType())
-            val req = Request.Builder()
-                .url("$STORAGE_BASE_URL/object/$STORAGE_BUCKET/$encodedFile")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .addHeader("Content-Type", "image/jpeg")
-                .addHeader("x-upsert", "true")
-                .post(body)
-                .build()
-            val response = executeRequest(req) ?: return@withContext Result.failure(Exception("Upload failed: no response"))
-            response.use { resp ->
-                if (resp.isSuccessful) {
-                    val publicUrl = "$SUPABASE_URL/storage/v1/object/public/$STORAGE_BUCKET/$encodedFile"
-                    Log.d(TAG, "Story photo uploaded: $publicUrl")
-                    Result.success(publicUrl)
-                } else {
-                    val errorBody = resp.body?.string().orEmpty().ifBlank { "HTTP ${resp.code}" }
-                    Log.e(TAG, "Failed to upload story photo: $errorBody")
-                    Result.failure(Exception("Upload failed: $errorBody"))
-                }
-            }
+            val encoded = android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)
+            val isoNow = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
+                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            }.format(java.util.Date())
+            turso.execute(
+                """
+                INSERT INTO story_photos (file_name, content_type, data_base64, updated_at)
+                VALUES (?, 'image/jpeg', ?, ?)
+                ON CONFLICT(file_name) DO UPDATE SET
+                    data_base64 = excluded.data_base64,
+                    updated_at = excluded.updated_at
+                """.trimIndent(),
+                listOf(fileName, encoded, isoNow),
+                "uploadStoryPhoto($fileName)"
+            ).map { "turso://story_photos/${encodeQueryParam(fileName)}" }
         } catch (e: Exception) {
             Log.e(TAG, "uploadStoryPhoto error: ${e.message}")
             Result.failure(e)
@@ -1321,45 +1278,20 @@ class SupabaseService private constructor() {
     }
 
     /**
-     * List all story photos in the Supabase Storage bucket.
+     * List all story photos stored in Turso story_photos table.
      * @return List of file names
      */
     suspend fun listStoryPhotos(): Result<List<String>> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
         try {
-            val body = JSONObject().apply {
-                put("prefix", "")
-                put("limit", 100)
-                put("offset", 0)
-                put("sortBy", JSONObject().apply {
-                    put("column", "created_at")
-                    put("order", "desc")
-                })
+            val res = turso.execute(
+                "SELECT file_name FROM story_photos ORDER BY updated_at DESC LIMIT 100",
+                emptyList(),
+                "listStoryPhotos"
+            )
+            res.map { rs ->
+                rs.rows.mapNotNull { it.tursoString("file_name").takeIf { n -> n.isNotBlank() && !n.startsWith(".") } }
             }
-            val req = Request.Builder()
-                .url("$STORAGE_BASE_URL/object/list/$STORAGE_BUCKET")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            val arrResult = executeJsonArrayGet(req, "listStoryPhotos")
-            if (arrResult.isFailure) {
-                return@withContext Result.failure(arrResult.exceptionOrNull() ?: Exception("Failed to list story photos"))
-            }
-            val arr = arrResult.getOrThrow()
-            val fileNames = mutableListOf<String>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                val name = obj.optNonNullString("name", "")
-                // Filter only image files, skip .emptyFolderPlaceholder
-                if (name.isNotBlank() && !name.startsWith(".") &&
-                    (name.endsWith(".jpg", ignoreCase = true) ||
-                        name.endsWith(".jpeg", ignoreCase = true) ||
-                        name.endsWith(".png", ignoreCase = true))) {
-                    fileNames.add(name)
-                }
-            }
-            Result.success(fileNames)
         } catch (e: Exception) {
             Log.e(TAG, "listStoryPhotos error: ${e.message}")
             Result.failure(e)
@@ -1367,28 +1299,13 @@ class SupabaseService private constructor() {
     }
 
     /**
-     * Delete a story photo from Supabase Storage.
+     * Delete a story photo from Turso story_photos table.
      */
     suspend fun deleteStoryPhoto(fileName: String): Result<Boolean> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
         try {
-            val encodedFile = encodeQueryParam(fileName)
-            val req = Request.Builder()
-                .url("$STORAGE_BASE_URL/object/$STORAGE_BUCKET/$encodedFile")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .delete()
-                .build()
-            val response = executeRequest(req) ?: return@withContext Result.failure(Exception("Delete failed: no response"))
-            response.use { resp ->
-                if (resp.isSuccessful) {
-                    Log.d(TAG, "Story photo deleted: $fileName")
-                    Result.success(true)
-                } else {
-                    val errorBody = resp.body?.string().orEmpty().ifBlank { "HTTP ${resp.code}" }
-                    Result.failure(Exception("Delete failed: $errorBody"))
-                }
-            }
+            turso.execute("DELETE FROM story_photos WHERE file_name = ?", listOf(fileName), "deleteStoryPhoto($fileName)")
+                .map { true }
         } catch (e: Exception) {
             Log.e(TAG, "deleteStoryPhoto error: ${e.message}")
             Result.failure(e)
@@ -1396,29 +1313,20 @@ class SupabaseService private constructor() {
     }
 
     /**
-     * Download a story photo from Supabase Storage as byte array.
+     * Download a story photo from Turso story_photos table as byte array.
      */
     suspend fun downloadStoryPhoto(fileName: String): Result<ByteArray> = withContext(Dispatchers.IO) {
         if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
         try {
-            val encodedFile = encodeQueryParam(fileName)
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/storage/v1/object/public/$STORAGE_BUCKET/$encodedFile")
-                .get()
-                .build()
-            val response = executeRequest(req) ?: return@withContext Result.failure(Exception("Download failed: no response"))
-            response.use { resp ->
-                if (resp.isSuccessful) {
-                    val bytes = resp.body?.bytes()
-                    if (bytes != null) {
-                        Result.success(bytes)
-                    } else {
-                        Result.failure(Exception("Empty response body"))
-                    }
-                } else {
-                    Result.failure(Exception("Download failed: HTTP ${resp.code}"))
-                }
-            }
+            val res = turso.execute(
+                "SELECT data_base64 FROM story_photos WHERE file_name = ? LIMIT 1",
+                listOf(fileName),
+                "downloadStoryPhoto($fileName)"
+            )
+            if (res.isFailure) return@withContext Result.failure(res.exceptionOrNull() ?: Exception("Download failed"))
+            val b64 = res.getOrThrow().firstOrNull()?.tursoString("data_base64")
+            if (b64.isNullOrBlank()) return@withContext Result.failure(Exception("Story photo not found: $fileName"))
+            Result.success(android.util.Base64.decode(b64, android.util.Base64.DEFAULT))
         } catch (e: Exception) {
             Log.e(TAG, "downloadStoryPhoto error: ${e.message}")
             Result.failure(e)
@@ -1429,85 +1337,46 @@ class SupabaseService private constructor() {
      * Get the public URL for a story photo.
      */
     fun getStoryPhotoUrl(fileName: String): String {
-        return "$SUPABASE_URL/storage/v1/object/public/$STORAGE_BUCKET/${encodeQueryParam(fileName)}"
+        return "turso://story_photos/${encodeQueryParam(fileName)}"
     }
 
     // ==================== RECEIPT DESIGN CLOUD CONFIG ====================
 
     /**
-     * Save receipt design configuration (text, footers, active story photo metadata) to Supabase.
+     * Save receipt design configuration (text, footers, active story photo metadata) to Turso.
      */
-    suspend fun saveReceiptDesignConfig(jsonConfig: String): Result<String> = withContext(Dispatchers.IO) {
-        if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
-        try {
-            val body = JSONObject().apply {
-                put("key", "receipt_design_config")
-                put("value", jsonConfig)
-            }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/sync_metadata")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeMutation(req, "saveReceiptDesignConfig").map { "Receipt design saved to cloud" }
-        } catch (e: Exception) {
-            Log.e(TAG, "saveReceiptDesignConfig error: ${e.message}")
-            Result.failure(e)
-        }
-    }
+    suspend fun saveReceiptDesignConfig(jsonConfig: String): Result<String> =
+        saveSyncMetadata("receipt_design_config", jsonConfig).map { "Receipt design saved to cloud" }
 
     /**
-     * Fetch receipt design configuration from Supabase sync_metadata table.
+     * Fetch receipt design configuration from Turso sync_metadata table.
      */
-    suspend fun fetchReceiptDesignConfig(): String? = withContext(Dispatchers.IO) {
-        if (!isInitialized) return@withContext null
-        try {
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/sync_metadata?key=eq.receipt_design_config&limit=1")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .get()
-                .build()
-            val arr = executeJsonArrayGet(req, "fetchReceiptDesignConfig").getOrNull() ?: return@withContext null
-            if (arr.length() > 0) {
-                return@withContext arr.getJSONObject(0).optNonNullString("value", "").ifBlank { null }
-            }
-            null
-        } catch (e: Exception) {
-            Log.e(TAG, "fetchReceiptDesignConfig error: ${e.message}")
-            null
-        }
-    }
+    suspend fun fetchReceiptDesignConfig(): String? = fetchSyncMetadata("receipt_design_config")
 
     /**
-     * Fetch metadata by key from Supabase sync_metadata table, distinguishing
+     * Fetch metadata by key from Turso sync_metadata table, distinguishing
      * "row not found" (Result.success(null)) from network/HTTP errors (Result.failure).
      */
     suspend fun fetchSyncMetadataResult(key: String): Result<String?> = withContext(Dispatchers.IO) {
         if (!_isInitialized) {
             initialize()
         }
+        if (isInQuotaCooldown()) {
+            return@withContext Result.failure(Exception("fetchSyncMetadata($key) skipped: quota cooldown active"))
+        }
         try {
-            val encodedKey = encodeQueryParam(key)
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/sync_metadata?key=eq.$encodedKey&limit=1")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .get()
-                .build()
-            val arrRes = executeJsonArrayGet(req, "fetchSyncMetadata($key)")
-            if (arrRes.isFailure) {
+            val res = turso.execute(
+                "SELECT value FROM sync_metadata WHERE key = ? LIMIT 1",
+                listOf(key),
+                "fetchSyncMetadata($key)"
+            )
+            if (res.isFailure) {
                 return@withContext Result.failure(
-                    arrRes.exceptionOrNull() ?: Exception("fetchSyncMetadata($key) failed")
+                    res.exceptionOrNull() ?: Exception("fetchSyncMetadata($key) failed")
                 )
             }
-            val arr = arrRes.getOrThrow()
-            if (arr.length() > 0) {
-                val value = arr.getJSONObject(0).optNonNullString("value", "")
-                if (value.isNotBlank()) return@withContext Result.success(value)
-            }
+            val value = res.getOrThrow().firstOrNull()?.tursoString("value")
+            if (!value.isNullOrBlank()) return@withContext Result.success(value)
             Result.success(null)
         } catch (e: Exception) {
             Log.d(TAG, "fetchSyncMetadataResult($key): ${e.message}")
@@ -1516,35 +1385,36 @@ class SupabaseService private constructor() {
     }
 
     /**
-     * Fetch metadata by key from Supabase sync_metadata table.
+     * Fetch metadata by key from Turso sync_metadata table.
      */
     suspend fun fetchSyncMetadata(key: String): String? =
         fetchSyncMetadataResult(key).getOrNull()
 
     /**
-     * Save metadata by key to Supabase sync_metadata table.
+     * Save metadata by key to Turso sync_metadata table.
      */
     suspend fun saveSyncMetadata(key: String, value: String): Result<String> = withContext(Dispatchers.IO) {
         if (!_isInitialized) {
             initialize()
         }
+        if (isInQuotaCooldown()) {
+            return@withContext Result.failure(Exception("saveSyncMetadata($key) skipped: quota cooldown active"))
+        }
         try {
             val isoNow = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
                 timeZone = java.util.TimeZone.getTimeZone("UTC")
             }.format(java.util.Date())
-            val body = JSONObject().apply {
-                put("key", key)
-                put("value", value)
-                put("updated_at", isoNow)
-            }
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/sync_metadata")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .addHeader("Prefer", "resolution=merge-duplicates,return=minimal")
-                .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeMutation(req, "saveSyncMetadata($key)").map { "Metadata $key saved to cloud" }
+            turso.execute(
+                """
+                INSERT INTO sync_metadata (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """.trimIndent(),
+                listOf(key, value, isoNow),
+                "saveSyncMetadata($key)"
+            ).map { "Metadata $key saved to cloud" }
         } catch (e: Exception) {
             Log.e(TAG, "saveSyncMetadata($key) error: ${e.message}")
             Result.failure(e)
@@ -2101,18 +1971,15 @@ class SupabaseService private constructor() {
     suspend fun fetchAllRegisteredDevices(): List<DeviceRegistration> = withContext(Dispatchers.IO) {
         if (!_isInitialized) initialize()
         try {
-            val req = Request.Builder()
-                .url("$SUPABASE_URL/rest/v1/sync_metadata?key=like.device_reg_%25&order=updated_at.desc")
-                .addHeader("apikey", SERVICE_ROLE_KEY)
-                .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
-                .get()
-                .build()
-            val arr = executeJsonArrayGet(req, "fetchAllRegisteredDevices").getOrNull() ?: return@withContext emptyList()
+            val res = turso.execute(
+                "SELECT key, value FROM sync_metadata WHERE key LIKE 'device_reg_%' ORDER BY updated_at DESC LIMIT 500",
+                emptyList(),
+                "fetchAllRegisteredDevices"
+            ).getOrNull() ?: return@withContext emptyList()
             val deviceMap = mutableMapOf<String, DeviceRegistration>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                val key = obj.optNonNullString("key", "")
-                val value = obj.optNonNullString("value", "")
+            for (row in res.rows) {
+                val key = row.tursoString("key")
+                val value = row.tursoString("value")
                 parseDeviceRegistration(key, value)?.let { reg ->
                     val dedupId = reg.deviceId.ifBlank { key }
                     val current = deviceMap[dedupId]

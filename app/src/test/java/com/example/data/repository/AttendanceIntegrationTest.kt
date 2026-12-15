@@ -71,47 +71,65 @@ class AttendanceIntegrationTest {
         val jsonType = "application/json; charset=utf-8".toMediaType()
         val interceptor = Interceptor { chain ->
             val request = chain.request()
-            val url = request.url
-            if (request.method == "GET") {
-                val rawQuery = url.encodedQuery.orEmpty()
-                val keyParam = rawQuery.split("&")
-                    .firstOrNull { it.startsWith("key=eq.") }
-                    ?.removePrefix("key=eq.")
-                    ?.let { URLDecoder.decode(it, "UTF-8") }
-                    .orEmpty()
-                val stored = store[keyParam]
-                val bodyJson = if (stored != null) {
-                    JSONArray().put(
-                        JSONObject().apply {
-                            put("key", keyParam)
-                            put("value", stored)
-                        }
-                    ).toString()
-                } else {
-                    "[]"
+            val buffer = Buffer()
+            request.body?.writeTo(buffer)
+            val root = JSONObject(buffer.readUtf8())
+            val reqs = root.optJSONArray("requests") ?: JSONArray()
+            val resultsArr = JSONArray()
+
+            for (i in 0 until reqs.length()) {
+                val entry = reqs.getJSONObject(i)
+                if (entry.optString("type") == "close") {
+                    resultsArr.put(JSONObject().put("type", "ok").put("response", JSONObject().put("type", "close")))
+                    continue
                 }
-                Response.Builder()
-                    .request(request)
-                    .protocol(Protocol.HTTP_1_1)
-                    .code(200)
-                    .message("OK")
-                    .body(bodyJson.toResponseBody(jsonType))
-                    .build()
-            } else {
-                val buffer = Buffer()
-                request.body?.writeTo(buffer)
-                val bodyObj = JSONObject(buffer.readUtf8())
-                val key = bodyObj.getString("key")
-                val value = bodyObj.getString("value")
-                store[key] = value
-                Response.Builder()
-                    .request(request)
-                    .protocol(Protocol.HTTP_1_1)
-                    .code(201)
-                    .message("Created")
-                    .body("".toResponseBody(jsonType))
-                    .build()
+                val stmt = entry.getJSONObject("stmt")
+                val sql = stmt.getString("sql").trim()
+                val args = stmt.optJSONArray("args") ?: JSONArray()
+
+                if (sql.startsWith("SELECT value FROM sync_metadata", ignoreCase = true)) {
+                    val keyParam = args.optJSONObject(0)?.optString("value").orEmpty()
+                    val stored = store[keyParam]
+                    val rowsArr = JSONArray()
+                    if (stored != null) {
+                        rowsArr.put(JSONArray().put(JSONObject().put("type", "text").put("value", stored)))
+                    }
+                    resultsArr.put(
+                        JSONObject().put("type", "ok").put(
+                            "response",
+                            JSONObject().put("type", "execute").put(
+                                "result",
+                                JSONObject()
+                                    .put("cols", JSONArray().put(JSONObject().put("name", "value")))
+                                    .put("rows", rowsArr)
+                            )
+                        )
+                    )
+                } else {
+                    if (sql.contains("INSERT INTO sync_metadata", ignoreCase = true) && args.length() >= 2) {
+                        val key = args.getJSONObject(0).optString("value")
+                        val value = args.getJSONObject(1).optString("value")
+                        store[key] = value
+                    }
+                    resultsArr.put(
+                        JSONObject().put("type", "ok").put(
+                            "response",
+                            JSONObject().put("type", "execute").put(
+                                "result",
+                                JSONObject().put("cols", JSONArray()).put("rows", JSONArray())
+                            )
+                        )
+                    )
+                }
             }
+
+            Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(JSONObject().put("results", resultsArr).toString().toResponseBody(jsonType))
+                .build()
         }
 
         val okClient = OkHttpClient.Builder()
