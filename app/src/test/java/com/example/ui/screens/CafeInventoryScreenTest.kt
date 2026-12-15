@@ -23,6 +23,9 @@ import com.example.domain.cafeinventory.CafeLogEntryItem
 import com.example.domain.cafeinventory.ClosingDraft
 import com.example.domain.cafeinventory.StockInDraft
 import com.example.ui.theme.FiltrTheme
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -231,7 +234,8 @@ class CafeInventoryScreenTest {
                     onSubmitClosingStock = { _, _ -> },
                     onUpdateMinThreshold = { id, newMin ->
                         updatedThreshold = id to newMin
-                    }
+                    },
+                    todayDateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(1_700_000_000_000L))
                 )
             }
         }
@@ -285,5 +289,33 @@ class CafeInventoryScreenTest {
         composeTestRule.onNodeWithText("Added +4 pkts (1 → 5)").assertDoesNotExist()
         composeTestRule.onNodeWithText("By Riya").performClick()
         composeTestRule.onNodeWithText("Added +4 pkts (1 → 5)").assertIsDisplayed()
+    }
+
+    @Test
+    fun `staff closing stock with zero checked items does not submit`() {
+        val skus = buildSample41Skus()
+        var submitInvoked = false
+
+        composeTestRule.setContent {
+            FiltrTheme {
+                CafeInventoryScreen(
+                    isAdmin = false,
+                    skus = skus,
+                    logs = emptyList(),
+                    onSubmitStockIn = { _, _ -> },
+                    onSubmitClosingStock = { _, onSuccess ->
+                        submitInvoked = true
+                        onSuccess()
+                    },
+                    onUpdateMinThreshold = { _, _ -> }
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithText("Closing Stock (EOD)").performClick()
+        composeTestRule.onNodeWithText("0 / 41 checked").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Save & Submit Closing Stock").performClick()
+
+        assertFalse(submitInvoked)
     }
 }

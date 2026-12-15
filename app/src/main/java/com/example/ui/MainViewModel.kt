@@ -5,6 +5,7 @@ import android.content.Context
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import com.example.data.database.FiltrDatabase
 import com.example.data.entity.InventoryItemEntity
 import com.example.data.entity.InventoryOrderEntity
@@ -34,6 +35,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import com.example.data.entity.AttendanceLogEntity
 import com.example.data.entity.ChecklistCompletionEntity
 import com.example.data.entity.ChecklistTaskEntity
@@ -217,6 +219,7 @@ data class BillingUiState(
     val snackbarMessage: String? = null,
     val isFirestoreConnected: Boolean = false,
     val isSupabaseConnected: Boolean = false,
+    val cloudStatusWarning: String? = null,
     val isNetworkAvailable: Boolean = true,
     // Inventory
     val showInventoryMasterDialog: Boolean = false,
@@ -1173,12 +1176,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.thenBy { it.priorityTier }.thenBy { it.item.orderIndex }
         )
 
-        InventoryNotificationHelper.checkAndNotifyKitchenAlerts(
-            context = getApplication(),
-            reorderList = reorderList,
-            isAdmin = _uiState.value.currentRole == "ADMIN"
-        )
-
         val openingPending = KitchenSection.entries.filter { sec ->
             val secItems = activeItems.filter { it.sectionId == sec.id }
             secItems.isNotEmpty() && secItems.any { it.id !in openingByItem }
@@ -1692,6 +1689,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        // Observe Supabase quota/restriction state so UI never shows false "Connected"
+        viewModelScope.launch {
+            SupabaseService.getInstance().cloudRestrictionReason.collect { reason ->
+                if (!reason.isNullOrBlank()) {
+                    _uiState.update { it.copy(isSupabaseConnected = false, cloudStatusWarning = reason) }
+                } else if (_uiState.value.cloudStatusWarning != null) {
+                    _uiState.update {
+                        it.copy(
+                            isSupabaseConnected = SupabaseService.getInstance().isInitialized,
+                            cloudStatusWarning = null
+                        )
+                    }
+                }
+            }
+        }
+
         // Initialize Cloud Services: Supabase is primary, Firestore is fallback
         viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -1702,7 +1715,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     Log.d("MainViewModel", "Supabase connected successfully — starting Supabase listeners")
                     repository.startSupabaseListeners(viewModelScope)
                     repository.reconcileChecklistFromCloud(todayDateKey)
-                    repository.reconcileKitchenInventoryFromCloud(todayDateKey)
                     reconcileKitchenAlertRulesFromCloud()
                     refreshPreviousClosingReferenceInternal(todayDateKey)
                     reconcileAttendanceStoreConfigFromCloud()
@@ -1730,13 +1742,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                repository.deduplicateMenuItems()
-                // One-time check only at startup (not reactive to prevent infinite loop)
-                val items = menuItems.first()
-                val hasLegacyItems = items.any { it.name.contains("South Indian", ignoreCase = true) || it.name.contains("Masala Chai", ignoreCase = true) }
-                if (items.isEmpty() || hasLegacyItems) {
-                    repository.resetMenuToFiltrDefault()
+                val outcome = repository.ensureMenuInitializedSafely()
+                if (outcome != FiltrRepository.MenuRecoveryOutcome.PRESERVED_EXISTING) {
+                    Log.w("MainViewModel", "Startup menu recovery action: $outcome")
                 }
+                repository.deduplicateMenuItems()
             } catch (e: Exception) {
                 Log.w(TAG, "Menu startup initialization failed: ${e.message}")
             }
@@ -1744,13 +1754,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         // Automatic periodic Cloud & Google Sheets Sync Loop (Runs every 60 seconds)
         viewModelScope.launch(Dispatchers.IO) {
+            var periodicTick = 0
             while (true) {
                 kotlinx.coroutines.delay(60 * 1000L) // 1 minute background check across all devices
+                periodicTick++
                 refreshDateKeyIfNeeded()
-                try {
-                    repository.syncPendingOrdersToSupabase()
-                } catch (e: Exception) {
-                    Log.w("MainViewModel", "Background Supabase sync failed, will retry: ${e.message}")
+                val inQuotaCooldown = SupabaseService.getInstance().isInQuotaCooldown()
+                if (!inQuotaCooldown) {
+                    try {
+                        repository.syncPendingOrdersToSupabase()
+                    } catch (e: Exception) {
+                        Log.w("MainViewModel", "Background Supabase sync failed, will retry: ${e.message}")
+                    }
                 }
                 try {
                     val url = _uiState.value.googleSheetsWebhookUrl
@@ -1760,28 +1775,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (e: Exception) {
                     Log.w("MainViewModel", "Background Sheets sync failed, will retry: ${e.message}")
                 }
-                try {
-                    repository.reconcileChecklistFromCloud(_activeDateKey.value)
-                    repository.reconcileKitchenInventoryFromCloud(_activeDateKey.value)
-                    reconcileAttendanceStoreConfigFromCloud()
-                    val periodicDate = _activeDateKey.value
-                    val periodicMonth = periodicDate.substring(0, 7)
-                    repository.reconcileAttendanceFromCloud(periodicMonth)
-                    if ((periodicDate.substringAfterLast("-").toIntOrNull() ?: 99) <= 2) {
-                        repository.reconcileAttendanceFromCloud(
-                            AttendanceCalculator.previousMonthKey(periodicMonth)
-                        )
+                if (!inQuotaCooldown && periodicTick % 3 == 0) {
+                    try {
+                        repository.reconcileChecklistFromCloud(_activeDateKey.value)
+                        reconcileAttendanceStoreConfigFromCloud()
+                        val periodicDate = _activeDateKey.value
+                        val periodicMonth = periodicDate.substring(0, 7)
+                        repository.reconcileAttendanceFromCloud(periodicMonth)
+                        if ((periodicDate.substringAfterLast("-").toIntOrNull() ?: 99) <= 2) {
+                            repository.reconcileAttendanceFromCloud(
+                                AttendanceCalculator.previousMonthKey(periodicMonth)
+                            )
+                        }
+                        repository.reconcileStaffRosterFromCloud()
+                        repository.reconcileKdsClaimsFromCloud()
+                        repository.reconcileCafeInventoryFromCloud()
+                    } catch (e: Exception) {
+                        Log.w("MainViewModel", "Periodic checklist reconcile failed: ${e.message}")
                     }
-                    repository.reconcileStaffRosterFromCloud()
-                    repository.reconcileKdsClaimsFromCloud()
-                    repository.reconcileCafeInventoryFromCloud()
-                } catch (e: Exception) {
-                    Log.w("MainViewModel", "Periodic checklist reconcile failed: ${e.message}")
-                }
-                // Check for updates and sync heartbeat every minute on every installed device
-                syncDeviceAccessHeartbeat()
-                withContext(Dispatchers.Main) {
-                    checkForAppUpdates(isManualCheck = false)
+                    // Check for updates and sync heartbeat every 3 minutes on every installed device
+                    syncDeviceAccessHeartbeat()
+                    withContext(Dispatchers.Main) {
+                        checkForAppUpdates(isManualCheck = false)
+                    }
                 }
             }
         }
@@ -1789,11 +1805,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Load story photos from Supabase Storage
         loadStoryPhotos()
 
-        // Startup backfill: fetch current month's orders from cloud to handle cases where
-        // the real-time listener was frozen by battery optimization (e.g. OnePlus OplusHansManager)
-        // or app was installed on a new device.
+        // Startup backfill: fetch 48h orders if local DB already has month orders, or full month on fresh install.
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (SupabaseService.getInstance().isInQuotaCooldown()) return@launch
+                val nowMs = System.currentTimeMillis()
                 val monthStartMs = Calendar.getInstance().apply {
                     set(Calendar.DAY_OF_MONTH, 1)
                     set(Calendar.HOUR_OF_DAY, 0)
@@ -1801,9 +1817,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     set(Calendar.SECOND, 0)
                     set(Calendar.MILLISECOND, 0)
                 }.timeInMillis
-                val backfilled = repository.backfillOrdersForDateRange(monthStartMs, System.currentTimeMillis())
+                val existingMonthOrders = database.orderDao().getTodayOrderCount(monthStartMs)
+                val backfillFromMs = if (existingMonthOrders > 0) {
+                    maxOf(monthStartMs, nowMs - (48L * 60 * 60 * 1000))
+                } else {
+                    monthStartMs
+                }
+                val backfilled = repository.backfillOrdersForDateRange(backfillFromMs, nowMs)
                 if (backfilled > 0) {
-                    Log.d("MainViewModel", "Startup backfill: $backfilled orders synced for current month")
+                    Log.d("MainViewModel", "Startup backfill: $backfilled orders synced")
                 }
             } catch (e: Exception) {
                 Log.w("MainViewModel", "Startup backfill failed: ${e.message}")
@@ -5602,39 +5624,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val isSubmittingCafeInventory = AtomicBoolean(false)
+
     fun submitCafeStockIn(
         drafts: Map<String, StockInDraft>,
         onSubmitted: () -> Unit = {}
     ) {
+        if (!isSubmittingCafeInventory.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
-            val dao = database.cafeInventoryDao()
-            val current = dao.getAllSkusSync()
-            val nowMs = System.currentTimeMillis()
-            val result = CafeInventoryMath.applyStockIn(current, drafts, nowMs)
-            if (result.logEntries.isEmpty()) {
-                _uiState.update {
-                    it.copy(snackbarMessage = "Enter at least 1 received item to submit Stock In.")
+            try {
+                val dao = database.cafeInventoryDao()
+                val current = dao.getAllSkusSync()
+                val nowMs = System.currentTimeMillis()
+                val result = CafeInventoryMath.applyStockIn(current, drafts, nowMs)
+                if (result.logEntries.isEmpty()) {
+                    _uiState.update {
+                        it.copy(snackbarMessage = "Enter at least 1 received item to submit Stock In.")
+                    }
+                    return@launch
                 }
-                return@launch
-            }
-            dao.upsertSkus(result.updatedSkus)
-            val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
-            val actor = _uiState.value.operatorName.ifBlank { _uiState.value.currentRole }
-            dao.insertLog(
-                CafeInventoryLogEntity(
-                    dateKey = dateKey,
-                    timestamp = nowMs,
-                    eventType = "STOCK_IN",
-                    actorName = actor,
-                    entriesJson = CafeInventoryMath.encodeLogEntries(result.logEntries)
-                )
-            )
-            repository.syncCafeInventoryToCloud()
-            withContext(Dispatchers.Main) {
-                _uiState.update {
-                    it.copy(snackbarMessage = "Stock In saved (${result.logEntries.size} items updated)!")
+                val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
+                val actor = _uiState.value.operatorName.ifBlank { _uiState.value.currentRole }
+                database.withTransaction {
+                    dao.upsertSkus(result.updatedSkus)
+                    dao.insertLog(
+                        CafeInventoryLogEntity(
+                            dateKey = dateKey,
+                            timestamp = nowMs,
+                            eventType = "STOCK_IN",
+                            actorName = actor,
+                            entriesJson = CafeInventoryMath.encodeLogEntries(result.logEntries)
+                        )
+                    )
                 }
-                onSubmitted()
+                withContext(Dispatchers.Main) {
+                    _uiState.update {
+                        it.copy(snackbarMessage = "Stock In saved (${result.logEntries.size} items updated)!")
+                    }
+                    onSubmitted()
+                }
+                viewModelScope.launch(Dispatchers.IO) {
+                    repository.syncCafeInventoryToCloud()
+                }
+            } finally {
+                isSubmittingCafeInventory.set(false)
             }
         }
     }
@@ -5643,29 +5676,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         drafts: Map<String, ClosingDraft>,
         onSubmitted: () -> Unit = {}
     ) {
+        if (!isSubmittingCafeInventory.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
-            val dao = database.cafeInventoryDao()
-            val current = dao.getAllSkusSync()
-            val nowMs = System.currentTimeMillis()
-            val result = CafeInventoryMath.applyClosingStock(current, drafts, nowMs)
-            dao.upsertSkus(result.updatedSkus)
-            val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
-            val actor = _uiState.value.operatorName.ifBlank { _uiState.value.currentRole }
-            dao.insertLog(
-                CafeInventoryLogEntity(
-                    dateKey = dateKey,
-                    timestamp = nowMs,
-                    eventType = "CLOSING",
-                    actorName = actor,
-                    entriesJson = CafeInventoryMath.encodeLogEntries(result.logEntries)
-                )
-            )
-            repository.syncCafeInventoryToCloud()
-            withContext(Dispatchers.Main) {
-                _uiState.update {
-                    it.copy(snackbarMessage = "Closing Stock submitted & synced to Admin!")
+            try {
+                val dao = database.cafeInventoryDao()
+                val current = dao.getAllSkusSync()
+                if (current.isEmpty()) {
+                    _uiState.update {
+                        it.copy(snackbarMessage = "Inventory catalog is still loading. Please try again.")
+                    }
+                    return@launch
                 }
-                onSubmitted()
+                val nowMs = System.currentTimeMillis()
+                val result = CafeInventoryMath.applyClosingStock(current, drafts, nowMs)
+                val dateKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
+                val actor = _uiState.value.operatorName.ifBlank { _uiState.value.currentRole }
+                database.withTransaction {
+                    dao.upsertSkus(result.updatedSkus)
+                    dao.insertLog(
+                        CafeInventoryLogEntity(
+                            dateKey = dateKey,
+                            timestamp = nowMs,
+                            eventType = "CLOSING",
+                            actorName = actor,
+                            entriesJson = CafeInventoryMath.encodeLogEntries(result.logEntries)
+                        )
+                    )
+                }
+                withContext(Dispatchers.Main) {
+                    _uiState.update {
+                        it.copy(snackbarMessage = "Closing Stock saved & syncing to Admin!")
+                    }
+                    onSubmitted()
+                }
+                viewModelScope.launch(Dispatchers.IO) {
+                    repository.syncCafeInventoryToCloud()
+                }
+            } finally {
+                isSubmittingCafeInventory.set(false)
             }
         }
     }
@@ -5700,7 +5748,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _kitchenInternalEntries.value = loadInternalEntriesFromPrefs(key)
         viewModelScope.launch(Dispatchers.IO) {
             repository.reconcileCafeInventoryFromCloud()
-            repository.reconcileKitchenInventoryFromCloud(key)
             reconcileKitchenAlertRulesFromCloud()
             refreshPreviousClosingReferenceInternal(key)
             val cloudInternal = repository.fetchCloudKitchenInternalUsage(key)

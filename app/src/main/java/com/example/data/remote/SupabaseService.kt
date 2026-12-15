@@ -6,6 +6,9 @@ import com.example.data.entity.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
@@ -107,6 +110,34 @@ class SupabaseService private constructor() {
     private var _isInitialized = false
     val isInitialized: Boolean get() = _isInitialized
 
+    private val _cloudRestrictionReason = MutableStateFlow<String?>(null)
+    val cloudRestrictionReason: StateFlow<String?> = _cloudRestrictionReason.asStateFlow()
+
+    @Volatile
+    private var quotaCooldownUntilMs: Long = 0L
+
+    fun isInQuotaCooldown(nowMs: Long = System.currentTimeMillis()): Boolean = nowMs < quotaCooldownUntilMs
+
+    internal fun recordHttpOutcome(code: Int, body: String, nowMs: Long = System.currentTimeMillis()) {
+        if (code in 200..299) {
+            quotaCooldownUntilMs = 0L
+            _cloudRestrictionReason.value = null
+        } else if (
+            code == 402 ||
+            body.contains("exceed_egress_quota", ignoreCase = true) ||
+            (code == 403 && body.contains("restricted", ignoreCase = true))
+        ) {
+            quotaCooldownUntilMs = nowMs + 5 * 60_000L
+            _cloudRestrictionReason.value =
+                "Supabase egress quota exceeded — cloud sync paused (offline POS active)"
+        }
+    }
+
+    internal fun clearQuotaStateForTest() {
+        quotaCooldownUntilMs = 0L
+        _cloudRestrictionReason.value = null
+    }
+
     fun initialize(): Boolean {
         if (_isInitialized) return true
         return try {
@@ -141,13 +172,18 @@ class SupabaseService private constructor() {
     }
 
     private fun executeMutation(request: Request, actionLabel: String): Result<Unit> {
+        if (isInQuotaCooldown()) {
+            return Result.failure(Exception("$actionLabel skipped: Supabase quota cooldown active"))
+        }
         val resp = executeRequest(request)
             ?: return Result.failure(Exception("$actionLabel: network request failed"))
         return resp.use { r ->
             if (r.isSuccessful) {
+                recordHttpOutcome(r.code, "")
                 Result.success(Unit)
             } else {
                 val errBody = r.body?.string().orEmpty().take(300)
+                recordHttpOutcome(r.code, errBody)
                 Log.w(TAG, "$actionLabel failed: HTTP ${r.code} $errBody")
                 Result.failure(Exception("$actionLabel failed with HTTP ${r.code}"))
             }
@@ -155,16 +191,22 @@ class SupabaseService private constructor() {
     }
 
     private fun executeJsonArrayGet(request: Request, actionLabel: String): Result<JSONArray> {
+        if (isInQuotaCooldown()) {
+            return Result.failure(Exception("$actionLabel skipped: Supabase quota cooldown active"))
+        }
         val resp = executeRequest(request)
             ?: return Result.failure(Exception("$actionLabel: network request failed"))
         return resp.use { r ->
             val bodyStr = r.body?.string().orEmpty()
             if (!r.isSuccessful) {
+                recordHttpOutcome(r.code, bodyStr)
                 Log.w(TAG, "$actionLabel failed: HTTP ${r.code} ${bodyStr.take(200)}")
                 Result.failure(Exception("$actionLabel failed with HTTP ${r.code}"))
             } else if (bodyStr.isBlank()) {
+                recordHttpOutcome(r.code, "")
                 Result.success(JSONArray())
             } else {
+                recordHttpOutcome(r.code, "")
                 try {
                     Result.success(JSONArray(bodyStr))
                 } catch (e: Exception) {
@@ -460,15 +502,15 @@ class SupabaseService private constructor() {
         set(Calendar.MILLISECOND, 0)
     }.timeInMillis
 
-    fun listenToOrdersSnapshots(intervalMs: Long = 2_000L): Flow<RemoteOrdersSnapshot> = flow {
+    fun listenToOrdersSnapshots(intervalMs: Long = 10_000L): Flow<RemoteOrdersSnapshot> = flow {
         var cycle = 0
         while (true) {
-            if (isInitialized) {
+            if (isInitialized && !isInQuotaCooldown()) {
                 try {
                     cycle++
-                    // Frequent cycles (every 2s): poll today's orders (starting midnight today).
-                    // Every 25 cycles (~50s): expand to 48 hours for cross-day reconciliation.
-                    val isFullReconcile = cycle % 25 == 0
+                    // Frequent cycles (every 10s): poll today's orders (starting midnight today).
+                    // Every 60 cycles (~10 min): expand to 48 hours for cross-day reconciliation.
+                    val isFullReconcile = cycle % 60 == 0
                     val syncWindowMs = if (isFullReconcile) {
                         System.currentTimeMillis() - (48L * 60 * 60 * 1000)
                     } else {
@@ -481,7 +523,7 @@ class SupabaseService private constructor() {
                     Log.e(TAG, "listenToOrders error: ${e.message}")
                 }
             }
-            delay(intervalMs) // 2.0 seconds for instant multi-device order delivery
+            delay(intervalMs) // 10 seconds to conserve Supabase egress while keeping POS live
         }
     }.flowOn(Dispatchers.IO)
 
@@ -494,7 +536,7 @@ class SupabaseService private constructor() {
     // ==================== SEQUENCE GENERATION ====================
 
     suspend fun getNextOrderSequence(datePart: String): Result<Int> = withContext(Dispatchers.IO) {
-        if (!isInitialized) return@withContext Result.failure(Exception("Not initialized"))
+        if (!isInitialized || isInQuotaCooldown()) return@withContext Result.failure(Exception("Not initialized or quota cooldown"))
         try {
             val json = JSONObject().apply { put("p_date_part", datePart) }
             val req = Request.Builder()
@@ -507,9 +549,11 @@ class SupabaseService private constructor() {
             response.use { resp ->
                 val bodyStr = resp.body?.string()?.trim().orEmpty()
                 if (!resp.isSuccessful) {
+                    recordHttpOutcome(resp.code, bodyStr)
                     Log.w(TAG, "getNextOrderSequence HTTP ${resp.code}: ${bodyStr.take(200)}")
                     return@withContext Result.failure(Exception("Sequence RPC failed with HTTP ${resp.code}"))
                 }
+                recordHttpOutcome(resp.code, "")
                 val seq = bodyStr.toIntOrNull()
                     ?: return@withContext Result.failure(Exception("Invalid sequence response: $bodyStr"))
                 Result.success(seq)
@@ -690,7 +734,7 @@ class SupabaseService private constructor() {
                     Log.e(TAG, "listenToMenuItems error: ${e.message}")
                 }
             }
-            delay(30_000)
+            delay(300_000)
         }
     }.flowOn(Dispatchers.IO)
 
@@ -765,7 +809,7 @@ class SupabaseService private constructor() {
                     Log.e(TAG, "listenToUpiAccounts error: ${e.message}")
                 }
             }
-            delay(30_000)
+            delay(600_000)
         }
     }.flowOn(Dispatchers.IO)
 
@@ -980,11 +1024,13 @@ class SupabaseService private constructor() {
     // ==================== INVENTORY POLLING LISTENERS ====================
 
     fun listenToInventoryOrders(): Flow<List<Pair<InventoryOrderEntity, List<InventoryOrderItemEntity>>>> = flow {
+        var firstCycle = true
         while (true) {
-            if (isInitialized) {
+            if (isInitialized && !isInQuotaCooldown()) {
                 try {
-                    // Fetch recent inventory orders (last 30 days)
-                    val cutoffMs = System.currentTimeMillis() - (30L * 24 * 60 * 60 * 1000)
+                    // Fetch 30 days on startup, 7 days on periodic refreshes to conserve egress
+                    val lookbackDays = if (firstCycle) 30L else 7L
+                    val cutoffMs = System.currentTimeMillis() - (lookbackDays * 24 * 60 * 60 * 1000)
                     val req = Request.Builder()
                         .url("$SUPABASE_URL/rest/v1/inventory_orders?select=*,inventory_order_items(*)&timestamp=gte.$cutoffMs&order=timestamp.desc")
                         .addHeader("apikey", SERVICE_ROLE_KEY)
@@ -1025,12 +1071,13 @@ class SupabaseService private constructor() {
                             list.add(Pair(order, items))
                         }
                         emit(list)
+                        firstCycle = false
                     }
                 } catch (e: Exception) {
                     Log.e(TAG, "listenToInventoryOrders error: ${e.message}")
                 }
             }
-            delay(30_000)
+            delay(300_000)
         }
     }.flowOn(Dispatchers.IO)
 
@@ -1066,7 +1113,7 @@ class SupabaseService private constructor() {
                     Log.e(TAG, "listenToInventoryItems error: ${e.message}")
                 }
             }
-            delay(30_000)
+            delay(300_000)
         }
     }.flowOn(Dispatchers.IO)
 
@@ -1103,7 +1150,7 @@ class SupabaseService private constructor() {
                     Log.e(TAG, "listenToInventoryUsage error: ${e.message}")
                 }
             }
-            delay(30_000)
+            delay(300_000)
         }
     }.flowOn(Dispatchers.IO)
 
@@ -1227,7 +1274,7 @@ class SupabaseService private constructor() {
                     Log.e(TAG, "listenToCustomers error: ${e.message}")
                 }
             }
-            delay(30_000)
+            delay(600_000)
         }
     }.flowOn(Dispatchers.IO)
 
@@ -1435,9 +1482,10 @@ class SupabaseService private constructor() {
     }
 
     /**
-     * Fetch metadata by key from Supabase sync_metadata table.
+     * Fetch metadata by key from Supabase sync_metadata table, distinguishing
+     * "row not found" (Result.success(null)) from network/HTTP errors (Result.failure).
      */
-    suspend fun fetchSyncMetadata(key: String): String? = withContext(Dispatchers.IO) {
+    suspend fun fetchSyncMetadataResult(key: String): Result<String?> = withContext(Dispatchers.IO) {
         if (!_isInitialized) {
             initialize()
         }
@@ -1449,17 +1497,29 @@ class SupabaseService private constructor() {
                 .addHeader("Authorization", "Bearer $SERVICE_ROLE_KEY")
                 .get()
                 .build()
-            val arr = executeJsonArrayGet(req, "fetchSyncMetadata($key)").getOrNull() ?: return@withContext null
+            val arrRes = executeJsonArrayGet(req, "fetchSyncMetadata($key)")
+            if (arrRes.isFailure) {
+                return@withContext Result.failure(
+                    arrRes.exceptionOrNull() ?: Exception("fetchSyncMetadata($key) failed")
+                )
+            }
+            val arr = arrRes.getOrThrow()
             if (arr.length() > 0) {
                 val value = arr.getJSONObject(0).optNonNullString("value", "")
-                if (value.isNotBlank()) return@withContext value
+                if (value.isNotBlank()) return@withContext Result.success(value)
             }
-            null
+            Result.success(null)
         } catch (e: Exception) {
-            Log.d(TAG, "fetchSyncMetadata($key): ${e.message}")
-            null
+            Log.d(TAG, "fetchSyncMetadataResult($key): ${e.message}")
+            Result.failure(e)
         }
     }
+
+    /**
+     * Fetch metadata by key from Supabase sync_metadata table.
+     */
+    suspend fun fetchSyncMetadata(key: String): String? =
+        fetchSyncMetadataResult(key).getOrNull()
 
     /**
      * Save metadata by key to Supabase sync_metadata table.
@@ -1755,12 +1815,20 @@ class SupabaseService private constructor() {
         fetchSyncMetadata("cafe_inventory_skus_v1")
     }
 
+    suspend fun fetchCafeInventorySkusResult(): Result<String?> = withContext(Dispatchers.IO) {
+        fetchSyncMetadataResult("cafe_inventory_skus_v1")
+    }
+
     suspend fun saveCafeInventorySkus(json: String): Result<String> = withContext(Dispatchers.IO) {
         saveSyncMetadata("cafe_inventory_skus_v1", json)
     }
 
     suspend fun fetchCafeInventoryLogs(): String? = withContext(Dispatchers.IO) {
         fetchSyncMetadata("cafe_inventory_logs_v1")
+    }
+
+    suspend fun fetchCafeInventoryLogsResult(): Result<String?> = withContext(Dispatchers.IO) {
+        fetchSyncMetadataResult("cafe_inventory_logs_v1")
     }
 
     suspend fun saveCafeInventoryLogs(json: String): Result<String> = withContext(Dispatchers.IO) {

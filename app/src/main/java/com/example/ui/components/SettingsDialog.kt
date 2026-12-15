@@ -64,6 +64,7 @@ fun SettingsDialog(
     currentWebhookUrl: String,
     isFirestoreConnected: Boolean = false,
     isSupabaseConnected: Boolean = false,
+    cloudStatusWarning: String? = null,
     isPrinterConnected: Boolean = false,
     printerName: String? = null,
     appVersionName: String = BuildConfig.VERSION_NAME,
@@ -110,9 +111,19 @@ fun SettingsDialog(
                     .testTag("settings_dialog")
             ) {
                 // Cloud Database Status Card
-                val cloudConnected = isSupabaseConnected || isFirestoreConnected
-                val primaryLabel = if (isSupabaseConnected) "Supabase (Primary)" else "Firebase Firestore"
-                val primaryColor = if (isSupabaseConnected) Color(0xFF10B981) else if (isFirestoreConnected) Color(0xFF1565C0) else Color(0xFF9E9E9E)
+                val hasCloudWarning = !cloudStatusWarning.isNullOrBlank()
+                val cloudConnected = !hasCloudWarning && (isSupabaseConnected || isFirestoreConnected)
+                val primaryLabel = when {
+                    hasCloudWarning -> "Supabase Restricted"
+                    isSupabaseConnected -> "Supabase (Primary)"
+                    else -> "Firebase Firestore"
+                }
+                val primaryColor = when {
+                    hasCloudWarning -> Color(0xFFDC2626)
+                    isSupabaseConnected -> Color(0xFF10B981)
+                    isFirestoreConnected -> Color(0xFF1565C0)
+                    else -> Color(0xFF9E9E9E)
+                }
                 Card(
                     colors = CardDefaults.cardColors(
                         containerColor = primaryColor.copy(alpha = 0.15f)
@@ -139,12 +150,15 @@ fun SettingsDialog(
                                 color = primaryColor
                             )
                             Text(
-                                text = if (isSupabaseConnected)
-                                    "Connected — Real-time multi-device sync active (PostgreSQL)"
-                                else if (isFirestoreConnected)
-                                    "Connected — Firestore fallback active"
-                                else
-                                    "Not connected — Running in offline mode",
+                                text = when {
+                                    hasCloudWarning -> cloudStatusWarning!!
+                                    isSupabaseConnected ->
+                                        "Connected — Real-time multi-device sync active (PostgreSQL)"
+                                    isFirestoreConnected ->
+                                        "Connected — Firestore fallback active"
+                                    else ->
+                                        "Not connected — Running in offline mode"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

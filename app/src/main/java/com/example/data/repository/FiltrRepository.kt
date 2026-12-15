@@ -14,6 +14,7 @@ import com.example.data.dao.MenuDao
 import com.example.data.dao.OrderDao
 import com.example.data.dao.UpiAccountDao
 import com.example.data.database.FiltrDatabase
+import com.example.data.database.FiltrDefaultMenuCatalog
 import com.example.data.entity.AttendanceLogEntity
 import com.example.data.entity.CafeInventoryLogEntity
 import com.example.data.entity.CafeInventorySkuEntity
@@ -395,17 +396,19 @@ class FiltrRepository(
             }
         }
 
-        // Fast KDS claim sync polling (every 2.5s) so baristas see live claims across devices
+        // KDS claim sync polling (every 8s) so baristas see live claims without burning egress
         scope.launch(Dispatchers.IO) {
             while (true) {
                 try {
-                    reconcileKdsClaimsFromCloud()
+                    if (!supabaseService.isInQuotaCooldown()) {
+                        reconcileKdsClaimsFromCloud()
+                    }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Fast KDS claim poll error: ${e.message}")
                 }
-                kotlinx.coroutines.delay(2_500L)
+                kotlinx.coroutines.delay(8_000L)
             }
         }
 
@@ -910,14 +913,14 @@ class FiltrRepository(
 
             duplicates.forEach {
                 // Also delete from Supabase / Firestore
-                if (supabaseService.isInitialized) {
+                if (supabaseService.isInitialized && !supabaseService.isInQuotaCooldown()) {
                     try {
                         val res = supabaseService.deleteMenuItem(it.id)
                         if (res.isSuccess) pendingMenuDeleteIds.remove(it.id)
                     } catch (e: Exception) {
                         Log.w(TAG, "Failed to delete duplicate from Supabase: ${e.message}")
                     }
-                } else {
+                } else if (!supabaseService.isInitialized) {
                     pendingMenuDeleteIds.remove(it.id)
                 }
                 if (firestoreService.isInitialized) {
@@ -933,6 +936,29 @@ class FiltrRepository(
         }
     }
 
+    enum class MenuRecoveryOutcome {
+        PRESERVED_EXISTING,
+        SEEDED_EMPTY,
+        RECOVERED_FROM_LEGACY_WIPE
+    }
+
+    suspend fun ensureMenuInitializedSafely(): MenuRecoveryOutcome = menuSyncMutex.withLock {
+        val existing = menuDao.getAllMenuItemsList()
+        when {
+            existing.isEmpty() -> {
+                menuDao.insertAll(FiltrDefaultMenuCatalog.PRODUCTION_ITEMS)
+                MenuRecoveryOutcome.SEEDED_EMPTY
+            }
+            FiltrDefaultMenuCatalog.isCorruptedLegacyDefaultMenu(existing) ||
+                FiltrDefaultMenuCatalog.hasLegacyPreFiltrItems(existing) -> {
+                menuDao.deleteAllMenuItems()
+                menuDao.insertAll(FiltrDefaultMenuCatalog.PRODUCTION_ITEMS)
+                MenuRecoveryOutcome.RECOVERED_FROM_LEGACY_WIPE
+            }
+            else -> MenuRecoveryOutcome.PRESERVED_EXISTING
+        }
+    }
+
     suspend fun resetMenuToFiltrDefault() {
         val allItems = menuSyncMutex.withLock {
             try {
@@ -940,37 +966,12 @@ class FiltrRepository(
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to clear old menu items: ${e.message}")
             }
-            val defaultItems = listOf(
-                // ICED COFFEE
-                MenuItemEntity(name = "Americano", category = "ICED COFFEE", price = 79.0, description = "Milk + Whipped Cream + Flavour + Coffee"),
-                MenuItemEntity(name = "Vanila Iced Coffee", category = "ICED COFFEE", price = 99.0, description = "Milk + Whipped Cream + Flavour + Coffee"),
-                MenuItemEntity(name = "Hazelnut Iced Coffee", category = "ICED COFFEE", price = 99.0, description = "Milk + Whipped Cream + Flavour + Coffee"),
-                MenuItemEntity(name = "Caramel Iced Coffee", category = "ICED COFFEE", price = 99.0, description = "Milk + Whipped Cream + Flavour + Coffee"),
-                MenuItemEntity(name = "Vietnamese Iced Coffee", category = "ICED COFFEE", price = 99.0, description = "Milk + Whipped Cream + Flavour + Coffee"),
-                MenuItemEntity(name = "OG Vietnamese", category = "ICED COFFEE", price = 109.0, description = "Milk + Whipped Cream + Flavour + Coffee"),
-
-                // FRAPPE
-                MenuItemEntity(name = "Just Frappe", category = "FRAPPE", price = 109.0, description = "Ice Cream + Coffee + Flavour"),
-                MenuItemEntity(name = "Vanila Frappe", category = "FRAPPE", price = 129.0, description = "Ice Cream + Coffee + Flavour"),
-                MenuItemEntity(name = "Hazelnut Frappe", category = "FRAPPE", price = 129.0, description = "Ice Cream + Coffee + Flavour"),
-                MenuItemEntity(name = "Caramel Frappe", category = "FRAPPE", price = 129.0, description = "Ice Cream + Coffee + Flavour"),
-
-                // FRIES
-                MenuItemEntity(name = "Salted Fries", category = "FRIES", price = 89.0, description = "Potato + Deep Fry"),
-                MenuItemEntity(name = "Peri Peri Fries", category = "FRIES", price = 99.0, description = "Potato + Deep Fry"),
-
-                // SANDWICH
-                MenuItemEntity(name = "Bombay", category = "SANDWICH", price = 89.0, description = "Fried Meshed Aaloo + Cheese (Extra Cheese Slice ₹15)"),
-                MenuItemEntity(name = "Cheese Corn", category = "SANDWICH", price = 99.0, description = "Sweet Corn + Cheese (Extra Cheese Slice ₹15)"),
-                MenuItemEntity(name = "Caramalized Onion", category = "SANDWICH", price = 109.0, description = "Caramel Onion + Cheese (Extra Cheese Slice ₹15)"),
-                MenuItemEntity(name = "Paneer Sandwich", category = "SANDWICH", price = 119.0, description = "Paneer + Olive + Onion + Cucumber (Extra Cheese Slice ₹15)")
-            )
-            menuDao.insertAll(defaultItems)
+            menuDao.insertAll(FiltrDefaultMenuCatalog.PRODUCTION_ITEMS)
             menuDao.getAllMenuItemsList()
         }
 
         // Sync defaults to Supabase / Firestore
-        if (supabaseService.isInitialized) {
+        if (supabaseService.isInitialized && !supabaseService.isInQuotaCooldown()) {
             try {
                 supabaseService.syncAllMenuItems(allItems)
             } catch (e: Exception) {
@@ -1565,6 +1566,7 @@ class FiltrRepository(
 
     suspend fun syncPendingOrdersToSupabase(): Result<String> {
         if (!supabaseService.isInitialized) return Result.failure(Exception("Supabase not initialized"))
+        if (supabaseService.isInQuotaCooldown()) return Result.failure(Exception("Supabase quota cooldown active"))
 
         // 1. Retry pending order deletions so deleted orders cannot be resurrected
         for (delOrderId in pendingOrderDeletions.toList()) {
@@ -1582,6 +1584,15 @@ class FiltrRepository(
             if (res.isSuccess) {
                 orderDao.updateSyncStatus(orderWithItems.order.orderId, "SYNCED")
                 syncedCount++
+            }
+        }
+
+        // 2b. Retry unsynced raw material purchase orders (inventory_orders)
+        val unsyncedInvOrders = inventoryDao?.getUnsyncedInventoryOrders().orEmpty()
+        for (invOrderWithItems in unsyncedInvOrders) {
+            val res = supabaseService.saveInventoryOrder(invOrderWithItems.order, invOrderWithItems.items)
+            if (res.isSuccess) {
+                inventoryDao?.updateInventoryOrderSyncStatus(invOrderWithItems.order.orderId, "SYNCED")
             }
         }
 
@@ -4422,74 +4433,90 @@ class FiltrRepository(
         cafeInventorySyncMutex.withLock {
             try {
                 // 1. Reconcile & merge SKUs (last-write-wins per SKU by updatedAt)
-                val localSkus = dao.getAllSkusSync()
-                val mergedById = localSkus.associateBy { it.id }.toMutableMap()
-                val rawSkusJson = supabaseService.fetchCafeInventorySkus()
-                val cloudById = linkedMapOf<String, CafeInventorySkuEntity>()
-                if (!rawSkusJson.isNullOrBlank() && rawSkusJson.trimStart().startsWith("[")) {
-                    val arr = JSONArray(rawSkusJson)
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val cloudSku = cafeInventorySkuFromJson(o) ?: continue
-                        cloudById[cloudSku.id] = cloudSku
+                val skusFetchRes = supabaseService.fetchCafeInventorySkusResult()
+                if (skusFetchRes.isFailure) {
+                    Log.w(TAG, "Skipping Cafe Inventory SKU sync: cloud fetch failed (${skusFetchRes.exceptionOrNull()?.message})")
+                } else {
+                    val localSkus = dao.getAllSkusSync()
+                    val mergedById = localSkus.associateBy { it.id }.toMutableMap()
+                    val rawSkusJson = skusFetchRes.getOrNull()
+                    val cloudById = linkedMapOf<String, CafeInventorySkuEntity>()
+                    if (!rawSkusJson.isNullOrBlank() && rawSkusJson.trimStart().startsWith("[")) {
+                        val arr = JSONArray(rawSkusJson)
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val cloudSku = cafeInventorySkuFromJson(o) ?: continue
+                            cloudById[cloudSku.id] = cloudSku
+                        }
                     }
-                }
 
-                val toUpsertLocal = mutableListOf<CafeInventorySkuEntity>()
-                var localHasNewerSkus = false
-                for ((id, cloudSku) in cloudById) {
-                    val localSku = mergedById[id]
-                    if (localSku == null || cloudSku.updatedAt > localSku.updatedAt) {
-                        toUpsertLocal.add(cloudSku)
-                        mergedById[id] = cloudSku
-                    } else if (localSku.updatedAt > cloudSku.updatedAt) {
+                    val toUpsertLocal = mutableListOf<CafeInventorySkuEntity>()
+                    var localHasNewerSkus = false
+                    for ((id, cloudSku) in cloudById) {
+                        val localSku = mergedById[id]
+                        if (localSku == null || cloudSku.updatedAt > localSku.updatedAt) {
+                            toUpsertLocal.add(cloudSku)
+                            mergedById[id] = cloudSku
+                        } else if (localSku.updatedAt > cloudSku.updatedAt) {
+                            localHasNewerSkus = true
+                        }
+                    }
+                    if (localSkus.any { it.updatedAt > 0L && it.id !in cloudById }) {
                         localHasNewerSkus = true
                     }
-                }
-                if (localSkus.any { it.updatedAt > 0L && it.id !in cloudById }) {
-                    localHasNewerSkus = true
-                }
-                if (toUpsertLocal.isNotEmpty()) {
-                    dao.upsertSkus(toUpsertLocal)
-                }
-                if ((pushLocal || localHasNewerSkus) && mergedById.isNotEmpty()) {
-                    val outArr = JSONArray()
-                    mergedById.values.sortedBy { it.orderIndex }.forEach { sku ->
-                        outArr.put(cafeInventorySkuToJson(sku))
+                    if (toUpsertLocal.isNotEmpty()) {
+                        dao.upsertSkus(toUpsertLocal)
                     }
-                    supabaseService.saveCafeInventorySkus(outArr.toString())
+                    if ((pushLocal || localHasNewerSkus) && mergedById.isNotEmpty()) {
+                        val outArr = JSONArray()
+                        mergedById.values.sortedBy { it.orderIndex }.forEach { sku ->
+                            outArr.put(cafeInventorySkuToJson(sku))
+                        }
+                        val saveRes = supabaseService.saveCafeInventorySkus(outArr.toString())
+                        if (saveRes.isFailure) {
+                            Log.w(TAG, "saveCafeInventorySkus failed: ${saveRes.exceptionOrNull()?.message}")
+                        }
+                    }
                 }
 
                 // 2. Reconcile & merge Audit Logs (deduplicated by dateKey|timestamp|eventType|actorName)
-                val localLogs = dao.getAllLogsSync()
-                val localKeys = localLogs.map { cafeInventoryLogKey(it) }.toMutableSet()
-                val rawLogsJson = supabaseService.fetchCafeInventoryLogs()
-                val cloudLogs = mutableListOf<CafeInventoryLogEntity>()
-                val cloudKeys = mutableSetOf<String>()
-                if (!rawLogsJson.isNullOrBlank() && rawLogsJson.trimStart().startsWith("[")) {
-                    val arr = JSONArray(rawLogsJson)
-                    for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val cloudLog = cafeInventoryLogFromJson(o) ?: continue
-                        cloudLogs.add(cloudLog)
-                        cloudKeys.add(cafeInventoryLogKey(cloudLog))
+                val logsFetchRes = supabaseService.fetchCafeInventoryLogsResult()
+                if (logsFetchRes.isFailure) {
+                    Log.w(TAG, "Skipping Cafe Inventory logs sync: cloud fetch failed (${logsFetchRes.exceptionOrNull()?.message})")
+                } else {
+                    val localLogs = dao.getAllLogsSync()
+                    val localKeys = localLogs.map { cafeInventoryLogKey(it) }.toMutableSet()
+                    val rawLogsJson = logsFetchRes.getOrNull()
+                    val cloudLogs = mutableListOf<CafeInventoryLogEntity>()
+                    val cloudKeys = mutableSetOf<String>()
+                    if (!rawLogsJson.isNullOrBlank() && rawLogsJson.trimStart().startsWith("[")) {
+                        val arr = JSONArray(rawLogsJson)
+                        for (i in 0 until arr.length()) {
+                            val o = arr.optJSONObject(i) ?: continue
+                            val cloudLog = cafeInventoryLogFromJson(o) ?: continue
+                            cloudLogs.add(cloudLog)
+                            cloudKeys.add(cafeInventoryLogKey(cloudLog))
+                        }
                     }
-                }
 
-                val missingLocalLogs = cloudLogs.filter { cafeInventoryLogKey(it) !in localKeys }
-                if (missingLocalLogs.isNotEmpty()) {
-                    dao.insertLogs(missingLocalLogs)
-                }
-                val localHasNewerLogs = localLogs.any { cafeInventoryLogKey(it) !in cloudKeys }
-                if (pushLocal || localHasNewerLogs) {
-                    val mergedLogs = (localLogs + missingLocalLogs)
-                        .distinctBy { cafeInventoryLogKey(it) }
-                        .sortedByDescending { it.timestamp }
-                        .take(200)
-                    if (mergedLogs.isNotEmpty()) {
-                        val logArr = JSONArray()
-                        mergedLogs.forEach { logArr.put(cafeInventoryLogToJson(it)) }
-                        supabaseService.saveCafeInventoryLogs(logArr.toString())
+                    val missingLocalLogs = cloudLogs.filter { cafeInventoryLogKey(it) !in localKeys }
+                    if (missingLocalLogs.isNotEmpty()) {
+                        dao.insertLogs(missingLocalLogs)
+                    }
+                    val localHasNewerLogs = localLogs.any { cafeInventoryLogKey(it) !in cloudKeys }
+                    if (pushLocal || localHasNewerLogs) {
+                        val mergedLogs = (localLogs + missingLocalLogs)
+                            .distinctBy { cafeInventoryLogKey(it) }
+                            .sortedByDescending { it.timestamp }
+                            .take(200)
+                        if (mergedLogs.isNotEmpty()) {
+                            val logArr = JSONArray()
+                            mergedLogs.forEach { logArr.put(cafeInventoryLogToJson(it)) }
+                            val saveLogsRes = supabaseService.saveCafeInventoryLogs(logArr.toString())
+                            if (saveLogsRes.isFailure) {
+                                Log.w(TAG, "saveCafeInventoryLogs failed: ${saveLogsRes.exceptionOrNull()?.message}")
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {

@@ -38,7 +38,7 @@ data class ClosingSubmitResult(
 
 object CafeInventoryCatalog {
 
-    fun defaultSkus(nowMs: Long = System.currentTimeMillis()): List<CafeInventorySkuEntity> {
+    fun defaultSkus(nowMs: Long = 0L): List<CafeInventorySkuEntity> {
         var idx = 0
         fun sku(
             id: String,
@@ -209,7 +209,7 @@ object CafeInventoryMath {
                     val addS = draft.addSealed.coerceAtLeast(0)
                     if (draft.restocked || addS > 0) {
                         val newS = sku.sealed + addS
-                        val newStatus = if (draft.restocked) "SUFFICIENT" else sku.status
+                        val newStatus = if (draft.restocked || addS > 0) "SUFFICIENT" else sku.status
                         updatedSkus.add(
                             sku.copy(
                                 sealed = newS,
@@ -295,7 +295,7 @@ object CafeInventoryMath {
 
             when (sku.type) {
                 "DUAL_MILK" -> {
-                    val used = (sku.sealed - closingSealed).toDouble()
+                    val used = (sku.sealed - closingSealed).coerceAtLeast(0).toDouble()
                     val openCycle = sku.openingSealed
                     val stockInCycle = sku.stockInTodaySealed
                     updatedSkus.add(
@@ -318,7 +318,7 @@ object CafeInventoryMath {
                 }
 
                 "GRAMS" -> {
-                    val used = (sku.grams - closingGrams).toDouble()
+                    val used = (sku.grams - closingGrams).coerceAtLeast(0).toDouble()
                     val openCycle = sku.openingGrams
                     val stockInCycle = sku.stockInTodayGrams
                     updatedSkus.add(
@@ -340,7 +340,7 @@ object CafeInventoryMath {
                 }
 
                 "HYBRID" -> {
-                    val used = (sku.sealed - closingSealed).toDouble()
+                    val used = (sku.sealed - closingSealed).coerceAtLeast(0).toDouble()
                     updatedSkus.add(
                         sku.copy(
                             sealed = closingSealed,
@@ -378,7 +378,7 @@ object CafeInventoryMath {
                 }
 
                 else -> { // SEALED
-                    val used = (sku.sealed - closingSealed).toDouble()
+                    val used = (sku.sealed - closingSealed).coerceAtLeast(0).toDouble()
                     val openCycle = sku.openingSealed
                     val stockInCycle = sku.stockInTodaySealed
                     updatedSkus.add(

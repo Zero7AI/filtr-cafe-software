@@ -57,6 +57,10 @@ interface InventoryDao {
     @Query("SELECT * FROM inventory_orders ORDER BY timestamp DESC")
     fun getAllInventoryOrdersWithItems(): Flow<List<InventoryOrderWithItems>>
 
+    @Transaction
+    @Query("SELECT * FROM inventory_orders WHERE syncStatus != 'SYNCED'")
+    suspend fun getUnsyncedInventoryOrders(): List<InventoryOrderWithItems>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertInventoryOrder(order: InventoryOrderEntity)
 

@@ -116,6 +116,11 @@ private fun formatLogTimestamp(ts: Long): String {
     return SimpleDateFormat("dd MMM · HH:mm", Locale.US).format(Date(ts))
 }
 
+private fun formatDateKey(ts: Long): String {
+    if (ts <= 0L) return ""
+    return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(ts))
+}
+
 @Composable
 fun CafeInventoryScreen(
     isAdmin: Boolean,
@@ -125,7 +130,8 @@ fun CafeInventoryScreen(
     onSubmitClosingStock: (Map<String, ClosingDraft>, () -> Unit) -> Unit,
     onUpdateMinThreshold: (String, Double) -> Unit,
     onRefreshFromCloud: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    todayDateKey: String = formatDateKey(System.currentTimeMillis())
 ) {
     val context = LocalContext.current
     var roleView by remember(isAdmin) {
@@ -139,12 +145,14 @@ fun CafeInventoryScreen(
     val closingDrafts = remember { mutableStateMapOf<String, ClosingDraft>() }
 
     var editingThresholdSku by remember { mutableStateOf<CafeInventorySkuEntity?>(null) }
+    var isSubmitting by remember { mutableStateOf(false) }
 
-    // Keep closing drafts synced when entering Closing tab or when SKUs first load
+    // Keep closing drafts synced when entering Closing tab or when SKUs update from cloud sync
     LaunchedEffect(skus, staffTab) {
         if (staffTab == StaffInventoryTab.CLOSING) {
             skus.forEach { s ->
-                if (closingDrafts[s.id] == null) {
+                val existing = closingDrafts[s.id]
+                if (existing == null || !existing.checked) {
                     closingDrafts[s.id] = ClosingDraft(
                         sealed = s.sealed,
                         unsealed = s.unsealed,
@@ -361,6 +369,7 @@ fun CafeInventoryScreen(
                     AdminOverviewList(
                         skus = skus,
                         filter = adminFilter,
+                        todayDateKey = todayDateKey,
                         onSelectFilter = { adminFilter = it },
                         onCopyOrderList = {
                             val text = CafeInventoryMath.formatWhatsAppOrderList(skus)
@@ -388,13 +397,38 @@ fun CafeInventoryScreen(
                 shadowElevation = 6.dp
             ) {
                 Button(
+                    enabled = !isSubmitting,
                     onClick = {
+                        if (isSubmitting) return@Button
                         if (staffTab == StaffInventoryTab.STOCK_IN) {
+                            val hasAnyStockIn = stockInDrafts.values.any {
+                                it.addSealed > 0 || it.addUnsealed > 0.0 || it.addGrams > 0 || it.restocked
+                            }
+                            if (!hasAnyStockIn) {
+                                Toast.makeText(
+                                    context,
+                                    "Enter at least 1 received item to submit Stock In.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                return@Button
+                            }
+                            isSubmitting = true
                             onSubmitStockIn(stockInDrafts.toMap()) {
                                 stockInDrafts.clear()
                                 closingDrafts.clear()
+                                isSubmitting = false
                             }
                         } else {
+                            val checkedCount = skus.count { closingDrafts[it.id]?.checked == true }
+                            if (checkedCount == 0) {
+                                Toast.makeText(
+                                    context,
+                                    "Mark at least 1 item as checked before submitting",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                return@Button
+                            }
+                            isSubmitting = true
                             val fullDrafts = skus.associate { s ->
                                 s.id to (closingDrafts[s.id] ?: ClosingDraft(
                                     sealed = s.sealed,
@@ -406,6 +440,7 @@ fun CafeInventoryScreen(
                             }
                             onSubmitClosingStock(fullDrafts) {
                                 closingDrafts.clear()
+                                isSubmitting = false
                             }
                         }
                     },
@@ -1240,6 +1275,7 @@ private fun ClosingSkuCard(
 private fun AdminOverviewList(
     skus: List<CafeInventorySkuEntity>,
     filter: AdminInventoryFilter,
+    todayDateKey: String,
     onSelectFilter: (AdminInventoryFilter) -> Unit,
     onCopyOrderList: () -> Unit,
     onEditThreshold: (CafeInventorySkuEntity) -> Unit
@@ -1443,12 +1479,14 @@ private fun AdminOverviewList(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val isUpdatedToday = sku.updatedAt > 0L && formatDateKey(sku.updatedAt) == todayDateKey
+                        val displayUsedToday = if (isUpdatedToday) sku.usedToday.toInt().coerceAtLeast(0) else 0
                         val updatedStr = formatHHMM(sku.updatedAt)
                         val row2Left = when (sku.type) {
-                            "DUAL_MILK" -> "Unsealed: ${CafeInventoryMath.formatDecimal(sku.unsealed)} · Used today: ${sku.usedToday.toInt()}"
+                            "DUAL_MILK" -> "Unsealed: ${CafeInventoryMath.formatDecimal(sku.unsealed)} · Used today: $displayUsedToday"
                             "STATUS" -> "Status check · Updated: $updatedStr"
-                            "GRAMS" -> "Used today: ${sku.usedToday.toInt()}g · Updated: $updatedStr"
-                            else -> "Used today: ${sku.usedToday.toInt()} · Updated: $updatedStr"
+                            "GRAMS" -> "Used today: ${displayUsedToday}g · Updated: $updatedStr"
+                            else -> "Used today: $displayUsedToday · Updated: $updatedStr"
                         }
                         Text(
                             text = row2Left,
@@ -1684,24 +1722,50 @@ private fun DecimalStepperRow(
     step: Double = 0.5,
     showZero: Boolean = false
 ) {
+    val formatted = if (value == 0.0 && !showZero) "" else CafeInventoryMath.formatDecimal(value)
+    var textState by remember { mutableStateOf(formatted) }
+    LaunchedEffect(value, showZero) {
+        val parsedLocal = textState.toDoubleOrNull()?.let { CafeInventoryMath.round2(it.coerceAtLeast(0.0)) }
+        val target = CafeInventoryMath.round2(value)
+        val keepLocal = (parsedLocal == target) || (textState.isEmpty() && target == 0.0)
+        if (!keepLocal) {
+            textState = formatted
+        }
+    }
+
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        StepperButton("−") { onValueChange(CafeInventoryMath.round2((value - step).coerceAtLeast(0.0))) }
+        StepperButton("−") {
+            val next = CafeInventoryMath.round2((value - step).coerceAtLeast(0.0))
+            textState = if (next == 0.0 && !showZero) "" else CafeInventoryMath.formatDecimal(next)
+            onValueChange(next)
+        }
         Box(modifier = Modifier.weight(1f)) {
             NumericBoxInput(
-                text = if (value == 0.0 && !showZero) "" else CafeInventoryMath.formatDecimal(value),
+                text = textState,
                 placeholder = placeholder,
                 isDecimal = true,
                 onTextChange = { txt ->
-                    val parsed = txt.toDoubleOrNull() ?: 0.0
+                    val dotIdx = txt.indexOf('.')
+                    val normalized = if (dotIdx >= 0) {
+                        txt.substring(0, dotIdx + 1) + txt.substring(dotIdx + 1).replace(".", "")
+                    } else {
+                        txt
+                    }
+                    textState = normalized
+                    val parsed = normalized.toDoubleOrNull() ?: 0.0
                     onValueChange(CafeInventoryMath.round2(parsed.coerceAtLeast(0.0)))
                 }
             )
         }
-        StepperButton("+") { onValueChange(CafeInventoryMath.round2(value + step)) }
+        StepperButton("+") {
+            val next = CafeInventoryMath.round2(value + step)
+            textState = CafeInventoryMath.formatDecimal(next)
+            onValueChange(next)
+        }
     }
 }
 

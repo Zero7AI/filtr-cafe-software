@@ -6,7 +6,10 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.database.FiltrDatabase
 import com.example.data.entity.CafeInventoryLogEntity
 import com.example.data.entity.CafeInventorySkuEntity
+import com.example.data.entity.InventoryOrderEntity
+import com.example.data.entity.InventoryOrderItemEntity
 import com.example.data.remote.SupabaseService
+import com.example.domain.cafeinventory.CafeInventoryCatalog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -30,7 +33,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.net.URLDecoder
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -42,8 +47,14 @@ class CafeInventorySyncTest {
     private lateinit var repoDeviceB: FiltrRepository
     private lateinit var repoScope: CoroutineScope
     private lateinit var fakeMetadataStore: ConcurrentHashMap<String, String>
+    private lateinit var failGets: AtomicBoolean
+    private lateinit var savedInventoryOrderIds: MutableList<String>
 
-    private fun createIsolatedSupabaseService(store: ConcurrentHashMap<String, String>): SupabaseService {
+    private fun createIsolatedSupabaseService(
+        store: ConcurrentHashMap<String, String>,
+        failGetFlag: AtomicBoolean,
+        savedInvOrders: MutableList<String>
+    ): SupabaseService {
         val constructor = SupabaseService::class.java.getDeclaredConstructor()
         constructor.isAccessible = true
         val service = constructor.newInstance()
@@ -52,6 +63,15 @@ class CafeInventorySyncTest {
         val interceptor = Interceptor { chain ->
             val request = chain.request()
             if (request.method == "GET") {
+                if (failGetFlag.get()) {
+                    return@Interceptor Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(500)
+                        .message("Internal Server Error")
+                        .body("""{"message":"boom"}""".toResponseBody(jsonType))
+                        .build()
+                }
                 val rawQuery = request.url.encodedQuery.orEmpty()
                 val keyParam = rawQuery.split("&")
                     .firstOrNull { it.startsWith("key=eq.") }
@@ -84,6 +104,9 @@ class CafeInventorySyncTest {
                     val bodyObj = JSONObject(bodyText)
                     if (bodyObj.has("key") && bodyObj.has("value")) {
                         store[bodyObj.getString("key")] = bodyObj.getString("value")
+                    }
+                    if (request.url.encodedPath.endsWith("/inventory_orders") && bodyObj.has("order_id")) {
+                        savedInvOrders.add(bodyObj.getString("order_id"))
                     }
                 }
                 Response.Builder()
@@ -135,7 +158,9 @@ class CafeInventorySyncTest {
             .allowMainThreadQueries()
             .build()
         fakeMetadataStore = ConcurrentHashMap()
-        val fakeSupabase = createIsolatedSupabaseService(fakeMetadataStore)
+        failGets = AtomicBoolean(false)
+        savedInventoryOrderIds = Collections.synchronizedList(mutableListOf())
+        val fakeSupabase = createIsolatedSupabaseService(fakeMetadataStore, failGets, savedInventoryOrderIds)
         repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         repoDeviceA = buildRepo(dbDeviceA, fakeSupabase)
         repoDeviceB = buildRepo(dbDeviceB, fakeSupabase)
@@ -237,5 +262,113 @@ class CafeInventorySyncTest {
         assertEquals(8, finalB["milk"]?.sealed)
         assertEquals(5, finalA["condensed_milk"]?.sealed)
         assertEquals(5, finalB["condensed_milk"]?.sealed)
+    }
+
+    @Test
+    fun `fresh install with defaultSkus updatedAt zero pulls cloud stock and never overwrites cloud with zeros`() = runTest {
+        // Device A pushes live stock to cloud
+        val liveSkus = CafeInventoryCatalog.defaultSkus(nowMs = 5000L).map { sku ->
+            when (sku.id) {
+                "milk" -> sku.copy(sealed = 12, unsealed = 1.5, usedToday = 4.0)
+                "paneer" -> sku.copy(grams = 1250, usedToday = 250.0)
+                else -> sku
+            }
+        }
+        dbDeviceA.cafeInventoryDao().upsertSkus(liveSkus)
+        repoDeviceA.syncCafeInventoryToCloud()
+
+        // Device B is a fresh install seeded with defaultSkus() (updatedAt == 0L, all zero stock)
+        val freshDefaults = CafeInventoryCatalog.defaultSkus()
+        assertTrue(freshDefaults.all { it.updatedAt == 0L })
+        dbDeviceB.cafeInventoryDao().upsertSkus(freshDefaults)
+
+        // Fresh install reconciles from cloud
+        repoDeviceB.reconcileCafeInventoryFromCloud()
+
+        val syncedB = dbDeviceB.cafeInventoryDao().getAllSkusSync().associateBy { it.id }
+        assertEquals(12, syncedB["milk"]?.sealed)
+        assertEquals(1.5, syncedB["milk"]?.unsealed ?: 0.0, 0.001)
+        assertEquals(1250, syncedB["paneer"]?.grams)
+
+        // Verify cloud was NOT overwritten with zeros by re-reconciling into a clean check
+        val cloudJson = fakeMetadataStore["cafe_inventory_skus_v1"].orEmpty()
+        assertTrue(cloudJson.contains("\"sealed\":12"))
+        assertTrue(cloudJson.contains("\"grams\":1250"))
+    }
+
+    @Test
+    fun `failed network GET HTTP 500 during reconcile or sync aborts safely without overwriting cloud`() = runTest {
+        // Device A seeds cloud with live SKU + log
+        val cloudMilk = CafeInventoryCatalog.defaultSkus(nowMs = 5000L)
+            .first { it.id == "milk" }
+            .copy(sealed = 10, unsealed = 1.0)
+        dbDeviceA.cafeInventoryDao().upsertSku(cloudMilk)
+        dbDeviceA.cafeInventoryDao().insertLog(
+            CafeInventoryLogEntity(
+                dateKey = "2026-12-11",
+                timestamp = 5000L,
+                eventType = "STOCK_IN",
+                actorName = "Aarav",
+                entriesJson = """[{"id":"milk","name":"Milk","detail":"+10 sealed"}]"""
+            )
+        )
+        repoDeviceA.syncCafeInventoryToCloud()
+
+        val cloudSkusBefore = fakeMetadataStore["cafe_inventory_skus_v1"]
+        val cloudLogsBefore = fakeMetadataStore["cafe_inventory_logs_v1"]
+
+        // Device B has local-only newer SKU and log, then network GET fails with HTTP 500
+        val localOnlySyrup = CafeInventoryCatalog.defaultSkus(nowMs = 9000L)
+            .first { it.id == "condensed_milk" }
+            .copy(sealed = 7)
+        dbDeviceB.cafeInventoryDao().upsertSku(localOnlySyrup)
+        dbDeviceB.cafeInventoryDao().insertLog(
+            CafeInventoryLogEntity(
+                dateKey = "2026-12-11",
+                timestamp = 9000L,
+                eventType = "STOCK_IN",
+                actorName = "Riya",
+                entriesJson = """[{"id":"condensed_milk","name":"Condensed Milk","detail":"+7 sealed"}]"""
+            )
+        )
+
+        failGets.set(true)
+        repoDeviceB.reconcileCafeInventoryFromCloud()
+        repoDeviceB.syncCafeInventoryToCloud()
+
+        // Cloud state must remain completely intact (not overwritten with Device B's local-only data)
+        assertEquals(cloudSkusBefore, fakeMetadataStore["cafe_inventory_skus_v1"])
+        assertEquals(cloudLogsBefore, fakeMetadataStore["cafe_inventory_logs_v1"])
+    }
+
+    @Test
+    fun `offline pending inventory orders are retried by syncPendingOrdersToSupabase and marked SYNCED`() = runTest {
+        val pendingOrder = InventoryOrderEntity(
+            orderId = "INV-20261211-001",
+            timestamp = 1_700_000_000_000L,
+            supplierName = "Blinkit",
+            totalAmount = 640.0,
+            notes = "Offline purchase",
+            syncStatus = "PENDING"
+        )
+        val items = listOf(
+            InventoryOrderItemEntity(
+                orderId = "INV-20261211-001",
+                itemName = "Milk",
+                quantity = 10.0,
+                unit = "L",
+                unitPrice = 64.0,
+                subtotal = 640.0
+            )
+        )
+        dbDeviceA.inventoryDao().insertInventoryOrderWithItems(pendingOrder, items)
+        assertEquals(1, dbDeviceA.inventoryDao().getUnsyncedInventoryOrders().size)
+
+        repoDeviceA.syncPendingOrdersToSupabase()
+
+        assertTrue(savedInventoryOrderIds.contains("INV-20261211-001"))
+        assertEquals(0, dbDeviceA.inventoryDao().getUnsyncedInventoryOrders().size)
+        val updatedOrder = dbDeviceA.inventoryDao().getInventoryOrderById("INV-20261211-001")
+        assertEquals("SYNCED", updatedOrder?.syncStatus)
     }
 }

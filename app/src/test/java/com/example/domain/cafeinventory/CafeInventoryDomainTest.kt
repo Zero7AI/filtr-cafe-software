@@ -131,4 +131,92 @@ class CafeInventoryDomainTest {
         val decoded = CafeInventoryMath.decodeLogEntries(CafeInventoryMath.encodeLogEntries(entries))
         assertEquals(entries, decoded)
     }
+
+    @Test
+    fun multiDayLifecycle_stockInAndClosing_handlesDualMilkHybridAndNegativeClamp() {
+        // Fresh defaultSkus must default updatedAt to 0L so fresh installs never clobber cloud
+        val freshDefaults = CafeInventoryCatalog.defaultSkus()
+        assertTrue(freshDefaults.all { it.updatedAt == 0L })
+
+        val startSkus = freshDefaults.map { s ->
+            when (s.id) {
+                "milk" -> s.copy(sealed = 5, unsealed = 1.0, openingSealed = 5)
+                "green_chutney" -> s.copy(sealed = 1, openingSealed = 1, status = "NOT_SUFFICIENT")
+                "paneer" -> s.copy(grams = 400, openingGrams = 400)
+                else -> s
+            }
+        }
+
+        // Day 1 Stock In: Milk +10 sealed +0.5 open; Green Chutney +3 sealed (restocked=false -> clears NOT_SUFFICIENT); Paneer +600g
+        val day1Si = CafeInventoryMath.applyStockIn(
+            skus = startSkus,
+            drafts = mapOf(
+                "milk" to StockInDraft(addSealed = 10, addUnsealed = 0.5),
+                "green_chutney" to StockInDraft(addSealed = 3, restocked = false),
+                "paneer" to StockInDraft(addGrams = 600)
+            ),
+            nowMs = 10_000L
+        )
+        val afterDay1Si = day1Si.updatedSkus.associateBy { it.id }
+        assertEquals(15, afterDay1Si.getValue("milk").sealed)
+        assertEquals(1.5, afterDay1Si.getValue("milk").unsealed, 0.001)
+        assertEquals(10, afterDay1Si.getValue("milk").stockInTodaySealed)
+        assertEquals(4, afterDay1Si.getValue("green_chutney").sealed)
+        assertEquals("SUFFICIENT", afterDay1Si.getValue("green_chutney").status)
+        assertFalse(CafeInventoryMath.isLow(afterDay1Si.getValue("green_chutney")))
+        assertEquals(1000, afterDay1Si.getValue("paneer").grams)
+
+        // Day 1 Closing: Milk 9 sealed / 0.5 open (used 6); Green Chutney 2 sealed (used 2); Paneer 1200g > 1000g expected -> clamps usedToday to 0.0
+        val day1Close = CafeInventoryMath.applyClosingStock(
+            skus = day1Si.updatedSkus,
+            drafts = mapOf(
+                "milk" to ClosingDraft(sealed = 9, unsealed = 0.5, checked = true),
+                "green_chutney" to ClosingDraft(sealed = 2, status = "SUFFICIENT", checked = true),
+                "paneer" to ClosingDraft(grams = 1200, checked = true)
+            ),
+            nowMs = 20_000L
+        )
+        val afterDay1Close = day1Close.updatedSkus.associateBy { it.id }
+        assertEquals(9, afterDay1Close.getValue("milk").sealed)
+        assertEquals(0.5, afterDay1Close.getValue("milk").unsealed, 0.001)
+        assertEquals(6.0, afterDay1Close.getValue("milk").usedToday, 0.001)
+        assertEquals(9, afterDay1Close.getValue("milk").openingSealed)
+        assertEquals(0, afterDay1Close.getValue("milk").stockInTodaySealed)
+        assertEquals(2.0, afterDay1Close.getValue("green_chutney").usedToday, 0.001)
+        assertEquals(1200, afterDay1Close.getValue("paneer").grams)
+        assertEquals(0.0, afterDay1Close.getValue("paneer").usedToday, 0.001)
+
+        // Day 2 Stock In: Milk +6 sealed; Paneer +300g
+        val day2Si = CafeInventoryMath.applyStockIn(
+            skus = day1Close.updatedSkus,
+            drafts = mapOf(
+                "milk" to StockInDraft(addSealed = 6),
+                "paneer" to StockInDraft(addGrams = 300)
+            ),
+            nowMs = 30_000L
+        )
+        val afterDay2Si = day2Si.updatedSkus.associateBy { it.id }
+        assertEquals(15, afterDay2Si.getValue("milk").sealed)
+        assertEquals(6, afterDay2Si.getValue("milk").stockInTodaySealed)
+        assertEquals(1500, afterDay2Si.getValue("paneer").grams)
+
+        // Day 2 Closing: Milk 11 sealed (used 4); Green Chutney 3 > 2 expected -> clamps usedToday to 0.0; Paneer 900g (used 600g)
+        val day2Close = CafeInventoryMath.applyClosingStock(
+            skus = day2Si.updatedSkus,
+            drafts = mapOf(
+                "milk" to ClosingDraft(sealed = 11, unsealed = 1.0, checked = true),
+                "green_chutney" to ClosingDraft(sealed = 3, status = "SUFFICIENT", checked = true),
+                "paneer" to ClosingDraft(grams = 900, checked = true)
+            ),
+            nowMs = 40_000L
+        )
+        val afterDay2Close = day2Close.updatedSkus.associateBy { it.id }
+        assertEquals(11, afterDay2Close.getValue("milk").sealed)
+        assertEquals(1.0, afterDay2Close.getValue("milk").unsealed, 0.001)
+        assertEquals(4.0, afterDay2Close.getValue("milk").usedToday, 0.001)
+        assertEquals(0.0, afterDay2Close.getValue("green_chutney").usedToday, 0.001)
+        assertEquals(600.0, afterDay2Close.getValue("paneer").usedToday, 0.001)
+        val milkDay2Log = day2Close.logEntries.first { it.skuId == "milk" }
+        assertTrue(milkDay2Log.detail.contains("Opening 9 + Stock In 6 − Closing 11 = Used 4"))
+    }
 }

@@ -1499,6 +1499,7 @@ class MainActivity : ComponentActivity() {
                                     currentWebhookUrl = uiState.googleSheetsWebhookUrl,
                                     isFirestoreConnected = uiState.isFirestoreConnected,
                                     isSupabaseConnected = uiState.isSupabaseConnected,
+                                    cloudStatusWarning = uiState.cloudStatusWarning,
                                     isPrinterConnected = isPrinterConnected,
                                     printerName = connectedPrinterName,
                                     appVersionName = BuildConfig.VERSION_NAME,

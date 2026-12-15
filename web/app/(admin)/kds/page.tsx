@@ -38,7 +38,10 @@ export default function AdminKdsPage() {
 
   useEffect(() => {
     loadKds();
-    const timer = setInterval(loadKds, 4000);
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      loadKds();
+    }, 10000);
     return () => clearInterval(timer);
   }, [loadKds, refreshTick]);
 
