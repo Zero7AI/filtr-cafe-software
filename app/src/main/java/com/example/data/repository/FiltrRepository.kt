@@ -4345,7 +4345,7 @@ class FiltrRepository(
         }
     }
 
-    // ==================== CAFE INVENTORY (41 SKUs & AUDIT LOGS) CLOUD SYNC ====================
+    // ==================== CAFE INVENTORY (SKUs & AUDIT LOGS) CLOUD SYNC ====================
 
     private fun cafeInventorySkuToJson(sku: CafeInventorySkuEntity): JSONObject = JSONObject().apply {
         put("id", sku.id)

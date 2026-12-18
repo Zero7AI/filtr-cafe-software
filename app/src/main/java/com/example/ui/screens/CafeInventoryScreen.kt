@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -130,6 +131,7 @@ fun CafeInventoryScreen(
     onSubmitClosingStock: (Map<String, ClosingDraft>, () -> Unit) -> Unit,
     onUpdateMinThreshold: (String, Double) -> Unit,
     onRefreshFromCloud: (() -> Unit)? = null,
+    onAddSku: ((name: String, section: String, type: String, unit: String, minThreshold: Double) -> Unit)? = null,
     modifier: Modifier = Modifier,
     todayDateKey: String = formatDateKey(System.currentTimeMillis())
 ) {
@@ -145,6 +147,7 @@ fun CafeInventoryScreen(
     val closingDrafts = remember { mutableStateMapOf<String, ClosingDraft>() }
 
     var editingThresholdSku by remember { mutableStateOf<CafeInventorySkuEntity?>(null) }
+    var showAddSkuDialog by remember { mutableStateOf(false) }
     var isSubmitting by remember { mutableStateOf(false) }
 
     // Keep closing drafts synced when entering Closing tab or when SKUs update from cloud sync
@@ -230,6 +233,19 @@ fun CafeInventoryScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        if (isAdmin && onAddSku != null) {
+                            IconButton(
+                                onClick = { showAddSkuDialog = true },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Add,
+                                    contentDescription = "Add Inventory Item",
+                                    tint = CoffeeBrownPrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
                         if (onRefreshFromCloud != null) {
                             IconButton(
                                 onClick = onRefreshFromCloud,
@@ -473,6 +489,18 @@ fun CafeInventoryScreen(
             onSave = { newMin ->
                 onUpdateMinThreshold(sku.id, newMin)
                 editingThresholdSku = null
+            }
+        )
+    }
+
+    // Admin Add Inventory Item Dialog
+    if (showAddSkuDialog && isAdmin && onAddSku != null) {
+        AddCafeSkuDialog(
+            existingNames = skus.map { it.name.trim().lowercase() }.toSet(),
+            onDismiss = { showAddSkuDialog = false },
+            onSave = { name, section, type, unit, minThreshold ->
+                onAddSku(name, section, type, unit, minThreshold)
+                showAddSkuDialog = false
             }
         )
     }
@@ -2007,6 +2035,140 @@ private fun ThresholdEditDialog(
                 colors = ButtonDefaults.buttonColors(containerColor = CoffeeBrownPrimary)
             ) {
                 Text("Save Threshold")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun AddCafeSkuDialog(
+    existingNames: Set<String>,
+    onDismiss: () -> Unit,
+    onSave: (name: String, section: String, type: String, unit: String, minThreshold: Double) -> Unit
+) {
+    var nameText by remember { mutableStateOf("") }
+    var section by remember { mutableStateOf("KITCHEN") }
+    var type by remember { mutableStateOf("SEALED") }
+    var unitText by remember { mutableStateOf("pkts") }
+    var minText by remember { mutableStateOf("1") }
+    var showError by remember { mutableStateOf(false) }
+
+    val trimmed = nameText.trim()
+    val isDuplicate = trimmed.isNotEmpty() && trimmed.lowercase() in existingNames
+    val errorMsg = when {
+        showError && trimmed.isBlank() -> "Enter item name"
+        showError && isDuplicate -> "Item already exists"
+        else -> null
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text("Add Inventory Item", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = nameText,
+                    onValueChange = {
+                        nameText = it
+                        showError = false
+                    },
+                    label = { Text("Item Name") },
+                    placeholder = { Text("e.g. Fries Packet") },
+                    singleLine = true,
+                    isError = errorMsg != null,
+                    supportingText = errorMsg?.let { msg ->
+                        { Text(msg, color = ErrorRed, fontSize = 11.sp) }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Section",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChipPill("Kitchen", section == "KITCHEN") { section = "KITCHEN" }
+                        FilterChipPill("Packaging", section == "PACKAGING") { section = "PACKAGING" }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Tracking Type",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChipPill("Count", type == "SEALED") {
+                            type = "SEALED"
+                            if (minText == "250" || minText.isBlank()) minText = "1"
+                        }
+                        FilterChipPill("Grams", type == "GRAMS") {
+                            type = "GRAMS"
+                            if (minText == "1" || minText.isBlank()) minText = "250"
+                        }
+                        FilterChipPill("Status", type == "STATUS") {
+                            type = "STATUS"
+                        }
+                    }
+                }
+
+                if (type == "SEALED") {
+                    OutlinedTextField(
+                        value = unitText,
+                        onValueChange = { unitText = it },
+                        label = { Text("Unit (e.g. pkts, btls, jars, rolls)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                if (type != "STATUS") {
+                    val unitLabel = if (type == "GRAMS") "g" else unitText.trim().ifBlank { "pkts" }
+                    OutlinedTextField(
+                        value = minText,
+                        onValueChange = { raw -> minText = raw.filter { it.isDigit() } },
+                        label = { Text("Min Reorder ($unitLabel)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (trimmed.isBlank() || isDuplicate) {
+                        showError = true
+                    } else {
+                        val finalUnit = when (type) {
+                            "SEALED" -> unitText.trim().ifBlank { "pkts" }
+                            "GRAMS" -> "g"
+                            else -> ""
+                        }
+                        val finalMin = if (type == "STATUS") {
+                            0.0
+                        } else {
+                            (minText.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+                        }
+                        onSave(trimmed, section, type, finalUnit, finalMin)
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = CoffeeBrownPrimary)
+            ) {
+                Text("Add Item")
             }
         },
         dismissButton = {

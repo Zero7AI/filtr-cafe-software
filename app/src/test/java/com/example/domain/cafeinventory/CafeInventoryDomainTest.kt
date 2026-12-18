@@ -13,11 +13,11 @@ import org.robolectric.annotation.Config
 class CafeInventoryDomainTest {
 
     @Test
-    fun catalog_hasExact41UniqueSkus_with34KitchenAnd7Packaging() {
+    fun catalog_hasExact43UniqueSkus_with36KitchenAnd7Packaging() {
         val skus = CafeInventoryCatalog.defaultSkus(nowMs = 1000L)
-        assertEquals(41, skus.size)
-        assertEquals(41, skus.map { it.id }.distinct().size)
-        assertEquals(34, skus.count { it.section == "KITCHEN" })
+        assertEquals(43, skus.size)
+        assertEquals(43, skus.map { it.id }.distinct().size)
+        assertEquals(36, skus.count { it.section == "KITCHEN" })
         assertEquals(7, skus.count { it.section == "PACKAGING" })
 
         val byId = skus.associateBy { it.id }
@@ -35,6 +35,20 @@ class CafeInventoryDomainTest {
         assertEquals(3, skus.count { it.pairGroup == "spice_trio" })
         assertEquals("straws", byId.getValue("straw_6mm").pairGroup)
         assertEquals("straws", byId.getValue("straw_8mm").pairGroup)
+
+        val friesPacket = byId.getValue("fries_packet")
+        assertEquals("Fries Packet", friesPacket.name)
+        assertEquals("KITCHEN", friesPacket.section)
+        assertEquals("SEALED", friesPacket.type)
+        assertEquals("pkts", friesPacket.unit)
+        assertEquals(2.0, friesPacket.minThreshold, 0.001)
+
+        val periPeri = byId.getValue("peri_peri_masala")
+        assertEquals("Peri Peri Masala", periPeri.name)
+        assertEquals("KITCHEN", periPeri.section)
+        assertEquals("SEALED", periPeri.type)
+        assertEquals("pkts", periPeri.unit)
+        assertEquals(1.0, periPeri.minThreshold, 0.001)
     }
 
     @Test
@@ -218,5 +232,14 @@ class CafeInventoryDomainTest {
         assertEquals(600.0, afterDay2Close.getValue("paneer").usedToday, 0.001)
         val milkDay2Log = day2Close.logEntries.first { it.skuId == "milk" }
         assertTrue(milkDay2Log.detail.contains("Opening 9 + Stock In 6 − Closing 11 = Used 4"))
+    }
+
+    @Test
+    fun generateSkuId_slugifiesNormalizesAndDeduplicates() {
+        val existing = setOf("fries_packet", "oat_milk", "oat_milk_2")
+        assertEquals("caramel_sauce", CafeInventoryCatalog.generateSkuId("  Caramel Sauce! ", existing))
+        assertEquals("oat_milk_3", CafeInventoryCatalog.generateSkuId("Oat Milk", existing))
+        assertEquals("custom_123_item", CafeInventoryCatalog.generateSkuId("123 Item", existing))
+        assertEquals("custom_item", CafeInventoryCatalog.generateSkuId("   ", existing))
     }
 }

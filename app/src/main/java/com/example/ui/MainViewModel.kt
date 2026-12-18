@@ -41,6 +41,7 @@ import com.example.data.entity.ChecklistCompletionEntity
 import com.example.data.entity.ChecklistTaskEntity
 import com.example.data.entity.CafeInventoryLogEntity
 import com.example.data.entity.CafeInventorySkuEntity
+import com.example.domain.cafeinventory.CafeInventoryCatalog
 import com.example.domain.cafeinventory.CafeInventoryMath
 import com.example.domain.cafeinventory.ClosingDraft
 import com.example.domain.cafeinventory.StockInDraft
@@ -5757,6 +5758,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(snackbarMessage = "Reorder threshold updated")
                 }
+            }
+        }
+    }
+
+    fun addCafeInventorySku(
+        name: String,
+        section: String,
+        type: String,
+        unit: String,
+        minThreshold: Double
+    ) {
+        if (!requireAdmin("Adding an inventory item")) return
+        val trimmedName = name.trim()
+        if (trimmedName.isBlank()) {
+            _uiState.update { it.copy(snackbarMessage = "Item name cannot be empty") }
+            return
+        }
+        val safeSection = if (section == "PACKAGING") "PACKAGING" else "KITCHEN"
+        val safeType = when (type) {
+            "GRAMS", "STATUS", "SEALED" -> type
+            else -> "SEALED"
+        }
+        val safeUnit = when (safeType) {
+            "GRAMS" -> "g"
+            "STATUS" -> ""
+            else -> unit.trim().ifBlank { "pkts" }
+        }
+        val safeMin = if (safeType == "STATUS") 0.0 else minThreshold.coerceAtLeast(0.0)
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val dao = database.cafeInventoryDao()
+            val existing = dao.getAllSkusSync()
+            if (existing.any { it.name.trim().equals(trimmedName, ignoreCase = true) }) {
+                withContext(Dispatchers.Main) {
+                    _uiState.update { it.copy(snackbarMessage = "\"$trimmedName\" already exists in inventory") }
+                }
+                return@launch
+            }
+            val newId = CafeInventoryCatalog.generateSkuId(trimmedName, existing.map { it.id }.toSet())
+            val nextOrder = (existing.maxOfOrNull { it.orderIndex } ?: -1) + 1
+            val nowMs = System.currentTimeMillis()
+            dao.upsertSku(
+                CafeInventorySkuEntity(
+                    id = newId,
+                    name = trimmedName,
+                    section = safeSection,
+                    type = safeType,
+                    pairGroup = null,
+                    unit = safeUnit,
+                    orderIndex = nextOrder,
+                    sealed = 0,
+                    unsealed = 0.0,
+                    grams = 0,
+                    status = "SUFFICIENT",
+                    minThreshold = safeMin,
+                    usedToday = 0.0,
+                    openingSealed = 0,
+                    openingGrams = 0,
+                    stockInTodaySealed = 0,
+                    stockInTodayGrams = 0,
+                    updatedAt = nowMs
+                )
+            )
+            repository.syncCafeInventoryToCloud()
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(snackbarMessage = "Added \"$trimmedName\" to inventory") }
             }
         }
     }

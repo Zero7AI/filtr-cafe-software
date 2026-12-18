@@ -1289,6 +1289,9 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onRefreshFromCloud = {
                                             viewModel.refreshCafeInventory()
+                                        },
+                                        onAddSku = { name, section, type, unit, minThreshold ->
+                                            viewModel.addCafeInventorySku(name, section, type, unit, minThreshold)
                                         }
                                     )
                                 }

@@ -128,7 +128,7 @@ class DatabaseMigrationAndUiCrashTest {
             migratedDb.kitchenInventoryDao().insertItems(KitchenInventorySeedCatalog.defaultItems())
             assertEquals(47, migratedDb.kitchenInventoryDao().getItemCountSync())
             FiltrDatabase.ensureCafeInventorySeeded(migratedDb.cafeInventoryDao())
-            assertEquals(41, migratedDb.cafeInventoryDao().getSkuCountSync())
+            assertEquals(43, migratedDb.cafeInventoryDao().getSkuCountSync())
 
             migratedDb.attendanceDao().upsertRosterMember(
                 StaffRosterEntity(

@@ -4,7 +4,7 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 
 /**
- * Single-source-of-truth live stock record for each of the 41 hard-coded Cafe & Packaging SKUs.
+ * Single-source-of-truth live stock record for Cafe & Packaging SKUs (43 default + custom).
  */
 @Entity(tableName = "cafe_inventory_skus")
 data class CafeInventorySkuEntity(

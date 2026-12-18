@@ -70,7 +70,7 @@ object CafeInventoryCatalog {
         )
 
         return listOf(
-            // SECTION A: CAFE & KITCHEN (34 SKUs)
+            // SECTION A: CAFE & KITCHEN (34 base + 2 added SKUs)
             sku("milk", "Milk", "KITCHEN", "DUAL_MILK", unit = "pkts", minThreshold = 4.0),
             sku("condensed_milk", "Condensed Milk", "KITCHEN", "SEALED", unit = "pkts", minThreshold = 3.0),
             sku("whipped_cream", "Whipped Cream", "KITCHEN", "SEALED", unit = "pkts", minThreshold = 2.0),
@@ -113,8 +113,30 @@ object CafeInventoryCatalog {
             sku("straw_8mm", "Straw 8mm", "PACKAGING", "SEALED", pairGroup = "straws", unit = "pkts", minThreshold = 2.0),
             sku("tissue", "Tissue", "PACKAGING", "SEALED", unit = "pkts", minThreshold = 2.0),
             sku("bill_paper", "Bill Rolling Paper", "PACKAGING", "SEALED", unit = "rolls", minThreshold = 2.0),
-            sku("dustbin_bags", "Dustbin Bags", "PACKAGING", "SEALED", unit = "rolls", minThreshold = 2.0)
+            sku("dustbin_bags", "Dustbin Bags", "PACKAGING", "SEALED", unit = "rolls", minThreshold = 2.0),
+
+            // Added SKUs (appended so existing 0..40 orderIndex values never collide on upgraded devices)
+            sku("fries_packet", "Fries Packet", "KITCHEN", "SEALED", unit = "pkts", minThreshold = 2.0),
+            sku("peri_peri_masala", "Peri Peri Masala", "KITCHEN", "SEALED", unit = "pkts", minThreshold = 1.0)
         )
+    }
+
+    fun generateSkuId(name: String, existingIds: Set<String>): String {
+        val baseSlug = name.trim()
+            .lowercase()
+            .replace(Regex("[^a-z0-9]+"), "_")
+            .trim('_')
+        val normalized = if (baseSlug.isBlank() || !baseSlug.first().isLetter()) {
+            if (baseSlug.isBlank()) "custom_item" else "custom_$baseSlug"
+        } else {
+            baseSlug
+        }
+        if (normalized !in existingIds) return normalized
+        var suffix = 2
+        while ("${normalized}_$suffix" in existingIds) {
+            suffix++
+        }
+        return "${normalized}_$suffix"
     }
 }
 

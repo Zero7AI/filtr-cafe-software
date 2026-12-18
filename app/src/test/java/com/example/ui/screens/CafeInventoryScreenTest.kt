@@ -9,6 +9,7 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
@@ -155,15 +156,15 @@ class CafeInventoryScreenTest {
         // Switch to Closing Stock (EOD)
         composeTestRule.onNodeWithText("Closing Stock (EOD)").performClick()
 
-        // Sticky progress bar starts at 0 / 41 checked
+        // Sticky progress bar starts at 0 / 43 checked
         composeTestRule.onNodeWithText("Closing Check Progress").assertIsDisplayed()
-        composeTestRule.onNodeWithText("0 / 41 checked").assertIsDisplayed()
+        composeTestRule.onNodeWithText("0 / 43 checked").assertIsDisplayed()
 
-        // Milk: Expected 2, decrement Sealed Left -> 1, Used Today: 1, progress 1 / 41
+        // Milk: Expected 2, decrement Sealed Left -> 1, Used Today: 1, progress 1 / 43
         composeTestRule.onNodeWithText("Expected: 2 · 1.5 open").assertIsDisplayed()
         composeTestRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Used Today: 0 sealed pkts"))
         composeTestRule.onAllNodesWithText("−")[0].performClick()
-        composeTestRule.onNodeWithText("1 / 41 checked").assertIsDisplayed()
+        composeTestRule.onNodeWithText("1 / 43 checked").assertIsDisplayed()
         composeTestRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Used Today: 1 sealed pkts"))
         composeTestRule.onNodeWithText("Used Today: 1 sealed pkts").assertExists()
 
@@ -173,21 +174,21 @@ class CafeInventoryScreenTest {
         composeTestRule.onNode(hasSetTextAction() and hasText("5")).performTextReplacement("6")
         composeTestRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("⚠ Entered (6) > Expected (5) — verify count"))
         composeTestRule.onNodeWithText("⚠ Entered (6) > Expected (5) — verify count").assertIsDisplayed()
-        composeTestRule.onNodeWithText("2 / 41 checked").assertIsDisplayed()
+        composeTestRule.onNodeWithText("2 / 43 checked").assertIsDisplayed()
 
         // Scroll to Sandwich Plate (last STATUS SKU) and toggle 2-state status pill to Order
         composeTestRule.onNode(hasScrollToNodeAction()).performScrollToNode(hasText("• Sandwich Plate"))
         composeTestRule.onAllNodesWithText("Order").let { nodes ->
             nodes[nodes.fetchSemanticsNodes().lastIndex].performClick()
         }
-        composeTestRule.onNodeWithText("3 / 41 checked").assertIsDisplayed()
+        composeTestRule.onNodeWithText("3 / 43 checked").assertIsDisplayed()
 
         // Submit Closing Stock
         composeTestRule.onNodeWithText("Save & Submit Closing Stock").performClick()
 
         val result = submittedClosing
         assertNotNull(result)
-        assertEquals(41, result!!.size)
+        assertEquals(43, result!!.size)
         assertEquals(1, result["milk"]?.sealed)
         assertEquals(6, result["condensed_milk"]?.sealed)
         assertEquals("NOT_SUFFICIENT", result["sandwich_plate"]?.status)
@@ -263,7 +264,7 @@ class CafeInventoryScreenTest {
         composeTestRule.onNodeWithText("Min 4").assertIsDisplayed()
 
         // 4. Filter Pills
-        composeTestRule.onNodeWithText("All (41)").assertIsDisplayed()
+        composeTestRule.onNodeWithText("All (43)").assertIsDisplayed()
         composeTestRule.onNodeWithText("To Order (3)").performClick()
         composeTestRule.onNodeWithText("Condensed Milk").assertDoesNotExist()
         composeTestRule.onNodeWithText("Milk").assertIsDisplayed()
@@ -271,7 +272,7 @@ class CafeInventoryScreenTest {
         composeTestRule.onNodeWithText("Packaging").performClick()
         composeTestRule.onNodeWithText("Fries Plate").assertIsDisplayed()
 
-        composeTestRule.onNodeWithText("All (41)").performClick()
+        composeTestRule.onNodeWithText("All (43)").performClick()
 
         // 5. Gear icon threshold edit dialog on Milk (first Settings icon)
         composeTestRule.onAllNodesWithContentDescription("Edit Min Threshold")[0].performClick()
@@ -313,9 +314,78 @@ class CafeInventoryScreenTest {
         }
 
         composeTestRule.onNodeWithText("Closing Stock (EOD)").performClick()
-        composeTestRule.onNodeWithText("0 / 41 checked").assertIsDisplayed()
+        composeTestRule.onNodeWithText("0 / 43 checked").assertIsDisplayed()
         composeTestRule.onNodeWithText("Save & Submit Closing Stock").performClick()
 
         assertFalse(submitInvoked)
+    }
+
+    @Test
+    fun `admin can add inventory item via dialog with duplicate validation and staff cannot`() {
+        val skus = buildSample41Skus()
+        var addedName: String? = null
+        var addedSection: String? = null
+        var addedType: String? = null
+        var addedUnit: String? = null
+        var addedMin: Double? = null
+
+        composeTestRule.setContent {
+            FiltrTheme {
+                CafeInventoryScreen(
+                    isAdmin = true,
+                    skus = skus,
+                    logs = emptyList(),
+                    onSubmitStockIn = { _, _ -> },
+                    onSubmitClosingStock = { _, _ -> },
+                    onUpdateMinThreshold = { _, _ -> },
+                    onAddSku = { name, section, type, unit, min ->
+                        addedName = name
+                        addedSection = section
+                        addedType = type
+                        addedUnit = unit
+                        addedMin = min
+                    }
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithContentDescription("Add Inventory Item").performClick()
+        composeTestRule.onNodeWithText("Add Inventory Item").assertIsDisplayed()
+
+        // Duplicate name shows validation error and does not invoke callback
+        composeTestRule.onAllNodes(hasSetTextAction())[0].performTextReplacement("Milk")
+        composeTestRule.onNodeWithText("Add Item").performClick()
+        composeTestRule.onNodeWithText("Item already exists").assertIsDisplayed()
+        assertEquals(null, addedName)
+
+        // Valid new item invokes onAddSku
+        composeTestRule.onAllNodes(hasSetTextAction())[0].performTextReplacement("Oat Milk")
+        composeTestRule.onNodeWithText("Add Item").performClick()
+        assertEquals("Oat Milk", addedName)
+        assertEquals("KITCHEN", addedSection)
+        assertEquals("SEALED", addedType)
+        assertEquals("pkts", addedUnit)
+        assertEquals(1.0, addedMin ?: -1.0, 0.001)
+    }
+
+    @Test
+    fun `staff mode hides add inventory item button`() {
+        val skus = buildSample41Skus()
+
+        composeTestRule.setContent {
+            FiltrTheme {
+                CafeInventoryScreen(
+                    isAdmin = false,
+                    skus = skus,
+                    logs = emptyList(),
+                    onSubmitStockIn = { _, _ -> },
+                    onSubmitClosingStock = { _, _ -> },
+                    onUpdateMinThreshold = { _, _ -> },
+                    onAddSku = { _, _, _, _, _ -> }
+                )
+            }
+        }
+
+        assertEquals(0, composeTestRule.onAllNodesWithContentDescription("Add Inventory Item").fetchSemanticsNodes().size)
     }
 }

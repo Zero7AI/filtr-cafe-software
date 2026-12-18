@@ -387,4 +387,36 @@ class CafeInventorySyncTest {
         val updatedOrder = dbDeviceA.inventoryDao().getInventoryOrderById("INV-20261211-001")
         assertEquals("SYNCED", updatedOrder?.syncStatus)
     }
+
+    @Test
+    fun `custom added sku on device A syncs to cloud and reconciles down to device B`() = runTest {
+        val defaultsA = CafeInventoryCatalog.defaultSkus(nowMs = 1000L)
+        val defaultsB = CafeInventoryCatalog.defaultSkus(nowMs = 1000L)
+        dbDeviceA.cafeInventoryDao().upsertSkus(defaultsA)
+        dbDeviceB.cafeInventoryDao().upsertSkus(defaultsB)
+
+        val customSku = CafeInventorySkuEntity(
+            id = "custom_oat_milk",
+            name = "Oat Milk",
+            section = "KITCHEN",
+            type = "SEALED",
+            pairGroup = null,
+            unit = "pkts",
+            orderIndex = 43,
+            sealed = 3,
+            minThreshold = 2.0,
+            updatedAt = 8000L
+        )
+        dbDeviceA.cafeInventoryDao().upsertSku(customSku)
+        repoDeviceA.syncCafeInventoryToCloud()
+
+        repoDeviceB.reconcileCafeInventoryFromCloud()
+
+        val syncedB = dbDeviceB.cafeInventoryDao().getAllSkusSync()
+        assertEquals(44, syncedB.size)
+        val syncedCustom = syncedB.firstOrNull { it.id == "custom_oat_milk" }
+        assertEquals("Oat Milk", syncedCustom?.name)
+        assertEquals(3, syncedCustom?.sealed)
+        assertEquals(2.0, syncedCustom?.minThreshold ?: 0.0, 0.001)
+    }
 }
